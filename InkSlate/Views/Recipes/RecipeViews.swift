@@ -32,6 +32,7 @@ struct RecipeTabView: View {
 // MARK: - Modern Recipe Main View
 struct ModernRecipeMainView: View {
     @Environment(\.managedObjectContext) private var viewContext
+    @EnvironmentObject private var recipeTimers: RecipeTimerController
 
     @FetchRequest(sortDescriptors: [NSSortDescriptor(keyPath: \Recipe.createdDate, ascending: false)])
     private var allRecipes: FetchedResults<Recipe>
@@ -54,7 +55,7 @@ struct ModernRecipeMainView: View {
         NavigationStack {
             ZStack {
                 DesignSystem.Colors.background.ignoresSafeArea()
-                List {
+                ScrollView {
                     if filteredRecipes.isEmpty {
                         Group {
                             if searchText.isEmpty && selectedCategory == nil && !showFavoritesOnly {
@@ -63,37 +64,26 @@ struct ModernRecipeMainView: View {
                                 SearchEmptyView(searchText: searchText.isEmpty ? "your filters" : searchText)
                             }
                         }
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: DesignSystem.Spacing.xl, leading: DesignSystem.Spacing.lg, bottom: 0, trailing: DesignSystem.Spacing.lg))
+                        .padding(.top, DesignSystem.Spacing.xl)
                     } else {
-                        ForEach(filteredRecipes, id: \.objectID) { recipe in
-                            RecipeCardRow(
-                                recipe: recipe,
-                                onDelete: { recipePendingDelete = recipe }
-                            )
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
-                            .listRowInsets(EdgeInsets(
-                                top: DesignSystem.Spacing.xs + 2,
-                                leading: DesignSystem.Spacing.lg,
-                                bottom: DesignSystem.Spacing.xs + 2,
-                                trailing: DesignSystem.Spacing.lg
-                            ))
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 100), spacing: DesignSystem.Spacing.md)],
+                            spacing: DesignSystem.Spacing.xl
+                        ) {
+                            ForEach(filteredRecipes, id: \.objectID) { recipe in
+                                RecipeGridCardRow(
+                                    recipe: recipe,
+                                    onDelete: { recipePendingDelete = recipe }
+                                )
+                            }
                         }
-                        
+                        .padding(DesignSystem.Spacing.lg)
+
                         addCard
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
-                            .listRowInsets(EdgeInsets(
-                                top: DesignSystem.Spacing.xs + 2,
-                                leading: DesignSystem.Spacing.lg,
-                                bottom: DesignSystem.Spacing.xl,
-                                trailing: DesignSystem.Spacing.lg
-                            ))
+                            .padding(.horizontal, DesignSystem.Spacing.lg)
+                            .padding(.bottom, DesignSystem.Spacing.xl)
                     }
                 }
-                .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .refreshable { await refreshRecipes() }
             }
@@ -146,7 +136,8 @@ struct ModernRecipeMainView: View {
             // be importing, and wiping Documents/RecipeImages would drop covers that rematch.
             if !allRecipes.isEmpty {
                 let ids = Set(allRecipes.compactMap { $0.id })
-                RecipeImageStore.cleanupOrphanedImages(validRecipeIDs: ids)
+                let paths = Set(allRecipes.compactMap { $0.imageUrl }.filter { !$0.isEmpty })
+                RecipeImageStore.cleanupOrphanedImages(validRecipeIDs: ids, validImagePaths: paths)
             }
             searchDebouncer.searchText = searchText
             fetchFilteredRecipes()
@@ -271,13 +262,13 @@ struct ModernRecipeMainView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                
+
                 FilterChip(title: "Favorites", icon: showFavoritesOnly ? "heart.fill" : "heart", isActive: showFavoritesOnly) {
                     withAnimation(.spring()) {
                         showFavoritesOnly.toggle()
                     }
                 }
-                
+
                 if let category = selectedCategory {
                     FilterChip(title: category.rawValue, icon: category.icon, isActive: true) {
                         withAnimation(.spring()) {
@@ -285,7 +276,7 @@ struct ModernRecipeMainView: View {
                         }
                     }
                 }
-                
+
                 ForEach(RecipeCategory.allCases.filter { $0 != selectedCategory }, id: \.self) { category in
                     FilterChip(title: category.rawValue, icon: category.icon, isActive: false) {
                         withAnimation(.spring()) {
@@ -298,20 +289,27 @@ struct ModernRecipeMainView: View {
         }
         .padding(.horizontal, -DesignSystem.Spacing.lg)
     }
-    
     private func deleteRecipe(_ recipe: Recipe) {
+        let deletedObjectID = recipe.objectID
         let imagePath = recipe.imageUrl
+        let timerStepIDs = [RecipeTimerStepID.cookTime(for: recipe)] + recipe.recipeSteps.map(\.id)
+
+        displayedRecipes.removeAll { $0.objectID == deletedObjectID }
         viewContext.delete(recipe)
         if viewContext.inkSlateSave(module: "Recipes") {
+            recipeTimers.cancelTimers(for: timerStepIDs)
             lightHaptic()
             Task {
                 guard let imagePath, !imagePath.isEmpty else { return }
                 if RecipeImageStore.isCloudRecordName(imagePath) {
                     try? await CloudKitAssetService.shared.deleteRecipePhoto(recordName: imagePath)
-                } else {
-                    RecipeImageStore.deleteImage(at: imagePath)
                 }
+                // Also drop the on-device copy (cache + disk) of a synced photo.
+                RecipeImageStore.deleteImage(at: imagePath)
             }
+            fetchFilteredRecipes()
+        } else {
+            viewContext.rollback()
             fetchFilteredRecipes()
         }
     }
@@ -332,21 +330,7 @@ struct ModernRecipeMainView: View {
             bg.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
 
             let objectIDs: [NSManagedObjectID] = await bg.perform {
-                let request = NSFetchRequest<NSManagedObjectID>(entityName: "Recipe")
-                request.resultType = .managedObjectIDResultType
-                request.fetchBatchSize = 50
-                request.includesPendingChanges = true
-
                 var predicates: [NSPredicate] = []
-
-                if !query.isEmpty {
-                    predicates.append(
-                        NSPredicate(
-                            format: "(name CONTAINS[cd] %@) OR (recipeDescription CONTAINS[cd] %@) OR (instructions CONTAINS[cd] %@) OR (SUBQUERY(ingredients, $i, $i.name CONTAINS[cd] %@).@count > 0)",
-                            query, query, query, query
-                        )
-                    )
-                }
 
                 if let category = selectedCategory {
                     predicates.append(NSPredicate(format: "cuisine == %@", category.rawValue))
@@ -356,23 +340,48 @@ struct ModernRecipeMainView: View {
                     predicates.append(NSPredicate(format: "isFavorite == YES"))
                 }
 
-                if !predicates.isEmpty {
-                    request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
+                let compoundPredicate = predicates.isEmpty
+                    ? nil
+                    : NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
+                let descriptors = sortDescriptors(for: selectedSort)
+
+                if query.isEmpty {
+                    let request = NSFetchRequest<NSManagedObjectID>(entityName: "Recipe")
+                    request.resultType = .managedObjectIDResultType
+                    request.fetchBatchSize = 50
+                    request.includesPendingChanges = true
+                    request.predicate = compoundPredicate
+                    request.sortDescriptors = descriptors
+                    return (try? bg.fetch(request)) ?? []
+                } else {
+                    // Filter decoded steps/notes in Swift so raw JSON keys ("steps", "timer", "id")
+                    // don't match every recipe and JSON-escaped characters (e.g. "/") still match.
+                    let request: NSFetchRequest<Recipe> = Recipe.fetchRequest()
+                    request.fetchBatchSize = 50
+                    request.includesPendingChanges = true
+                    request.relationshipKeyPathsForPrefetching = ["ingredients"]
+                    request.predicate = compoundPredicate
+                    request.sortDescriptors = descriptors
+                    let fetched = (try? bg.fetch(request)) ?? []
+                    return fetched
+                        .filter { RecipeService.recipeMatchesQuery($0, query: query) }
+                        .map(\.objectID)
                 }
-
-                request.sortDescriptors = sortDescriptors(for: selectedSort)
-
-                return (try? bg.fetch(request)) ?? []
             }
 
             await MainActor.run {
                 guard generation == filterGeneration else { return }
                 var recipes: [Recipe] = objectIDs.compactMap { id in
-                    (try? viewContext.existingObject(with: id)) as? Recipe
+                    guard let recipe = (try? viewContext.existingObject(with: id)) as? Recipe,
+                          !recipe.isDeleted,
+                          recipe.managedObjectContext != nil else {
+                        return nil
+                    }
+                    return recipe
                 }
                 if selectedSort == .quickest {
                     recipes.sort {
-                        Int($0.prepTime + $0.cookTime) < Int($1.prepTime + $1.cookTime)
+                        (Int($0.prepTime) + Int($0.cookTime)) < (Int($1.prepTime) + Int($1.cookTime))
                     }
                 }
                 displayedRecipes = recipes
@@ -560,6 +569,142 @@ struct FilterChip: View {
     }
 }
 
+// MARK: - Recipe Grid Card Row
+struct RecipeGridCardRow: View {
+    @Environment(\.managedObjectContext) private var viewContext
+    @ObservedObject var recipe: Recipe
+    let onDelete: () -> Void
+    
+    @State private var showingDetail = false
+    @State private var showingEdit = false
+    @State private var showingAddToList = false
+    @State private var showingCookMode = false
+    
+    var body: some View {
+        Button {
+            showingDetail = true
+            lightHaptic()
+        } label: {
+            ModernRecipeGridCard(recipe: recipe)
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button(action: toggleFavorite) {
+                Label(recipe.isFavorite ? "Unfavorite" : "Favorite", systemImage: recipe.isFavorite ? "heart.slash" : "heart")
+            }
+            Button { showingAddToList = true } label: { Label("Add to Shopping List", systemImage: "cart.badge.plus") }
+            Button { showingCookMode = true } label: { Label("Cook Mode", systemImage: "play.fill") }
+            Divider()
+            Button { showingEdit = true } label: { Label("Edit Recipe", systemImage: "pencil") }
+            Button(role: .destructive, action: onDelete) { Label("Delete", systemImage: "trash") }
+        }
+        .inkSlateSheet(isPresented: $showingDetail) {
+            NavigationStack {
+                ModernRecipeDetailView(recipe: recipe)
+            }
+        }
+        .inkSlateSheet(isPresented: $showingEdit) {
+            ModernAddRecipeView(editingRecipe: recipe)
+        }
+        .inkSlateSheet(isPresented: $showingAddToList) {
+            AddRecipeIngredientsToListView(recipe: recipe, onAdded: nil)
+        }
+        .cookModePresentation(isPresented: $showingCookMode, recipe: recipe)
+    }
+    
+    private func toggleFavorite() {
+        lightHaptic()
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) {
+            recipe.isFavorite.toggle()
+        }
+        _ = viewContext.inkSlateSave(module: "Recipes")
+    }
+}
+
+// MARK: - Modern Recipe Grid Card
+struct ModernRecipeGridCard: View {
+    @ObservedObject var recipe: Recipe
+
+    private var cardShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg, style: .continuous)
+    }
+
+    private var titleShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 0,
+            bottomLeadingRadius: DesignSystem.CornerRadius.lg,
+            bottomTrailingRadius: DesignSystem.CornerRadius.lg,
+            topTrailingRadius: 0,
+            style: .continuous
+        )
+    }
+
+    var body: some View {
+        // The clear square is the only thing that sets the photo size. The
+        // bitmap sits in an overlay, so its pixel dimensions cannot grow the card.
+        VStack(alignment: .leading, spacing: 0) {
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .overlay {
+                    RecipeCardImage(path: recipe.imageUrl)
+                }
+                .clipped()
+                .overlay(alignment: .topTrailing) {
+                    if recipe.isFavorite {
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.pink)
+                            .padding(8)
+                    }
+                }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(cuisineLabel)
+                    .font(DesignSystem.Typography.caption)
+                    .foregroundStyle(DesignSystem.Colors.textSecondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 12, alignment: .leading)
+                    .opacity(cuisineLabel.isEmpty ? 0 : 1)
+
+                Text(recipe.name ?? "Untitled")
+                    .font(DesignSystem.Typography.headline)
+                    .foregroundStyle(DesignSystem.Colors.textPrimary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .topLeading)
+            }
+            .padding(DesignSystem.Spacing.md)
+            .frame(maxWidth: .infinity)
+            .background(DesignSystem.Colors.surface)
+            .overlay {
+                titleShape
+                    .strokeBorder(titleBorderGradient, lineWidth: 1.5)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .top)
+        .clipShape(cardShape)
+    }
+
+    private var titleBorderGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                DesignSystem.Colors.accent.opacity(0.55),
+                DesignSystem.Colors.accent.opacity(0.12),
+                DesignSystem.Colors.accent.opacity(0.45)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    private var cuisineLabel: String {
+        recipe.cuisine?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+}
+
 // MARK: - Recipe Card Row (open + actions)
 struct RecipeCardRow: View {
     @Environment(\.managedObjectContext) private var viewContext
@@ -662,7 +807,7 @@ struct ModernRecipeCard: View {
     }
     
     private var totalMinutes: Int {
-        Int(recipe.prepTime + recipe.cookTime)
+        Int(recipe.prepTime) + Int(recipe.cookTime)
     }
 
     var body: some View {
@@ -783,34 +928,33 @@ private struct RecipeCardImage: View {
     @State private var image: PlatformImage?
 
     var body: some View {
-        Group {
+        ZStack {
+            placeholder
             if let path,
                path.hasPrefix("http"),
                let url = URL(string: path) {
-                AsyncImage(url: url) { image in
-                    image
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                } placeholder: {
-                    placeholder
+                AsyncImage(url: url) { phase in
+                    if let image = phase.image {
+                        image
+                            .resizable()
+                            .scaledToFill()
+                    }
                 }
             } else if let image {
                 Image(platformImage: image)
                     .resizable()
-                    .aspectRatio(contentMode: .fill)
-            } else {
-                placeholder
+                    .scaledToFill()
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
         .task(id: path) {
-            guard let path, !path.hasPrefix("http") else {
+            guard let path, !path.isEmpty, !path.hasPrefix("http") else {
                 image = nil
                 return
             }
-            // Show cached bitmap immediately; refresh from disk/CloudKit in the background.
-            if image == nil {
-                image = RecipeImageStore.cachedImage(path: path)
-            }
+            // Show cached bitmap immediately if present for this path; clear any prior image.
+            image = RecipeImageStore.cachedImage(path: path)
             let loaded = await RecipeImageStore.loadDisplayImage(path: path)
             if Task.isCancelled { return }
             image = loaded
@@ -818,8 +962,7 @@ private struct RecipeCardImage: View {
     }
     
     private var placeholder: some View {
-        RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.sm)
-            .fill(DesignSystem.Colors.backgroundSecondary)
+        DesignSystem.Colors.backgroundSecondary
             .overlay(
                 Image(systemName: "photo")
                     .foregroundColor(DesignSystem.Colors.textSecondary)
@@ -951,8 +1094,15 @@ struct ModernAddRecipeView: View {
     @State private var selectedImageData: Data?
     @State private var imageRemoved = false
     @State private var isLoadingPickerImage = false
+    @State private var photoLoadTask: Task<Void, Never>?
     @State private var isSavingRecipe = false
+    @State private var hasLoadedInitialData = false
+    @State private var didSaveSuccessfully = false
+    /// New recipe object created by a Save attempt. Kept so that retrying after a failed save reuses it
+    /// instead of inserting a second Recipe (both would then be saved together).
+    @State private var draftRecipe: Recipe?
     @State private var ingredients: [RecipeIngredientData] = []
+    @State private var ingredientManagedObjectIDs: [UUID: NSManagedObjectID] = [:]
     @State private var steps: [RecipeStep] = []
     @State private var prepTime = 0
     @State private var cookTime = 0
@@ -1043,12 +1193,19 @@ struct ModernAddRecipeView: View {
             .inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        discardUnsavedChanges()
+                        dismiss()
+                    }
                 }
             }
         }
+        .interactiveDismissDisabled(isSavingRecipe)
         .onAppear {
             loadRecipeData()
+        }
+        .onDisappear {
+            discardUnsavedChanges()
         }
     }
 
@@ -1080,6 +1237,9 @@ struct ModernAddRecipeView: View {
                 
                 if currentImagePreview != nil {
                     Button {
+                        photoLoadTask?.cancel()
+                        photoLoadTask = nil
+                        isLoadingPickerImage = false
                         withAnimation(.easeInOut(duration: 0.2)) {
                             imageItem = nil
                             imagePreview = nil
@@ -1098,12 +1258,15 @@ struct ModernAddRecipeView: View {
                 }
             }
             .onChange(of: imageItem) { _, newItem in
+                photoLoadTask?.cancel()
+                photoLoadTask = nil
                 guard let newItem else {
                     selectedImageData = nil
                     isLoadingPickerImage = false
                     return
                 }
-                Task {
+                isLoadingPickerImage = true
+                photoLoadTask = Task {
                     await loadPickerImage(from: newItem)
                 }
             }
@@ -1257,31 +1420,54 @@ struct ModernAddRecipeView: View {
         Task { await saveRecipe() }
     }
 
+    private func discardUnsavedChanges() {
+        photoLoadTask?.cancel()
+        photoLoadTask = nil
+        isLoadingPickerImage = false
+        guard !didSaveSuccessfully else { return }
+        if let draftRecipe, draftRecipe.objectID.isTemporaryID, !draftRecipe.isDeleted {
+            viewContext.delete(draftRecipe)
+            self.draftRecipe = nil
+        }
+        if viewContext.hasChanges {
+            viewContext.rollback()
+        }
+    }
+
     @MainActor
     private func loadPickerImage(from item: PhotosPickerItem) async {
         isLoadingPickerImage = true
-        defer { isLoadingPickerImage = false }
+        defer {
+            if !Task.isCancelled {
+                isLoadingPickerImage = false
+            }
+        }
 
         do {
             guard let data = try await item.loadTransferable(type: Data.self) else {
+                guard !Task.isCancelled else { return }
                 ErrorHandlingService.shared.reportOperationFailure(
                     module: "Recipes",
                     detail: "Couldn't read that photo. If it's in iCloud, download it on this device and try again."
                 )
                 return
             }
+            guard !Task.isCancelled else { return }
             guard let jpeg = RecipeImageStore.normalizedJPEGData(from: data),
                   let image = platformImage(from: jpeg) else {
+                guard !Task.isCancelled else { return }
                 ErrorHandlingService.shared.reportOperationFailure(
                     module: "Recipes",
                     detail: "That photo is too large or in an unsupported format. Try another image."
                 )
                 return
             }
+            guard !Task.isCancelled else { return }
             selectedImageData = jpeg
             imagePreview = image
             imageRemoved = false
         } catch {
+            guard !Task.isCancelled else { return }
             ErrorHandlingService.shared.reportOperationFailure(
                 module: "Recipes",
                 detail: "Couldn't load the photo: \(error.localizedDescription)"
@@ -1339,14 +1525,24 @@ struct ModernAddRecipeView: View {
     }
     
     private func loadRecipeData() {
+        guard !hasLoadedInitialData else { return }
+        hasLoadedInitialData = true
         guard let recipe = editingRecipe else { return }
         name = recipe.name ?? ""
         recipeDescription = recipe.recipeDescription ?? ""
         existingImagePath = recipe.imageUrl ?? ""
-        Task {
+        if !existingImagePath.isEmpty {
             let path = existingImagePath
-            guard !path.isEmpty else { return }
-            imagePreview = await RecipeImageStore.loadDisplayImage(path: path)
+            Task {
+                let loaded: PlatformImage?
+                if path.hasPrefix("http") {
+                    loaded = await RecipeImageStore.loadImage(path: path)
+                } else {
+                    loaded = await RecipeImageStore.loadDisplayImage(path: path)
+                }
+                guard !Task.isCancelled, !imageRemoved, selectedImageData == nil else { return }
+                imagePreview = loaded
+            }
         }
         rating = Int(recipe.rating)
         prepTime = Int(recipe.prepTime)
@@ -1356,28 +1552,37 @@ struct ModernAddRecipeView: View {
         videoURL = recipe.videoURL ?? ""
         selectedTags = recipe.dietaryTagsSet
         steps = recipe.recipeSteps
-        if steps.isEmpty, !recipe.recipeNotes.isEmpty {
-            steps = [
-                RecipeStep(
-                    instruction: recipe.recipeNotes
-                )
-            ]
-        }
         
         if let category = RecipeCategory.allCases.first(where: { $0.rawValue == recipe.cuisine }) {
             selectedCategory = category
         }
         
-        if let recipeIngredients = recipe.ingredients?.allObjects as? [RecipeIngredient] {
-            ingredients = recipeIngredients.map { ingredient in
-                RecipeIngredientData(
-                    id: ingredient.id ?? UUID(),
-                    name: ingredient.name ?? "",
-                    amount: ingredient.notes?.isEmpty == false ? ingredient.notes! : ingredient.formattedAmount,
-                    unit: ingredient.unit ?? ""
-                )
+        let orderedIngredients = recipe.ingredientsArray
+        var objectIDMap: [UUID: NSManagedObjectID] = [:]
+        var seenIDs: Set<UUID> = []
+        ingredients = orderedIngredients.map { ingredient in
+            let dataID: UUID
+            if let existingID = ingredient.id, !seenIDs.contains(existingID) {
+                dataID = existingID
+            } else {
+                dataID = UUID()
             }
+            seenIDs.insert(dataID)
+            objectIDMap[dataID] = ingredient.objectID
+            return RecipeIngredientData(
+                id: dataID,
+                name: ingredient.name ?? "",
+                amount: ingredient.notes?.isEmpty == false ? ingredient.notes! : ingredient.formattedAmount,
+                unit: ingredient.unit ?? ""
+            )
         }
+        ingredientManagedObjectIDs = objectIDMap
+    }
+
+    private enum PhotoSaveOutcome {
+        case none
+        case savedLocally
+        case failed
     }
 
     @MainActor
@@ -1387,16 +1592,22 @@ struct ModernAddRecipeView: View {
         defer { isSavingRecipe = false }
 
         // Finish any in-flight PhotosPicker load so Save doesn't race past the new image.
-        if isLoadingPickerImage {
-            for _ in 0..<100 where isLoadingPickerImage {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
+        if let inFlight = photoLoadTask {
+            await inFlight.value
         }
         if selectedImageData == nil, let imageItem, !imageRemoved {
             await loadPickerImage(from: imageItem)
         }
 
-        let recipe = editingRecipe ?? Recipe(context: viewContext)
+        let recipe: Recipe
+        if let editingRecipe {
+            recipe = editingRecipe
+        } else if let draftRecipe, !draftRecipe.isDeleted, draftRecipe.managedObjectContext != nil {
+            recipe = draftRecipe
+        } else {
+            recipe = Recipe(context: viewContext)
+            draftRecipe = recipe
+        }
         
         if recipe.id == nil {
             recipe.id = UUID()
@@ -1417,29 +1628,36 @@ struct ModernAddRecipeView: View {
         recipe.updateDetails(steps: cleanedSteps, notes: notesText)
         recipe.updateDietaryTags(selectedTags)
         
-        var imageAttachmentFailed = false
+        var photoSaveOutcome: PhotoSaveOutcome = .none
         let previousImagePath = recipe.imageUrl
+        var pathsToDeleteAfterSave: [String] = []
+        var newlyCreatedImagePath: String?
 
         if imageRemoved && selectedImageData == nil {
-            await deleteRecipeImageAsset(at: previousImagePath)
+            if let prev = previousImagePath, !prev.isEmpty {
+                pathsToDeleteAfterSave.append(prev)
+            }
             recipe.imageUrl = nil
-            existingImagePath = ""
         } else if let data = selectedImageData, let recipeID = recipe.id {
-            let uploadResult = await attachRecipePhoto(data: data, recipeID: recipeID, previousPath: previousImagePath)
+            let uploadResult = await attachRecipePhoto(data: data, recipeID: recipeID)
             switch uploadResult {
             case .cloud(let recordName, let image):
                 recipe.imageUrl = recordName
-                existingImagePath = recordName
+                newlyCreatedImagePath = recordName
                 imagePreview = image
-                selectedImageData = nil
+                if let prev = previousImagePath, !prev.isEmpty, prev != recordName {
+                    pathsToDeleteAfterSave.append(prev)
+                }
             case .localOnly(let fileName, let image):
                 recipe.imageUrl = fileName
-                existingImagePath = fileName
+                newlyCreatedImagePath = fileName
                 imagePreview = image
-                selectedImageData = nil
-                imageAttachmentFailed = true
+                if let prev = previousImagePath, !prev.isEmpty, prev != fileName {
+                    pathsToDeleteAfterSave.append(prev)
+                }
+                photoSaveOutcome = .savedLocally
             case .failed:
-                imageAttachmentFailed = true
+                photoSaveOutcome = .failed
             }
         } else if let recipeID = recipe.id,
                   let path = recipe.imageUrl,
@@ -1450,43 +1668,59 @@ struct ModernAddRecipeView: View {
             do {
                 let recordName = try await CloudKitAssetService.shared.uploadRecipePhoto(localImage, for: recipeID)
                 recipe.imageUrl = recordName
-                existingImagePath = recordName
+                newlyCreatedImagePath = recordName
                 RecipeImageStore.cacheSyncedImage(localImage, recordName: recordName)
-                RecipeImageStore.deleteImage(at: path)
+                if path != recordName {
+                    pathsToDeleteAfterSave.append(path)
+                }
             } catch {
-                imageAttachmentFailed = true
+                photoSaveOutcome = .savedLocally
             }
         } else if let currentPath = recipe.imageUrl, currentPath.isEmpty {
             recipe.imageUrl = nil
-        } else if recipe.imageUrl == nil && !existingImagePath.isEmpty {
+        } else if recipe.imageUrl == nil && !existingImagePath.isEmpty && !imageRemoved {
             recipe.imageUrl = existingImagePath
         }
         
         let now = Date()
         let cleanedIngredients = ingredients.filter(\.hasName)
         let existingIngredients: [RecipeIngredient] = (recipe.ingredients?.allObjects as? [RecipeIngredient]) ?? []
-        let existingByID: [UUID: RecipeIngredient] = Dictionary(
-            uniqueKeysWithValues: existingIngredients.compactMap { ing in
+        let existingByObjectID: [NSManagedObjectID: RecipeIngredient] = Dictionary(
+            existingIngredients.map { ($0.objectID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let existingByUUID: [UUID: RecipeIngredient] = Dictionary(
+            existingIngredients.compactMap { ing in
                 guard let id = ing.id else { return nil }
                 return (id, ing)
-            }
+            },
+            uniquingKeysWith: { first, _ in first }
         )
 
-        let incomingIDs = Set(cleanedIngredients.map(\.id))
+        var matchedObjectIDs: Set<NSManagedObjectID> = []
 
-        for existing in existingIngredients {
-            if let id = existing.id, !incomingIDs.contains(id) {
-                viewContext.delete(existing)
-            }
-        }
+        for (index, ingredientData) in cleanedIngredients.enumerated() {
+            let matchedExisting: RecipeIngredient? = {
+                if let objID = ingredientManagedObjectIDs[ingredientData.id],
+                   let found = existingByObjectID[objID],
+                   !matchedObjectIDs.contains(found.objectID) {
+                    return found
+                }
+                if let found = existingByUUID[ingredientData.id],
+                   !matchedObjectIDs.contains(found.objectID) {
+                    return found
+                }
+                return nil
+            }()
 
-        for ingredientData in cleanedIngredients {
-            let ingredient = existingByID[ingredientData.id] ?? RecipeIngredient(context: viewContext)
+            let ingredient = matchedExisting ?? RecipeIngredient(context: viewContext)
+            matchedObjectIDs.insert(ingredient.objectID)
 
-            if ingredient.id == nil {
+            if ingredient.id != ingredientData.id {
                 ingredient.id = ingredientData.id
+            }
+            if ingredient.createdDate == nil {
                 ingredient.createdDate = now
-                ingredient.recipe = recipe
             }
 
             ingredient.modifiedDate = now
@@ -1495,18 +1729,47 @@ struct ModernAddRecipeView: View {
             ingredient.amount = RecipeService.parseAmountString(rawAmount) ?? 0.0
             ingredient.notes = rawAmount
             ingredient.unit = ingredientData.unit.trimmingCharacters(in: .whitespacesAndNewlines)
+            ingredient.sortOrder = Int16(min(index, Int(Int16.max)))
             ingredient.recipe = recipe
+        }
+
+        // Delete removed ingredients, duplicate managed objects, and unmatched legacy id == nil rows.
+        for existing in existingIngredients where !matchedObjectIDs.contains(existing.objectID) {
+            viewContext.delete(existing)
         }
         
         if viewContext.inkSlateSave(module: "Recipes") {
-            if imageAttachmentFailed {
+            didSaveSuccessfully = true
+            let savedPath = recipe.imageUrl
+            existingImagePath = savedPath ?? ""
+            selectedImageData = nil
+
+            for oldPath in pathsToDeleteAfterSave {
+                await deleteRecipeImageAsset(at: oldPath, excluding: savedPath)
+            }
+
+            switch photoSaveOutcome {
+            case .savedLocally:
                 ErrorHandlingService.shared.reportOperationFailure(
                     module: "Recipes",
                     detail: "Your recipe was saved, but the photo couldn't sync to iCloud yet. It stays on this device and will retry next time you open Recipes."
                 )
+            case .failed:
+                ErrorHandlingService.shared.reportOperationFailure(
+                    module: "Recipes",
+                    detail: "Your recipe was saved, but the selected photo could not be saved. Try choosing a different image."
+                )
+            case .none:
+                break
             }
             lightHaptic()
             dismiss()
+        } else {
+            // Core Data save failed: preserve the previous photo and remove any newly uploaded/written photo.
+            if let newlyCreatedImagePath, newlyCreatedImagePath != previousImagePath {
+                await deleteRecipeImageAsset(at: newlyCreatedImagePath, excluding: previousImagePath)
+            }
+            recipe.imageUrl = previousImagePath
         }
     }
 
@@ -1517,10 +1780,10 @@ struct ModernAddRecipeView: View {
     }
 
     /// Prefer CloudKit, but always keep a local file if upload fails so the photo isn't dropped.
+    /// Does not delete any previous photo; caller cleans up old assets only after Core Data save succeeds.
     private func attachRecipePhoto(
         data: Data,
-        recipeID: UUID,
-        previousPath: String?
+        recipeID: UUID
     ) async -> RecipePhotoAttachResult {
         let jpeg = RecipeImageStore.normalizedJPEGData(from: data) ?? data
         guard RecipeValidation.validateImageData(jpeg),
@@ -1531,17 +1794,13 @@ struct ModernAddRecipeView: View {
         do {
             let recordName = try await CloudKitAssetService.shared.uploadRecipePhoto(image, for: recipeID)
             RecipeImageStore.cacheSyncedImage(image, recordName: recordName)
-            await deleteRecipeImageAsset(at: previousPath, excluding: recordName)
-            if let previousPath, !RecipeImageStore.isCloudRecordName(previousPath) {
-                RecipeImageStore.deleteImage(at: previousPath)
-            }
             return .cloud(recordName: recordName, image: image)
         } catch {
             do {
                 let fileName = try RecipeImageStore.saveImage(
                     data: jpeg,
                     for: recipeID,
-                    replacing: previousPath.flatMap { RecipeImageStore.isCloudRecordName($0) ? nil : $0 }
+                    replacing: nil
                 )
                 return .localOnly(fileName: fileName, image: image)
             } catch {
@@ -1554,9 +1813,9 @@ struct ModernAddRecipeView: View {
         guard let path, !path.isEmpty, path != keepRecordName else { return }
         if RecipeImageStore.isCloudRecordName(path) {
             try? await CloudKitAssetService.shared.deleteRecipePhoto(recordName: path)
-        } else {
-            RecipeImageStore.deleteImage(at: path)
         }
+        // Also drop the on-device copy (cache + disk) of a synced photo.
+        RecipeImageStore.deleteImage(at: path)
     }
 }
 
@@ -1721,12 +1980,15 @@ struct IngredientEditorView: View {
                 Section {
                     TextField("Amount (optional)", text: $amount)
                         #if os(iOS)
-                        .keyboardType(.decimalPad)
+                        .keyboardType(.numbersAndPunctuation)
                         #endif
                     Picker("Unit (optional)", selection: $unit) {
                         Text("None").tag("")
                         ForEach(units.filter { !$0.isEmpty }, id: \.self) { unitOption in
                             Text(unitOption).tag(unitOption)
+                        }
+                        if !unit.isEmpty && !units.contains(unit) {
+                            Text(unit).tag(unit)
                         }
                     }
                 } footer: {
@@ -1943,6 +2205,7 @@ struct StepEditorView: View {
 struct ModernRecipeDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.managedObjectContext) private var viewContext
+    @EnvironmentObject private var recipeTimers: RecipeTimerController
     @ObservedObject var recipe: Recipe
     
     @State private var showCookMode = false
@@ -1966,6 +2229,16 @@ struct ModernRecipeDetailView: View {
         RecipeStep(id: RecipeTimerStepID.cookTime(for: recipe), instruction: "Cook time", timerMinutes: nil)
     }
 
+    private var servingsMultiplier: Double {
+        guard let servingsString = recipe.servings,
+              let originalServings = Double(servingsString),
+              originalServings.isFinite, originalServings > 0 else {
+            return 1.0
+        }
+        let scale = Double(currentServings) / originalServings
+        return (scale.isFinite && scale > 0) ? scale : 1.0
+    }
+
     var body: some View {
         ScrollView {
                 VStack(alignment: .leading, spacing: DesignSystem.Spacing.xl) {
@@ -1973,7 +2246,7 @@ struct ModernRecipeDetailView: View {
                     Image(platformImage: headerImage)
                         .resizable()
                         .scaledToFill()
-                        .frame(height: 300)
+                        .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 300)
                         .clipped()
                         .cornerRadius(DesignSystem.CornerRadius.md)
                         .shadow(color: DesignSystem.Shadows.small, radius: 3, x: 0, y: 1)
@@ -1988,7 +2261,8 @@ struct ModernRecipeDetailView: View {
                         Rectangle()
                             .fill(DesignSystem.Colors.backgroundSecondary)
                     }
-                    .frame(height: 300)
+                    .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 300)
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md))
                     .shadow(color: DesignSystem.Shadows.small, radius: 3, x: 0, y: 1)
                 }
@@ -2079,7 +2353,7 @@ struct ModernRecipeDetailView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             
-                            if (recipe.prepTime + recipe.cookTime) > 0 {
+                            if (Int(recipe.prepTime) + Int(recipe.cookTime)) > 0 {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("Total Time")
                                         .font(DesignSystem.Typography.caption)
@@ -2285,11 +2559,11 @@ struct ModernRecipeDetailView: View {
                 }
             }
         .cookModePresentation(isPresented: $showCookMode, recipe: recipe)
-        .inkSlateSheet(isPresented: $showingEdit) {
+        .fullScreenCoverIfAvailable(isPresented: $showingEdit) {
             ModernAddRecipeView(editingRecipe: recipe)
         }
         .inkSlateSheet(isPresented: $showingAddToList) {
-            AddRecipeIngredientsToListView(recipe: recipe) { addedCount in
+            AddRecipeIngredientsToListView(recipe: recipe, servingsMultiplier: servingsMultiplier) { addedCount in
                 playCartAddedFeedback(
                     message: addedCount == 1
                         ? "Added to shopping list"
@@ -2318,39 +2592,31 @@ struct ModernRecipeDetailView: View {
             }
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.72), value: cartToast?.id)
+        .onChange(of: recipe.servings) { _, newServings in
+            if let parsed = Int(newServings ?? ""), parsed > 0 {
+                currentServings = parsed
+            }
+        }
         .task(id: recipe.imageUrl) {
-            guard let path = recipe.imageUrl, !path.hasPrefix("http") else {
+            guard let path = recipe.imageUrl, !path.isEmpty, !path.hasPrefix("http") else {
                 headerImage = nil
                 return
             }
-            headerImage = await RecipeImageStore.loadDisplayImage(path: path)
+            headerImage = RecipeImageStore.cachedImage(path: path)
+            let loaded = await RecipeImageStore.loadDisplayImage(path: path)
+            if Task.isCancelled { return }
+            headerImage = loaded
         }
     }
     
     private func scaledIngredient(_ ingredient: RecipeIngredient) -> String {
+        let amount = RecipeService.scaledAmountString(for: ingredient, multiplier: servingsMultiplier)
         let unit = ingredient.unit ?? ""
         let name = ingredient.name ?? ""
-            let rawAmount = ingredient.rawAmountString
-            
-            guard
-                let servingsString = recipe.servings,
-                let originalServings = Double(servingsString),
-                originalServings > 0,
-                let baseAmount = RecipeService.parseAmountString(rawAmount)
-        else {
-            return "\(rawAmount) \(unit) \(name)".trimmingCharacters(in: .whitespaces)
-        }
-        
-        let scale = Double(currentServings) / originalServings
-        let scaled = baseAmount * scale
-        let formatted: String
-        if scaled.truncatingRemainder(dividingBy: 1) == 0 {
-            formatted = String(Int(scaled))
-        } else {
-            formatted = String(format: "%.2f", scaled)
-        }
-        
-        return "\(formatted) \(unit) \(name)".trimmingCharacters(in: .whitespaces)
+        return [amount, unit, name]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
     
     private func toggleFavorite() {
@@ -2367,7 +2633,8 @@ struct ModernRecipeDetailView: View {
             let added = try RecipeService.addIngredientToShoppingList(
                 ingredient,
                 recipe: recipe,
-                in: viewContext
+                in: viewContext,
+                servingsMultiplier: servingsMultiplier
             )
             if added == 0 {
                 lightHaptic()
@@ -2422,13 +2689,17 @@ struct ModernRecipeDetailView: View {
     
     private func deleteRecipe() {
         let imagePath = recipe.imageUrl
+        let timerStepIDs = [RecipeTimerStepID.cookTime(for: recipe)] + recipe.recipeSteps.map(\.id)
         viewContext.delete(recipe)
 
         if viewContext.inkSlateSave(module: "Recipes") {
+            recipeTimers.cancelTimers(for: timerStepIDs)
             Task {
                 await deleteRecipeImageAsset(at: imagePath)
             }
             dismiss()
+        } else {
+            viewContext.rollback()
         }
     }
 
@@ -2436,9 +2707,9 @@ struct ModernRecipeDetailView: View {
         guard let path, !path.isEmpty, path != keepRecordName else { return }
         if RecipeImageStore.isCloudRecordName(path) {
             try? await CloudKitAssetService.shared.deleteRecipePhoto(recordName: path)
-        } else {
-            RecipeImageStore.deleteImage(at: path)
         }
+        // Also drop the on-device copy (cache + disk) of a synced photo.
+        RecipeImageStore.deleteImage(at: path)
     }
 }
 
@@ -2489,6 +2760,7 @@ struct AddRecipeIngredientsToListView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.managedObjectContext) private var viewContext
     let recipe: Recipe
+    var servingsMultiplier: Double = 1.0
     var onAdded: ((Int) -> Void)? = nil
     
     @State private var selectedObjectIDs: Set<NSManagedObjectID> = []
@@ -2497,9 +2769,7 @@ struct AddRecipeIngredientsToListView: View {
     @State private var addedCount = 0
     
     private var ingredients: [RecipeIngredient] {
-        recipe.ingredientsArray.sorted {
-            ($0.name ?? "").localizedCaseInsensitiveCompare($1.name ?? "") == .orderedAscending
-        }
+        recipe.ingredientsArray
     }
     
     private var allSelected: Bool {
@@ -2545,7 +2815,7 @@ struct AddRecipeIngredientsToListView: View {
                                                     .font(DesignSystem.Typography.body)
                                                     .foregroundColor(DesignSystem.Colors.textPrimary)
                                                 let quantity = [
-                                                    ingredient.rawAmountString,
+                                                    RecipeService.scaledAmountString(for: ingredient, multiplier: servingsMultiplier),
                                                     ingredient.unit ?? ""
                                                 ]
                                                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -2650,7 +2920,8 @@ struct AddRecipeIngredientsToListView: View {
             let added = try RecipeService.addRecipeIngredientsToShoppingList(
                 recipe: recipe,
                 in: viewContext,
-                ingredients: selectedIngredients
+                ingredients: selectedIngredients,
+                servingsMultiplier: servingsMultiplier
             )
             didAdd = true
             if added == 0 {
@@ -2804,6 +3075,7 @@ struct EnhancedCookModeView: View {
                         .foregroundColor(DesignSystem.Colors.textSecondary)
                 }
             }
+            .macAdaptiveSheetFrame(minWidth: 550, idealWidth: 700, minHeight: 500, idealHeight: 650)
         }
         .onAppear {
             viewModel.loadSteps(from: recipe.recipeSteps)
@@ -2887,7 +3159,7 @@ struct ShoppingListMainView: View {
             NSSortDescriptor(keyPath: \ShoppingItemEntity.isChecked, ascending: true),
             NSSortDescriptor(keyPath: \ShoppingItemEntity.createdDate, ascending: false)
         ],
-        animation: .spring()
+        animation: .default
     )
     private var shoppingSections: SectionedFetchResults<String?, ShoppingItemEntity>
     
@@ -3074,20 +3346,56 @@ struct ShoppingListMainView: View {
 
     private func addQuickItem() {
         let trimmedName = quickName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAmount = quickAmount.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUnit = quickUnit.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedCustomCategory = quickCustomCategory.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { return }
         if quickCategory == .other && trimmedCustomCategory.isEmpty { return }
 
+        let resolvedCategory: String = {
+            if quickCategory == .other {
+                return trimmedCustomCategory.isEmpty ? "Other" : trimmedCustomCategory
+            } else {
+                return quickCategory.rawValue
+            }
+        }()
+
         let fetchRequest: NSFetchRequest<ShoppingItemEntity> = ShoppingItemEntity.fetchRequest()
-        fetchRequest.predicate = NSPredicate(
-            format: "name ==[cd] %@ AND isChecked == NO",
-            trimmedName
-        )
+        fetchRequest.predicate = NSPredicate(format: "name ==[cd] %@", trimmedName)
+        fetchRequest.sortDescriptors = [NSSortDescriptor(keyPath: \ShoppingItemEntity.isChecked, ascending: true)]
         fetchRequest.fetchLimit = 1
         
-        if let existing = try? viewContext.fetch(fetchRequest), !existing.isEmpty {
-            lightHaptic()
-            showFeedback("“\(trimmedName)” is already on your list")
+        if let existing = (try? viewContext.fetch(fetchRequest))?.first {
+            if !existing.isChecked {
+                lightHaptic()
+                showFeedback("“\(trimmedName)” is already on your list")
+                return
+            }
+
+            existing.isChecked = false
+            if !trimmedAmount.isEmpty {
+                existing.amount = trimmedAmount
+            }
+            if !trimmedUnit.isEmpty {
+                existing.unit = trimmedUnit
+            }
+            if quickCategory != .general {
+                existing.category = resolvedCategory
+            }
+            existing.modifiedDate = Date()
+
+            if viewContext.inkSlateSave(module: "Recipes") {
+                lightHaptic()
+                quickName = ""
+                quickAmount = ""
+                quickUnit = ""
+                quickCategory = .general
+                quickCustomCategory = ""
+                quickNameFocused = true
+                showFeedback("Moved “\(trimmedName)” back to your list")
+            } else {
+                viewContext.rollback()
+            }
             return
         }
 
@@ -3097,15 +3405,8 @@ struct ShoppingListMainView: View {
         item.createdDate = now
         item.modifiedDate = now  // Critical for CloudKit sync
         item.name = trimmedName
-        item.amount = quickAmount.trimmingCharacters(in: .whitespacesAndNewlines)
-        item.unit = quickUnit.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedCategory: String = {
-            if quickCategory == .other {
-                return trimmedCustomCategory.isEmpty ? "Other" : trimmedCustomCategory
-            } else {
-                return quickCategory.rawValue
-            }
-        }()
+        item.amount = trimmedAmount
+        item.unit = trimmedUnit
         item.category = resolvedCategory
         item.isChecked = false
 
@@ -3117,6 +3418,8 @@ struct ShoppingListMainView: View {
             quickCategory = .general
             quickCustomCategory = ""
             quickNameFocused = true
+        } else {
+            viewContext.rollback()
         }
     }
 
@@ -3146,11 +3449,15 @@ struct ShoppingListMainView: View {
         if viewContext.inkSlateSave(module: "Recipes") {
             showDoneSection = false
             showFeedback("Cleared \(items.count) checked item\(items.count == 1 ? "" : "s")")
+        } else {
+            viewContext.rollback()
         }
     }
     
     private func saveContext() {
-        _ = viewContext.inkSlateSave(module: "Recipes")
+        if !viewContext.inkSlateSave(module: "Recipes") {
+            viewContext.rollback()
+        }
     }
 }
 
@@ -3180,10 +3487,12 @@ struct ShoppingItemEditorView: View {
                 
                 Section("Category") {
                     Picker("Category", selection: $category) {
-                        ForEach(ShoppingCategory.allCases.filter { $0 != .other }, id: \.rawValue) { cat in
+                        ForEach(ShoppingCategory.allCases, id: \.rawValue) { cat in
                             Label(cat.rawValue, systemImage: cat.icon).tag(cat.rawValue)
                         }
-                        if !category.isEmpty && !ShoppingCategory.allCases.contains(where: { $0.rawValue == category }) {
+                        if category.isEmpty {
+                            Text("None").tag("")
+                        } else if !ShoppingCategory.allCases.contains(where: { $0.rawValue == category }) {
                             Text(category).tag(category)
                         }
                     }
@@ -3230,6 +3539,8 @@ struct ShoppingItemEditorView: View {
         if viewContext.inkSlateSave(module: "Recipes") {
             lightHaptic()
             dismiss()
+        } else {
+            viewContext.rollback()
         }
     }
 }
@@ -3934,6 +4245,8 @@ struct PantrySectionView: View {
             quickQuantity = "1"
             quickUnit = ""
             lightHaptic()
+        } else {
+            viewContext.rollback()
         }
     }
     
@@ -3944,7 +4257,9 @@ struct PantrySectionView: View {
     }
     
     private func saveContext() {
-        _ = viewContext.inkSlateSave(module: "Pantry")
+        if !viewContext.inkSlateSave(module: "Pantry") {
+            viewContext.rollback()
+        }
     }
 }
 
@@ -4027,7 +4342,7 @@ private struct QuickAddPantryItemRow: View {
             HStack(spacing: DesignSystem.Spacing.sm) {
                 TextField("Qty", text: $quantity)
                     #if os(iOS)
-                    .keyboardType(.numberPad)
+                    .keyboardType(.numbersAndPunctuation)
                     #endif
                     .submitLabel(.done)
                     .onSubmit { if canSubmit { onCommit() } }
@@ -4125,7 +4440,7 @@ struct AddPantryItemView: View {
                             TextField("1", text: $quantity)
                                 .font(DesignSystem.Typography.title3)
                                 #if os(iOS)
-                                .keyboardType(.numberPad)
+                                .keyboardType(.numbersAndPunctuation)
                                 #endif
                                 .frame(width: 60)
                             
@@ -4218,7 +4533,7 @@ struct AddPantryItemView: View {
                         Text("Done")
                             .font(DesignSystem.Typography.title3)
                             .fontWeight(.medium)
-                            .foregroundColor(name.isEmpty ? DesignSystem.Colors.textTertiary : DesignSystem.Colors.textPrimary)
+                            .foregroundColor(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? DesignSystem.Colors.textTertiary : DesignSystem.Colors.textPrimary)
                     }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -4238,7 +4553,8 @@ struct AddPantryItemView: View {
         let item = PantryItemEntity(context: viewContext)
         item.id = UUID()
         item.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        item.quantity = quantity.isEmpty ? "1" : quantity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedQuantity = quantity.trimmingCharacters(in: .whitespacesAndNewlines)
+        item.quantity = trimmedQuantity.isEmpty ? "1" : trimmedQuantity
         item.unit = unit
         item.category = category.rawValue
         item.createdDate = now
@@ -4249,6 +4565,8 @@ struct AddPantryItemView: View {
         if viewContext.inkSlateSave(module: "Pantry") {
             lightHaptic()
             dismiss()
+        } else {
+            viewContext.rollback()
         }
     }
 }
@@ -4280,7 +4598,7 @@ struct PantryItemEditorView: View {
                     TextField("Name", text: $name)
                     TextField("Quantity", text: $quantity)
                         #if os(iOS)
-                        .keyboardType(.numberPad)
+                        .keyboardType(.numbersAndPunctuation)
                         #endif
                     Picker("Unit", selection: $unit) {
                         ForEach(commonUnits, id: \.self) { u in
@@ -4350,6 +4668,8 @@ struct PantryItemEditorView: View {
         if viewContext.inkSlateSave(module: "Pantry") {
             lightHaptic()
             dismiss()
+        } else {
+            viewContext.rollback()
         }
     }
 }

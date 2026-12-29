@@ -3,6 +3,8 @@ import SwiftUI
 import Combine
 #if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
 #endif
 
 /// Sheet/detail selection wrapper — avoids retroactive `EKEvent: Identifiable` (can trap at launch on newer SDKs).
@@ -17,11 +19,14 @@ struct IdentifiedCalendarEvent: Identifiable {
 
 #if canImport(UIKit)
 func inkEventCalendarColor(for event: EKEvent) -> Color {
-    guard let cg = event.calendar.cgColor else { return .blue }
+    guard let cg = event.calendar?.cgColor else { return .blue }
     return Color(UIColor(cgColor: cg))
 }
 #else
-func inkEventCalendarColor(for event: EKEvent) -> Color { .blue }
+func inkEventCalendarColor(for event: EKEvent) -> Color {
+    guard let cg = event.calendar?.cgColor, let ns = NSColor(cgColor: cg) else { return .blue }
+    return Color(nsColor: ns)
+}
 #endif
 
 // MARK: - Calendar Manager
@@ -40,6 +45,8 @@ final class CalendarManager: ObservableObject {
 
     let store = EKEventStore()
     private let selectedCalendarsKey = "selectedCalendarIdentifiers"
+    private let hasCustomizedSelectionKey = "hasCustomizedCalendarSelection"
+    private var hasUserCustomizedSelection = false
     private var reloadTask: Task<Void, Never>?
     private var storeChangeTask: Task<Void, Never>?
     private var loadToken = UUID()
@@ -48,6 +55,7 @@ final class CalendarManager: ObservableObject {
 
     init() {
         authorizationStatus = EKEventStore.authorizationStatus(for: .event)
+        hasUserCustomizedSelection = UserDefaults.standard.bool(forKey: hasCustomizedSelectionKey)
         if let saved = UserDefaults.standard.array(forKey: selectedCalendarsKey) as? [String] {
             selectedCalendars = Set(saved)
         }
@@ -125,9 +133,29 @@ final class CalendarManager: ObservableObject {
 
     func loadCalendars() {
         allCalendars = store.calendars(for: .event)
-        if selectedCalendars.isEmpty {
-            selectedCalendars = Set(allCalendars.map { $0.calendarIdentifier })
-            saveCalendarSelection()
+        let validIDs = Set(allCalendars.map(\.calendarIdentifier))
+        if hasUserCustomizedSelection {
+            let pruned = selectedCalendars.intersection(validIDs)
+            if pruned != selectedCalendars {
+                selectedCalendars = pruned
+                saveCalendarSelection()
+            }
+        } else {
+            selectedCalendars = validIDs
+            UserDefaults.standard.set(Array(selectedCalendars), forKey: selectedCalendarsKey)
+        }
+    }
+
+    func resetSelection() {
+        selectedCalendars = []
+        hasUserCustomizedSelection = false
+        UserDefaults.standard.removeObject(forKey: selectedCalendarsKey)
+        UserDefaults.standard.removeObject(forKey: hasCustomizedSelectionKey)
+        if canReadEvents {
+            reloadEvents()
+        } else {
+            events = []
+            eventsByDay = [:]
         }
     }
 
@@ -148,10 +176,10 @@ final class CalendarManager: ObservableObject {
         let base = center ?? selectedDate
         let cal = dayCalendar
         let startOfBase = cal.startOfDay(for: base)
-        let startDate = cal.date(byAdding: .month, value: -18, to: startOfBase) ?? startOfBase
-        let endDate = cal.date(byAdding: .month, value: 18, to: startOfBase) ?? startOfBase
+        let startDate = cal.date(byAdding: .month, value: -24, to: startOfBase) ?? startOfBase
+        let endDate = cal.date(byAdding: .month, value: 24, to: startOfBase) ?? startOfBase
 
-        let visibleCalendarIDs: [String] = selectedCalendars.isEmpty
+        let visibleCalendarIDs: [String] = (!hasUserCustomizedSelection && selectedCalendars.isEmpty)
             ? allCalendars.map(\.calendarIdentifier)
             : allCalendars.compactMap { selectedCalendars.contains($0.calendarIdentifier) ? $0.calendarIdentifier : nil }
 
@@ -187,14 +215,10 @@ final class CalendarManager: ObservableObject {
         }
     }
 
-    /// Map an EventKit all-day timestamp to a local day key.
-    /// EventKit stores floating all-day values as GMT civil midnights after save.
+    /// Map an EventKit all-day timestamp to its local day key.
+    /// Per Apple's `EKEvent.h`, floating all-day dates are expressed in the local timezone.
     static func allDayCivilDay(from date: Date, displayCalendar cal: Calendar) -> Date {
-        var gmt = Calendar(identifier: .gregorian)
-        gmt.timeZone = TimeZone(secondsFromGMT: 0)!
-        let ymd = gmt.dateComponents([.year, .month, .day], from: date)
-        return cal.date(from: DateComponents(year: ymd.year, month: ymd.month, day: ymd.day))
-            ?? cal.startOfDay(for: date)
+        cal.startOfDay(for: date)
     }
 
     private static func groupEventsByDay(_ events: [EKEvent], calendar cal: Calendar) -> [Date: [EKEvent]] {
@@ -202,31 +226,39 @@ final class CalendarManager: ObservableObject {
 
         for event in events {
             if event.isAllDay {
-                // EventKit all-day end is exclusive (often start+1 day after save, even if you saved end == start).
-                let start = allDayCivilDay(from: event.startDate, displayCalendar: cal)
-                let endExclusive = allDayCivilDay(from: event.endDate, displayCalendar: cal)
-                if endExclusive <= start {
-                    dict[start, default: []].append(event)
+                // Per Apple's EKEvent.h, all-day endDate is inclusive (23:59:59 on the last day).
+                // Handle the edge case where endDate is exact local midnight on a subsequent day.
+                let startDay = allDayCivilDay(from: event.startDate, displayCalendar: cal)
+                let effectiveEndDate: Date
+                if event.endDate > startDay && cal.startOfDay(for: event.endDate) == event.endDate {
+                    effectiveEndDate = event.endDate.addingTimeInterval(-1)
                 } else {
-                    var d = start
-                    while d < endExclusive {
-                        dict[d, default: []].append(event)
-                        guard let next = cal.date(byAdding: .day, value: 1, to: d) else { break }
-                        d = next
-                    }
+                    effectiveEndDate = event.endDate
+                }
+                let endDay = max(startDay, allDayCivilDay(from: effectiveEndDate, displayCalendar: cal))
+                var d = startDay
+                while d <= endDay {
+                    dict[d, default: []].append(event)
+                    guard let next = cal.date(byAdding: .day, value: 1, to: d) else { break }
+                    let normalizedNext = cal.startOfDay(for: next)
+                    guard normalizedNext > d else { break }
+                    d = normalizedNext
                 }
             } else {
                 // Timed events: walk days with exclusive end semantics so an event that
                 // ends exactly at midnight does not paint the following day.
                 var d = cal.startOfDay(for: event.startDate)
                 while true {
-                    let dayEnd = cal.date(byAdding: .day, value: 1, to: d) ?? d
-                    if event.startDate < dayEnd && event.endDate > d {
+                    guard let rawNext = cal.date(byAdding: .day, value: 1, to: d) else { break }
+                    let dayEnd = cal.startOfDay(for: rawNext)
+                    guard dayEnd > d else { break }
+                    // `startDate >= d` keeps zero-length events that start exactly at midnight
+                    // (their end is not > d) while still excluding events that merely end at midnight.
+                    if event.startDate < dayEnd && (event.endDate > d || event.startDate >= d) {
                         dict[d, default: []].append(event)
                     }
                     guard event.endDate > dayEnd else { break }
-                    guard let next = cal.date(byAdding: .day, value: 1, to: d) else { break }
-                    d = next
+                    d = dayEnd
                 }
             }
         }
@@ -238,6 +270,7 @@ final class CalendarManager: ObservableObject {
     }
 
     func toggleCalendar(_ calendar: EKCalendar) {
+        hasUserCustomizedSelection = true
         if selectedCalendars.contains(calendar.calendarIdentifier) {
             selectedCalendars.remove(calendar.calendarIdentifier)
         } else {
@@ -248,6 +281,7 @@ final class CalendarManager: ObservableObject {
     }
 
     private func saveCalendarSelection() {
+        UserDefaults.standard.set(hasUserCustomizedSelection, forKey: hasCustomizedSelectionKey)
         UserDefaults.standard.set(Array(selectedCalendars), forKey: selectedCalendarsKey)
     }
 
@@ -256,11 +290,19 @@ final class CalendarManager: ObservableObject {
         loadEvents(center: selectedDate)
     }
 
-    func deleteEvent(_ event: EKEvent) {
+    /// Returns false (and tells the user) when EventKit refuses, e.g. a read-only or subscribed calendar.
+    @discardableResult
+    func deleteEvent(_ event: EKEvent) -> Bool {
         do {
             try store.remove(event, span: .thisEvent, commit: true)
             reloadEvents()
+            return true
         } catch {
+            ErrorHandlingService.shared.reportOperationFailure(
+                module: "Calendar",
+                detail: "Couldn't delete the event: \(error.localizedDescription)"
+            )
+            return false
         }
     }
 }

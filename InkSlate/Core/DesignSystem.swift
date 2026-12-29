@@ -33,14 +33,43 @@ extension Color {
     }
 }
 
+// MARK: - Appearance Propagation Environment Key
+private struct InkSlateAppearanceVersionKey: EnvironmentKey {
+    static let defaultValue: Int = 0
+}
+
+extension EnvironmentValues {
+    var inkSlateAppearanceVersion: Int {
+        get { self[InkSlateAppearanceVersionKey.self] }
+        set { self[InkSlateAppearanceVersionKey.self] = newValue }
+    }
+}
+
 // MARK: - Minimalist Design System
 struct DesignSystem {
     
     // MARK: - Colors
     struct Colors {
-        static var accent: Color { ThemeService.shared.accentColor }
-        static var accentLight: Color { ThemeService.shared.accentColor.opacity(0.75) }
-        static var accentDark: Color { ThemeService.shared.accentColor.opacity(0.95) }
+        static var accent: Color {
+            #if canImport(UIKit)
+            return Color(UIColor { traitCollection in
+                UIColor(ThemeService.shared.accentColor).resolvedColor(with: traitCollection)
+            })
+            #elseif canImport(AppKit)
+            return Color(nsColor: NSColor(name: nil) { appearance in
+                var resolved: NSColor = .controlAccentColor
+                appearance.performAsCurrentDrawingAppearance {
+                    let base = NSColor(ThemeService.shared.accentColor)
+                    resolved = base.usingColorSpace(.sRGB) ?? base
+                }
+                return resolved
+            })
+            #else
+            return ThemeService.shared.accentColor
+            #endif
+        }
+        static var accentLight: Color { accent.opacity(0.75) }
+        static var accentDark: Color { accent.opacity(0.95) }
         
         
         static let background = Color(light: Color(red: 0.98, green: 0.98, blue: 0.98),
@@ -78,20 +107,32 @@ struct DesignSystem {
     
     // MARK: - Typography - Minimalist
     struct Typography {
-        static let largeTitle = Font.system(size: 24, weight: .light, design: .default)
-        static let title1 = Font.system(size: 20, weight: .light, design: .default)
-        static let title2 = Font.system(size: 18, weight: .light, design: .default)
-        static let title3 = Font.system(size: 16, weight: .regular, design: .default)
+        private static var scale: CGFloat {
+            max(0.75, min(1.5, ThemeService.shared.fontSize / 16.0))
+        }
+
+        private static var design: Font.Design {
+            ThemeService.shared.dynamicFonts ? .default : .monospaced
+        }
+
+        private static func scaled(_ baseSize: CGFloat, weight: Font.Weight) -> Font {
+            Font.system(size: baseSize * scale, weight: weight, design: design)
+        }
+
+        static var largeTitle: Font { scaled(24, weight: .light) }
+        static var title1: Font { scaled(20, weight: .light) }
+        static var title2: Font { scaled(18, weight: .light) }
+        static var title3: Font { scaled(16, weight: .regular) }
         
-        static let headline = Font.system(size: 14, weight: .medium, design: .default)
-        static let body = Font.system(size: 15, weight: .regular, design: .default)
-        static let callout = Font.system(size: 12, weight: .regular, design: .default)
-        static let subheadline = Font.system(size: 11, weight: .regular, design: .default)
-        static let footnote = Font.system(size: 10, weight: .regular, design: .default)
-        static let caption = Font.system(size: 9, weight: .regular, design: .default)
+        static var headline: Font { scaled(14, weight: .medium) }
+        static var body: Font { scaled(15, weight: .regular) }
+        static var callout: Font { scaled(12, weight: .regular) }
+        static var subheadline: Font { scaled(11, weight: .regular) }
+        static var footnote: Font { scaled(10, weight: .regular) }
+        static var caption: Font { scaled(9, weight: .regular) }
         
-        static let button = Font.system(size: 12, weight: .medium, design: .default)
-        static let tabBar = Font.system(size: 8, weight: .regular, design: .default)
+        static var button: Font { scaled(12, weight: .medium) }
+        static var tabBar: Font { scaled(8, weight: .regular) }
     }
     
     // MARK: - Spacing - Minimalist
@@ -394,6 +435,7 @@ struct InkSlateFormCard<Content: View>: View {
     let title: String
     var subtitle: String? = nil
     @ViewBuilder var content: () -> Content
+    @Environment(\.inkSlateAppearanceVersion) private var appearanceVersion
 
     var body: some View {
         VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
@@ -426,6 +468,7 @@ struct InkSlateFormCard<Content: View>: View {
 struct VideoLinkButton: View {
     let rawURL: String
     @Environment(\.openURL) private var openURL
+    @Environment(\.inkSlateAppearanceVersion) private var appearanceVersion
     
     var body: some View {
         Button {

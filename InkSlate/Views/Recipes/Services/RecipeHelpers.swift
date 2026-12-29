@@ -9,7 +9,9 @@ func parseAmountString(_ text: String) -> Double? {
 
 // MARK: - Error Handling Helper
 
-func handleRecipeError(_: Error, context _: String = "") {}
+func handleRecipeError(_ error: Error, context: String = "") {
+    ErrorHandlingService.shared.handleError(error, context: context)
+}
 
 // MARK: - Validation Helpers
 

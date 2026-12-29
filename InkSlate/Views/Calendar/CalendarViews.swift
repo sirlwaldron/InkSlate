@@ -107,6 +107,11 @@ struct CalendarMainView: View {
             .inkSlateSheet(isPresented: $showingUpcomingEvents) {
                 UpcomingEventsListView(manager: manager)
             }
+            .onChange(of: showingUpcomingEvents) { _, isShowing in
+                if !isShowing {
+                    manager.loadEvents(center: currentMonth)
+                }
+            }
             .onAppear {
                 manager.refreshAuthorizationStatus()
                 if manager.canReadEvents {
@@ -387,6 +392,14 @@ struct MonthMiniView: View {
     }
 }
 
+// MARK: - Localized Weekday Symbols Helper
+private func localizedWeekdaySymbols(calendar: Calendar = .current) -> [String] {
+    let symbols = calendar.veryShortWeekdaySymbols
+    guard !symbols.isEmpty else { return ["S", "M", "T", "W", "T", "F", "S"] }
+    let startIndex = max(0, min(calendar.firstWeekday - 1, symbols.count - 1))
+    return Array(symbols[startIndex...]) + Array(symbols[..<startIndex])
+}
+
 // MARK: - Month Mini Grid
 struct MonthMiniGrid: View {
     let month: Date
@@ -415,7 +428,8 @@ struct MonthMiniGrid: View {
             }
         }
         
-        let remaining = 35 - dates.count
+        let remainder = dates.count % 7
+        let remaining = remainder == 0 ? 0 : (7 - remainder)
         if remaining > 0 {
             if let lastDate = dates.last {
                 for day in 1...remaining {
@@ -432,7 +446,7 @@ struct MonthMiniGrid: View {
     var body: some View {
         VStack(spacing: 2) {
             HStack(spacing: 2) {
-                ForEach(Array(["S", "M", "T", "W", "T", "F", "S"].enumerated()), id: \.offset) { index, day in
+                ForEach(Array(localizedWeekdaySymbols().enumerated()), id: \.offset) { _, day in
                     Text(day)
                         .font(.system(size: 8, weight: .medium))
                         .foregroundColor(DesignSystem.Colors.textTertiary)
@@ -709,7 +723,7 @@ struct MonthCalendarGrid: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                ForEach(Array(["S", "M", "T", "W", "T", "F", "S"].enumerated()), id: \.offset) { _, day in
+                ForEach(Array(localizedWeekdaySymbols().enumerated()), id: \.offset) { _, day in
                     Text(day)
                         .font(.system(size: 11, weight: .bold, design: .rounded))
                         .foregroundColor(DesignSystem.Colors.textTertiary)
@@ -981,6 +995,10 @@ struct EventDetailView: View {
     @State private var showingDeleteConfirmation = false
     @State private var showingEdit = false
     
+    private var canModifyEvent: Bool {
+        event.calendar?.allowsContentModifications == true
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -1004,7 +1022,7 @@ struct EventDetailView: View {
                                 if event.isAllDay {
                                     Text("All day")
                                 } else {
-                                    Text("\(formatDate(event.startDate)) – \(formatDate(event.endDate))")
+                                    Text(timeRangeText)
                                 }
                             }
                             .font(.system(size: 16, weight: .medium))
@@ -1046,21 +1064,23 @@ struct EventDetailView: View {
                             .stroke(DesignSystem.Colors.border.opacity(0.35), lineWidth: 1)
                     )
 
-                    Button(action: { showingDeleteConfirmation = true }) {
-                        HStack {
-                            Image(systemName: "trash")
-                            Text("Delete Event")
+                    if canModifyEvent {
+                        Button(action: { showingDeleteConfirmation = true }) {
+                            HStack {
+                                Image(systemName: "trash")
+                                Text("Delete Event")
+                            }
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(DesignSystem.Colors.error)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, DesignSystem.Spacing.lg)
+                            .background(
+                                RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg, style: .continuous)
+                                    .fill(DesignSystem.Colors.error.opacity(0.12))
+                            )
                         }
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(DesignSystem.Colors.error)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, DesignSystem.Spacing.lg)
-                        .background(
-                            RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg, style: .continuous)
-                                .fill(DesignSystem.Colors.error.opacity(0.12))
-                        )
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(DesignSystem.Spacing.xl)
             }
@@ -1068,8 +1088,10 @@ struct EventDetailView: View {
             .navigationTitle("Event Details")
             .inlineNavigationTitle()
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Edit") { showingEdit = true }
+                if canModifyEvent {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Edit") { showingEdit = true }
+                    }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button("Done") { dismiss() }
@@ -1081,8 +1103,9 @@ struct EventDetailView: View {
             .alert("Delete Event", isPresented: $showingDeleteConfirmation) {
                 Button("Cancel", role: .cancel) { }
                 Button("Delete", role: .destructive) {
-                    manager.deleteEvent(event)
-                    dismiss()
+                    if manager.deleteEvent(event) {
+                        dismiss()
+                    }
                 }
             } message: {
                 Text("Are you sure you want to delete this event?")
@@ -1095,6 +1118,18 @@ struct EventDetailView: View {
         formatter.dateStyle = .none
         formatter.timeStyle = .short
         return formatter.string(from: date)
+    }
+
+    /// Includes dates when the event spans more than one day (the time-only text was ambiguous).
+    private var timeRangeText: String {
+        let cal = Calendar.current
+        if cal.isDate(event.startDate, inSameDayAs: event.endDate) {
+            return "\(formatDate(event.startDate)) – \(formatDate(event.endDate))"
+        }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return "\(formatter.string(from: event.startDate)) – \(formatter.string(from: event.endDate))"
     }
 }
 
@@ -1883,20 +1918,17 @@ struct EventEditorView: View {
             notes = event.notes ?? ""
             selectedCalendar = event.calendar
             if event.isAllDay {
-                // Read floating all-day civil day (EventKit uses GMT midnight under the hood).
-                // EventKit all-day end is exclusive — convert to inclusive end for the UI.
-                startDate = Self.noon(
-                    on: Self.civilDay(fromAllDay: event.startDate, localCalendar: dayCalendar),
-                    calendar: dayCalendar
-                )
-                let endExclusive = Self.civilDay(fromAllDay: event.endDate, localCalendar: dayCalendar)
-                let startDay = dayCalendar.startOfDay(for: startDate)
-                if endExclusive <= startDay {
-                    endDate = startDate
+                // Per Apple's EKEvent.h, floating all-day dates are in local timezone with inclusive endDate.
+                let startDay = Self.civilDay(fromAllDay: event.startDate, localCalendar: dayCalendar)
+                let effectiveEnd: Date
+                if event.endDate > startDay && dayCalendar.startOfDay(for: event.endDate) == event.endDate {
+                    effectiveEnd = event.endDate.addingTimeInterval(-1)
                 } else {
-                    let inclusiveEnd = dayCalendar.date(byAdding: .day, value: -1, to: endExclusive) ?? startDay
-                    endDate = Self.noon(on: max(inclusiveEnd, startDay), calendar: dayCalendar)
+                    effectiveEnd = event.endDate
                 }
+                let endDay = max(startDay, Self.civilDay(fromAllDay: effectiveEnd, localCalendar: dayCalendar))
+                startDate = Self.noon(on: startDay, calendar: dayCalendar)
+                endDate = Self.noon(on: endDay, calendar: dayCalendar)
             } else {
                 startDate = event.startDate
                 endDate = event.endDate
@@ -1916,11 +1948,7 @@ struct EventEditorView: View {
     }
     
     private static func civilDay(fromAllDay date: Date, localCalendar cal: Calendar) -> Date {
-        var gmt = Calendar(identifier: .gregorian)
-        gmt.timeZone = TimeZone(secondsFromGMT: 0)!
-        let ymd = gmt.dateComponents([.year, .month, .day], from: date)
-        return cal.date(from: DateComponents(year: ymd.year, month: ymd.month, day: ymd.day))
-            ?? cal.startOfDay(for: date)
+        cal.startOfDay(for: date)
     }
     
     private func saveEvent() {
@@ -1957,23 +1985,13 @@ struct EventEditorView: View {
         eventToSave.calendar = calendar
         
         if isAllDay {
-            // Consensus from EventKit / Stack Overflow / working samples:
-            // 1) set isAllDay BEFORE dates
-            // 2) use local startOfDay
-            // 3) single-day: endDate == startDate (EventKit expands storage itself)
-            // 4) multi-day: exclusive end = day after last inclusive day
-            // 5) do NOT force a GMT timeZone (that shifts US timezones back one day)
+            // Per Apple's EKEvent.h: set isAllDay before dates, use local startOfDay,
+            // and pass inclusive endDate (EventKit normalizes it to 23:59:59 of that day).
             let startDay = dayCalendar.startOfDay(for: startDate)
             let endInclusive = dayCalendar.startOfDay(for: endDate)
             eventToSave.isAllDay = true
             eventToSave.startDate = startDay
-            if endInclusive <= startDay {
-                eventToSave.endDate = startDay
-            } else if let exclusiveEnd = dayCalendar.date(byAdding: .day, value: 1, to: endInclusive) {
-                eventToSave.endDate = exclusiveEnd
-            } else {
-                eventToSave.endDate = startDay
-            }
+            eventToSave.endDate = max(startDay, endInclusive)
         } else {
             eventToSave.isAllDay = false
             eventToSave.startDate = startDate
@@ -1986,6 +2004,9 @@ struct EventEditorView: View {
             manager.reloadEvents()
             dismiss()
         } catch let error {
+            if event != nil {
+                eventToSave.reset()
+            }
             isSaving = false
             errorMessage = "Failed to save event: \(error.localizedDescription)"
             showingError = true

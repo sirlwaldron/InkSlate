@@ -21,20 +21,26 @@ enum RecipeServiceError: LocalizedError {
 
 struct RecipeService {
     // MARK: - Amount Parsing
+
+    private static let maxValidAmount: Double = 1_000_000_000
     
     static func parseAmountString(_ text: String) -> Double? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         
         if let value = Double(trimmed) {
+            guard value.isFinite, value >= 0, value < maxValidAmount else { return nil }
             return value
         }
         
         let components = trimmed.split(separator: " ")
         if components.count == 2,
            let whole = Double(components[0]),
+           whole.isFinite, whole >= 0, whole < maxValidAmount,
            let fraction = parseFraction(String(components[1])) {
-            return whole + fraction
+            let total = whole + fraction
+            guard total.isFinite, total >= 0, total < maxValidAmount else { return nil }
+            return total
         }
         
         return parseFraction(trimmed)
@@ -45,10 +51,37 @@ struct RecipeService {
         guard parts.count == 2,
               let numerator = Double(parts[0].trimmingCharacters(in: .whitespaces)),
               let denominator = Double(parts[1].trimmingCharacters(in: .whitespaces)),
+              numerator.isFinite, denominator.isFinite,
               denominator != 0 else {
             return nil
         }
-        return numerator / denominator
+        let value = numerator / denominator
+        guard value.isFinite, value >= 0, value < maxValidAmount else { return nil }
+        return value
+    }
+
+    static func scaledAmountString(for ingredient: RecipeIngredient, multiplier: Double) -> String {
+        let rawAmount = ingredient.rawAmountString
+        guard multiplier != 1.0,
+              multiplier.isFinite, multiplier > 0,
+              let baseAmount = parseAmountString(rawAmount) else {
+            return rawAmount
+        }
+        let scaled = baseAmount * multiplier
+        guard scaled.isFinite, scaled >= 0, scaled < maxValidAmount else {
+            return rawAmount
+        }
+        if scaled == 0 {
+            return ""
+        }
+        if scaled.truncatingRemainder(dividingBy: 1) == 0 {
+            return String(Int(scaled))
+        }
+        var formatted = String(format: "%.2f", scaled)
+        while formatted.contains(".") && (formatted.hasSuffix("0") || formatted.hasSuffix(".")) {
+            formatted.removeLast()
+        }
+        return formatted
     }
     
     // MARK: - Recipe Creation Helpers
@@ -100,7 +133,7 @@ struct RecipeService {
         recipe.updateDetails(steps: steps, notes: notes)
         recipe.updateDietaryTags(dietaryTags)
         
-        for ingredientData in ingredients where ingredientData.hasName {
+        for (index, ingredientData) in ingredients.filter(\.hasName).enumerated() {
             let ingredient = RecipeIngredient(context: context)
             ingredient.id = UUID()
             ingredient.createdDate = Date()
@@ -110,6 +143,7 @@ struct RecipeService {
             ingredient.amount = parseAmountString(rawAmount) ?? 0.0
             ingredient.notes = rawAmount
             ingredient.unit = ingredientData.unit.trimmingCharacters(in: .whitespacesAndNewlines)
+            ingredient.sortOrder = Int16(min(index, Int(Int16.max)))
             ingredient.recipe = recipe
         }
         
@@ -119,12 +153,15 @@ struct RecipeService {
     // MARK: - Shopping List Helpers
     
     /// Adds recipe ingredients to the shopping list.
-    /// - Parameter ingredients: When non-nil, only these ingredients are added; otherwise all recipe ingredients.
+    /// - Parameters:
+    ///   - ingredients: When non-nil, only these ingredients are added; otherwise all recipe ingredients.
+    ///   - servingsMultiplier: Scale factor applied to ingredient amounts (defaults to 1.0).
     @discardableResult
     static func addRecipeIngredientsToShoppingList(
         recipe: Recipe,
         in context: NSManagedObjectContext,
-        ingredients selectedIngredients: [RecipeIngredient]? = nil
+        ingredients selectedIngredients: [RecipeIngredient]? = nil,
+        servingsMultiplier: Double = 1.0
     ) throws -> Int {
         let ingredients = selectedIngredients ?? recipe.ingredientsArray
         let now = Date()
@@ -152,11 +189,12 @@ struct RecipeService {
         for ingredient in ingredients {
             let normalized = (ingredient.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !normalized.isEmpty else { continue }
+            let scaledAmount = scaledAmountString(for: ingredient, multiplier: servingsMultiplier)
 
             if let existing = existingByName[normalized] {
                 if existing.isChecked {
                     existing.isChecked = false
-                    existing.amount = ingredient.rawAmountString
+                    existing.amount = scaledAmount
                     existing.unit = ingredient.unit ?? existing.unit
                     existing.fromRecipe = recipe.name
                     existing.modifiedDate = now
@@ -174,7 +212,7 @@ struct RecipeService {
             item.createdDate = now
             item.modifiedDate = now  // Critical for CloudKit sync
             item.name = ingredient.name ?? ""
-            item.amount = ingredient.rawAmountString
+            item.amount = scaledAmount
             item.unit = ingredient.unit ?? ""
             item.category = "Groceries"
             item.fromRecipe = recipe.name
@@ -182,8 +220,16 @@ struct RecipeService {
             addedCount += 1
         }
         
-        try context.saveWithCloudKitSync()
-        return addedCount
+        do {
+            try context.saveWithCloudKitSync()
+            if addedCount > 0 {
+                PersistenceController.shared.pingSyncToPeers()
+            }
+            return addedCount
+        } catch {
+            context.rollback()
+            throw error
+        }
     }
     
     /// Adds a single recipe ingredient to the shopping list.
@@ -191,16 +237,40 @@ struct RecipeService {
     static func addIngredientToShoppingList(
         _ ingredient: RecipeIngredient,
         recipe: Recipe,
-        in context: NSManagedObjectContext
+        in context: NSManagedObjectContext,
+        servingsMultiplier: Double = 1.0
     ) throws -> Int {
         try addRecipeIngredientsToShoppingList(
             recipe: recipe,
             in: context,
-            ingredients: [ingredient]
+            ingredients: [ingredient],
+            servingsMultiplier: servingsMultiplier
         )
     }
     
     // MARK: - Search Helpers
+
+    static func recipeMatchesQuery(_ recipe: Recipe, query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+
+        if recipe.name?.localizedCaseInsensitiveContains(trimmed) == true {
+            return true
+        }
+        if recipe.recipeDescription?.localizedCaseInsensitiveContains(trimmed) == true {
+            return true
+        }
+        if recipe.recipeNotes.localizedCaseInsensitiveContains(trimmed) {
+            return true
+        }
+        if recipe.recipeSteps.contains(where: { $0.instruction.localizedCaseInsensitiveContains(trimmed) }) {
+            return true
+        }
+        if recipe.ingredientsArray.contains(where: { $0.name?.localizedCaseInsensitiveContains(trimmed) == true }) {
+            return true
+        }
+        return false
+    }
     
     static func searchRecipes(
         _ recipes: [Recipe],
@@ -210,15 +280,10 @@ struct RecipeService {
     ) -> [Recipe] {
         var filtered = recipes
         
-        if !searchText.isEmpty {
-            let lowercased = searchText.lowercased()
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQuery.isEmpty {
             filtered = filtered.filter { recipe in
-                recipe.name?.localizedCaseInsensitiveContains(lowercased) == true ||
-                recipe.recipeDescription?.localizedCaseInsensitiveContains(lowercased) == true ||
-                recipe.instructions?.localizedCaseInsensitiveContains(lowercased) == true ||
-                recipe.ingredientsArray.contains { ingredient in
-                    ingredient.name?.localizedCaseInsensitiveContains(lowercased) == true
-                }
+                recipeMatchesQuery(recipe, query: trimmedQuery)
             }
         }
         
@@ -250,7 +315,7 @@ struct RecipeService {
         case .ratingLow:
             sorted.sort { $0.rating < $1.rating }
         case .quickest:
-            sorted.sort { ($0.prepTime + $0.cookTime) < ($1.prepTime + $1.cookTime) }
+            sorted.sort { (Int($0.prepTime) + Int($0.cookTime)) < (Int($1.prepTime) + Int($1.cookTime)) }
         }
         
         return sorted

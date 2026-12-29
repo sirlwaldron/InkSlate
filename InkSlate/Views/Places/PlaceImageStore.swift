@@ -7,8 +7,16 @@ import CoreData
 /// Local disk cache + CloudKit display helper for place cover photos.
 enum PlaceImageStore {
     private static let folderName = "PlaceImages"
-    private static var imageCache: [String: PlatformImage] = [:]
-    private static let cacheQueue = DispatchQueue(label: "com.inkslate.placeImageCache", attributes: .concurrent)
+    private static let imageCache: NSCache<NSString, PlatformImage> = {
+        let cache = NSCache<NSString, PlatformImage>()
+        cache.countLimit = 80
+        return cache
+    }()
+    @MainActor private static var isMigrating = false
+
+    static func clearCache() {
+        imageCache.removeAllObjects()
+    }
 
     static func isCloudRecordName(_ path: String) -> Bool {
         path.hasPrefix("PlacePhoto-")
@@ -31,7 +39,7 @@ enum PlaceImageStore {
         }
 
         let directoryURL = try imagesDirectoryURL()
-        let fileName = "\(placeID.uuidString).jpg"
+        let fileName = "\(placeID.uuidString)-\(UUID().uuidString.prefix(8)).jpg"
         let fileURL = directoryURL.appendingPathComponent(fileName, isDirectory: false)
         try data.write(to: fileURL, options: .atomic)
         #if os(iOS)
@@ -40,15 +48,13 @@ enum PlaceImageStore {
             ofItemAtPath: fileURL.path
         )
         #endif
-        cacheQueue.async(flags: .barrier) {
-            imageCache[fileName] = image
-        }
+        imageCache.setObject(image, forKey: fileName as NSString)
         return fileName
     }
 
     static func cachedImage(path: String?) -> PlatformImage? {
         guard let path, !path.isEmpty else { return nil }
-        return cacheQueue.sync { imageCache[path] }
+        return imageCache.object(forKey: path as NSString)
     }
 
     static func loadImage(path: String?) async -> PlatformImage? {
@@ -61,7 +67,7 @@ enum PlaceImageStore {
         return await Task.detached(priority: .utility) {
             guard let data = try? Data(contentsOf: fileURL),
                   let image = platformImage(from: data) else { return nil }
-            cacheQueue.async(flags: .barrier) { imageCache[path] = image }
+            imageCache.setObject(image, forKey: path as NSString)
             return image
         }.value
     }
@@ -95,9 +101,7 @@ enum PlaceImageStore {
     }
 
     private static func persistDownloadedCloudImage(_ image: PlatformImage, recordName: String) {
-        cacheQueue.async(flags: .barrier) {
-            imageCache[recordName] = image
-        }
+        imageCache.setObject(image, forKey: recordName as NSString)
         guard let data = normalizedJPEGData(from: image),
               let directoryURL = try? imagesDirectoryURL() else { return }
         let fileURL = diskFileURL(for: recordName, in: directoryURL)
@@ -121,18 +125,30 @@ enum PlaceImageStore {
             for fileURL in candidates {
                 guard let data = try? Data(contentsOf: fileURL),
                       let image = platformImage(from: data) else { continue }
-                cacheQueue.async(flags: .barrier) { imageCache[path] = image }
+                imageCache.setObject(image, forKey: path as NSString)
                 return image
             }
             return nil
         }.value
     }
 
+    /// Removes the CloudKit record and on-device copy of photos that belonged to deleted places.
+    static func discardPhotos(paths: [String]) {
+        let unique = Set(paths.filter { !$0.isEmpty })
+        guard !unique.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for path in unique {
+                if isCloudRecordName(path) {
+                    try? await CloudKitAssetService.shared.deletePhoto(recordName: path)
+                }
+                deleteImage(at: path)
+            }
+        }
+    }
+
     static func deleteImage(at path: String?) {
         guard let path, !path.isEmpty else { return }
-        cacheQueue.async(flags: .barrier) {
-            imageCache.removeValue(forKey: path)
-        }
+        imageCache.removeObject(forKey: path as NSString)
         guard let directoryURL = try? imagesDirectoryURL() else { return }
         let candidates = [
             diskFileURL(for: path, in: directoryURL),
@@ -146,6 +162,10 @@ enum PlaceImageStore {
     /// Uploads place covers that are still local-only so they sync across devices.
     @MainActor
     static func migrateLocalPhotosToCloudKit(in context: NSManagedObjectContext) async {
+        guard !isMigrating else { return }
+        isMigrating = true
+        defer { isMigrating = false }
+
         let request = Place.fetchRequest()
         request.predicate = NSPredicate(
             format: "photoURL != nil AND photoURL != '' AND NOT (photoURL BEGINSWITH %@) AND NOT (photoURL BEGINSWITH %@)",
@@ -157,7 +177,9 @@ enum PlaceImageStore {
         var didChange = false
         var localPathsToDelete: [String] = []
         for place in places {
-            guard let placeID = place.id,
+            guard !place.isDeleted,
+                  place.managedObjectContext != nil,
+                  let placeID = place.id,
                   let path = place.photoURL,
                   !path.isEmpty,
                   let image = await loadImage(path: path)
@@ -165,6 +187,12 @@ enum PlaceImageStore {
 
             do {
                 let recordName = try await CloudKitAssetService.shared.uploadPhoto(image, for: placeID)
+                guard !place.isDeleted,
+                      place.managedObjectContext != nil,
+                      place.photoURL == path else {
+                    try? await CloudKitAssetService.shared.deletePhoto(recordName: recordName)
+                    continue
+                }
                 place.photoURL = recordName
                 cacheSyncedImage(image, recordName: recordName)
                 localPathsToDelete.append(path)

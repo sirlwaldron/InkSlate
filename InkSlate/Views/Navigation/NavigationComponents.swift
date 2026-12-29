@@ -344,6 +344,7 @@ struct FloatingRadialLauncher: View {
     @State private var isHovering = false
     @State private var bloom: Bool = false
     @State private var presented: Bool = false
+    @State private var closeGeneration: Int = 0
     
     private let userDefaults = UserDefaults.standard
     private let cloudStore = NSUbiquitousKeyValueStore.default
@@ -394,6 +395,13 @@ struct FloatingRadialLauncher: View {
                 NotificationCenter.default
                     .publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)
                     .filter { ($0.object as? NSUbiquitousKeyValueStore) === cloudStore }
+                    .receive(on: DispatchQueue.main)
+            ) { _ in
+                loadMenuConfiguration()
+            }
+            .onReceive(
+                NotificationCenter.default
+                    .publisher(for: .inkSlateMenuConfigurationChanged)
                     .receive(on: DispatchQueue.main)
             ) { _ in
                 loadMenuConfiguration()
@@ -477,6 +485,7 @@ struct FloatingRadialLauncher: View {
     }
     
     private func openWithBloom() {
+        closeGeneration &+= 1
         if !presented {
             presented = true
         }
@@ -490,28 +499,29 @@ struct FloatingRadialLauncher: View {
     }
     
     private func closeWithSuckBack(external: Bool = false) {
+        guard presented || bloom || (!external && isMenuOpen) else { return }
+        closeGeneration &+= 1
+        let generation = closeGeneration
         withAnimation(.spring(response: 0.22, dampingFraction: 0.92)) {
             bloom = false
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            guard closeGeneration == generation else { return }
             presented = false
             if !external {
                 isMenuOpen = false
             }
         }
-        if external {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                if !isMenuOpen {
-                    presented = false
-                }
-            }
-        }
     }
     
     private func loadMenuConfiguration() {
+        cloudStore.synchronize()
+        
         let menuOrder: [String]?
         if let cloudOrder = cloudStore.array(forKey: menuOrderKey) as? [String], !cloudOrder.isEmpty {
             menuOrder = cloudOrder
+            // Persist cloud data back to UserDefaults for offline resilience
+            userDefaults.set(cloudOrder, forKey: menuOrderKey)
         } else if let localOrder = userDefaults.array(forKey: menuOrderKey) as? [String], !localOrder.isEmpty {
             menuOrder = localOrder
             cloudStore.set(localOrder, forKey: menuOrderKey)
@@ -522,19 +532,25 @@ struct FloatingRadialLauncher: View {
         
         if let savedOrder = menuOrder {
             let orderedItems = savedOrder.compactMap { MenuViewType(rawValue: $0) }
-            if !orderedItems.isEmpty {
-                visibleMenuItems = orderedItems
-            } else {
+            if orderedItems.isEmpty {
                 visibleMenuItems = MenuViewType.allCases
+            } else {
+                // Reconcile: append any new MenuViewType cases not in the saved order
+                let savedSet = Set(orderedItems)
+                let newItems = MenuViewType.allCases.filter { !savedSet.contains($0) }
+                visibleMenuItems = orderedItems + newItems
             }
         } else {
             visibleMenuItems = MenuViewType.allCases
         }
         
         let hiddenItemsData: [String]?
-        if let cloudHidden = cloudStore.array(forKey: hiddenMenuItemsKey) as? [String], !cloudHidden.isEmpty {
+        if cloudStore.object(forKey: hiddenMenuItemsKey) != nil,
+           let cloudHidden = cloudStore.array(forKey: hiddenMenuItemsKey) as? [String] {
             hiddenItemsData = cloudHidden
-        } else if let localHidden = userDefaults.array(forKey: hiddenMenuItemsKey) as? [String], !localHidden.isEmpty {
+            userDefaults.set(cloudHidden, forKey: hiddenMenuItemsKey)
+        } else if userDefaults.object(forKey: hiddenMenuItemsKey) != nil,
+                  let localHidden = userDefaults.array(forKey: hiddenMenuItemsKey) as? [String] {
             hiddenItemsData = localHidden
             cloudStore.set(localHidden, forKey: hiddenMenuItemsKey)
             cloudStore.synchronize()
@@ -543,7 +559,9 @@ struct FloatingRadialLauncher: View {
         }
         
         if let hiddenData = hiddenItemsData {
-            hiddenItems = Set(hiddenData.compactMap { MenuViewType(rawValue: $0) })
+            var parsed = Set(hiddenData.compactMap { MenuViewType(rawValue: $0) })
+            parsed.remove(.settings)
+            hiddenItems = parsed
         } else {
             hiddenItems = []
         }

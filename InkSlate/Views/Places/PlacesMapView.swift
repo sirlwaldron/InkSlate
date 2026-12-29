@@ -12,7 +12,7 @@ fileprivate let placesMapLog = Logger(subsystem: "com.lucas.InkSlateNew", catego
 extension Place {
     /// 0,0 (the Core Data default) means "no coordinate captured yet"
     var hasCoordinate: Bool {
-        !(latitude == 0 && longitude == 0)
+        !(latitude == 0 && longitude == 0) && CLLocationCoordinate2DIsValid(coordinate)
     }
 
     var coordinate: CLLocationCoordinate2D {
@@ -24,19 +24,30 @@ extension Place {
 
 struct PlacesMapView: View {
     @Environment(\.managedObjectContext) private var viewContext
+    @Environment(\.dismiss) private var dismiss
 
     @FetchRequest private var allPlaces: FetchedResults<Place>
+    @FetchRequest(
+        entity: PlaceCategory.entity(),
+        sortDescriptors: [NSSortDescriptor(keyPath: \PlaceCategory.name, ascending: true)]
+    ) private var allCategories: FetchedResults<PlaceCategory>
 
     @State private var cameraPosition: MapCameraPosition = .automatic
     @State private var selectedPlace: Place?
     @State private var detailPlace: Place?
+    @State private var editingPrefill: PlaceEditorPrefill?
+    #if os(iOS)
     @State private var selectedFeature: MapFeature?
+    @State private var resolveTask: Task<Void, Never>?
+    #endif
     @State private var resolvedItem: MKMapItem?
     @State private var isResolvingFeature = false
     @StateObject private var locationManager = LocationManager.shared
     
     @AppStorage("hasSeenLocationOnboarding") private var hasSeenLocationOnboarding = false
     @State private var showLocationOnboarding = false
+
+    @State private var visibleRegion: MKCoordinateRegion?
 
     init() {
         let request = NSFetchRequest<Place>(entityName: "Place")
@@ -66,38 +77,60 @@ struct PlacesMapView: View {
         }
     }
 
+    @ViewBuilder
+    private var mapView: some View {
+        #if os(iOS)
+        Map(position: $cameraPosition, selection: $selectedFeature) {
+            mapContent
+        }
+        #else
+        Map(position: $cameraPosition) {
+            mapContent
+        }
+        #endif
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
-            Map(position: $cameraPosition, selection: $selectedFeature) {
-                mapContent
-            }
-            .mapStyle(.standard(pointsOfInterest: .all))
-            .mapControls {
+            mapView
+                .mapStyle(.standard(pointsOfInterest: .all))
+                .mapControls {
+                    MapCompass()
+                    MapScaleView()
+                    #if os(iOS)
+                    MapUserLocationButton()
+                    #endif
+                }
+                .onMapCameraChange { context in
+                    visibleRegion = context.region
+                }
                 #if os(iOS)
-                MapCompass()
-                MapScaleView()
-                MapUserLocationButton()
-                #endif
-            }
-            .onChange(of: selectedFeature) {
-                if let feature = selectedFeature {
-                    isResolvingFeature = true
-                    selectedPlace = nil
-                    Task {
-                        let req = MKMapItemRequest(feature: feature)
-                        if let item = try? await req.mapItem {
+                .onChange(of: selectedFeature) {
+                    resolveTask?.cancel()
+                    resolveTask = nil
+                    if let feature = selectedFeature {
+                        isResolvingFeature = true
+                        selectedPlace = nil
+                        resolveTask = Task {
+                            let req = MKMapItemRequest(feature: feature)
+                            let item = try? await req.mapItem
+                            guard !Task.isCancelled else { return }
                             await MainActor.run {
+                                guard !Task.isCancelled else { return }
                                 resolvedItem = item
                                 isResolvingFeature = false
                             }
-                        } else {
-                            await MainActor.run { isResolvingFeature = false }
                         }
+                    } else {
+                        resolvedItem = nil
+                        isResolvingFeature = false
                     }
-                } else {
-                    resolvedItem = nil
                 }
-            }
+                .onDisappear {
+                    resolveTask?.cancel()
+                    resolveTask = nil
+                }
+                #endif
             .onAppear {
                 if !hasSeenLocationOnboarding {
                     showLocationOnboarding = true
@@ -118,7 +151,7 @@ struct PlacesMapView: View {
                 }
             }
 
-            if let place = selectedPlace {
+            if let place = selectedPlace, !place.isDeleted, place.managedObjectContext != nil, place.hasCoordinate {
                 PlaceMapCallout(place: place) {
                     detailPlace = place
                 } onDismiss: {
@@ -150,7 +183,9 @@ struct PlacesMapView: View {
                         Spacer()
                         Button {
                             withAnimation {
+                                #if os(iOS)
                                 selectedFeature = nil
+                                #endif
                                 resolvedItem = nil
                             }
                         } label: {
@@ -158,22 +193,17 @@ struct PlacesMapView: View {
                                 .foregroundColor(.secondary)
                         }
                     }
-                    Button(action: {
-                        let newPlace = Place(context: viewContext)
-                        newPlace.id = UUID()
-                        newPlace.name = item.name ?? "New Place"
-                        newPlace.latitude = item.placemark.coordinate.latitude
-                        newPlace.longitude = item.placemark.coordinate.longitude
-                        if let address = item.placemark.title {
-                            newPlace.address = address
+                    Menu {
+                        ForEach(allCategories) { category in
+                            Button(category.name ?? "Unnamed") {
+                                saveAndEditPlace(item: item, category: category)
+                            }
                         }
-                        newPlace.createdDate = Date()
-                        newPlace.modifiedDate = Date()
-                        _ = viewContext.inkSlateSave(module: "PlacesMap")
-                        detailPlace = newPlace
-                        selectedFeature = nil
-                        resolvedItem = nil
-                    }) {
+                        Divider()
+                        Button("No Category") {
+                            saveAndEditPlace(item: item, category: nil)
+                        }
+                    } label: {
                         Text("Add to Places")
                             .fontWeight(.semibold)
                             .frame(maxWidth: .infinity)
@@ -192,8 +222,104 @@ struct PlacesMapView: View {
         }
         .navigationTitle("Map")
         .inlineNavigationTitle()
+        .navigationBarBackButtonHidden(true)
+        .overlay(alignment: .topLeading) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(DesignSystem.Colors.textPrimary)
+                    .frame(width: 44, height: 44)
+                    .background(DesignSystem.Colors.surface)
+                    .clipShape(Circle())
+                    .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+            }
+            .padding(.leading, DesignSystem.Spacing.md)
+            .padding(.top, DesignSystem.Spacing.md)
+        }
+        .overlay(alignment: .trailing) {
+            VStack(spacing: 12) {
+                Button { zoom(by: 0.5) } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Circle())
+                        .shadow(color: .black.opacity(0.1), radius: 2, y: 1)
+                }
+                Button { zoom(by: 2.0) } label: {
+                    Image(systemName: "minus")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Circle())
+                        .shadow(color: .black.opacity(0.1), radius: 2, y: 1)
+                }
+            }
+            .padding(.trailing, DesignSystem.Spacing.md)
+        }
         .inkSlateSheet(item: $detailPlace) { place in
             PlaceDetailView(place: place)
+        }
+        .onChange(of: detailPlace) { _, newValue in
+            if newValue == nil, let place = selectedPlace,
+               place.isDeleted || place.managedObjectContext == nil || !place.hasCoordinate {
+                selectedPlace = nil
+            }
+        }
+        .onChange(of: mappablePlaces.map(\.objectID)) { _, validIDs in
+            if let place = selectedPlace,
+               place.isDeleted || place.managedObjectContext == nil || !place.hasCoordinate || !validIDs.contains(place.objectID) {
+                selectedPlace = nil
+            }
+        }
+        .inkSlateSheet(item: $editingPrefill) { prefill in
+            PlaceEditorView(category: prefill.category, place: nil, type: prefill.type, prefill: prefill)
+        }
+    }
+    
+    private func zoom(by factor: Double) {
+        guard let region = visibleRegion else { return }
+        let safeCenterLat = min(max(region.center.latitude, -89.999), 89.999)
+        let maxLatDelta = max(0.0005, min(180.0, 2.0 * (90.0 - abs(safeCenterLat))))
+        let latDelta = min(max(region.span.latitudeDelta * factor, 0.0005), maxLatDelta)
+        let lonDelta = min(max(region.span.longitudeDelta * factor, 0.0005), 360.0)
+        let newRegion = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: safeCenterLat, longitude: region.center.longitude),
+            span: MKCoordinateSpan(
+                latitudeDelta: latDelta,
+                longitudeDelta: lonDelta
+            )
+        )
+        withAnimation {
+            cameraPosition = .region(newRegion)
+        }
+    }
+
+    private func saveAndEditPlace(item: MKMapItem, category: PlaceCategory?) {
+        let inferredType: PlaceType = category.map { inferredPlaceType(for: $0) } ?? .place
+        let prefill = PlaceEditorPrefill(
+            name: item.name ?? "New Place",
+            address: item.placemark.title ?? "",
+            city: item.placemark.locality ?? "",
+            latitude: item.placemark.coordinate.latitude,
+            longitude: item.placemark.coordinate.longitude,
+            category: category,
+            type: inferredType,
+            preferUncategorized: category == nil
+        )
+        
+        #if os(iOS)
+        selectedFeature = nil
+        #endif
+        resolvedItem = nil
+        
+        // Use a short delay so the resolvedItem card dismiss animation finishes
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            editingPrefill = prefill
         }
     }
 
@@ -313,7 +439,7 @@ struct PlaceMapCallout: View {
 
                 HStack(spacing: DesignSystem.Spacing.xs) {
                     if place.isVisited {
-                        Label("\(place.rating)/10", systemImage: "checkmark.circle.fill")
+                        Label(place.rating > 0 ? "\(place.rating)/10" : "Visited", systemImage: "checkmark.circle.fill")
                             .font(DesignSystem.Typography.caption)
                             .foregroundColor(DesignSystem.Colors.success)
                     } else {
@@ -589,12 +715,16 @@ struct AddressAutocompleteField: View {
         Task { @MainActor in
             defer { isResolving = false }
             if let resolved = await completer.resolve(result) {
-                suppressSearchForNextChange = true
+                let newValue: String
                 switch mode {
                 case .address:
-                    text = resolved.address
+                    newValue = resolved.address
                 case .placeName:
-                    text = resolved.name ?? result.title
+                    newValue = resolved.name ?? result.title
+                }
+                if newValue != text {
+                    suppressSearchForNextChange = true
+                    text = newValue
                 }
                 onResolved(resolved)
             }
@@ -649,9 +779,12 @@ enum PlaceGeocodingBackfill {
                         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
                     guard !parts.isEmpty else { return nil }
-                    let key = place.id?.uuidString ?? place.objectID.uriRepresentation().absoluteString
+                    let query = parts.joined(separator: ", ")
+                    let placeID = place.id?.uuidString ?? place.objectID.uriRepresentation().absoluteString
+                    let normalizedAddress = query.lowercased()
+                    let key = "\(placeID)|\(normalizedAddress)"
                     guard (failCounts[key] ?? 0) < maxFailuresPerPlace else { return nil }
-                    return Candidate(objectID: place.objectID, key: key, query: parts.joined(separator: ", "))
+                    return Candidate(objectID: place.objectID, key: key, query: query)
                 }
             }
 
@@ -709,11 +842,18 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     override init() {
         super.init()
         manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyBest
+        // The map only needs a rough position; "best" accuracy with continuous updates kept the GPS
+        // running (battery) for as long as the app stayed in the foreground.
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        manager.distanceFilter = 100
     }
     
     func requestAuthorization() {
+        #if os(macOS)
+        manager.requestAlwaysAuthorization()
+        #else
         manager.requestWhenInUseAuthorization()
+        #endif
     }
     
     func startUpdating() {
@@ -723,16 +863,27 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         if let location = locations.last {
             userLocation = location.coordinate
+            // One fix is enough; stop so location services don't stay on.
+            manager.stopUpdatingLocation()
         }
     }
     
     func locationManager(_ manager: CLLocationManager, didChangeAuthorization status: CLAuthorizationStatus) {
+        #if os(macOS)
+        if status == .authorized || status == .authorizedAlways {
+            isAuthorized = true
+            startUpdating()
+        } else {
+            isAuthorized = false
+        }
+        #else
         if status == .authorizedWhenInUse || status == .authorizedAlways {
             isAuthorized = true
             startUpdating()
         } else {
             isAuthorized = false
         }
+        #endif
     }
 }
 

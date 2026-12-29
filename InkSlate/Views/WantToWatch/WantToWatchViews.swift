@@ -45,6 +45,11 @@ struct WantToWatchMainView: View {
     @State private var selectedCategory: String? = nil
     @State private var showingStats = false
     @State private var selectedSearchItem: TMDBItem?
+    @State private var selectedLibraryItem: WantToWatchItem?
+
+    private var trimmedSearchText: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     enum WatchFilter: String, CaseIterable {
         case upNext = "Up Next"
@@ -136,16 +141,16 @@ struct WantToWatchMainView: View {
 
                         if isSearching {
                             statusBlock(icon: nil, title: "Searching…", message: nil, showProgress: true)
-                        } else if let error = searchErrorMessage, !searchText.isEmpty {
+                        } else if let error = searchErrorMessage, !trimmedSearchText.isEmpty {
                             statusBlock(
                                 icon: "exclamationmark.triangle",
                                 title: "Search unavailable",
                                 message: error,
                                 showProgress: false
                             )
-                        } else if !searchText.isEmpty && !searchResults.isEmpty {
+                        } else if !trimmedSearchText.isEmpty && !searchResults.isEmpty {
                             searchResultsSection
-                        } else if !searchText.isEmpty && searchResults.isEmpty {
+                        } else if !trimmedSearchText.isEmpty && searchResults.isEmpty {
                             statusBlock(
                                 icon: "magnifyingglass",
                                 title: "No results",
@@ -157,6 +162,13 @@ struct WantToWatchMainView: View {
                                 icon: "popcorn",
                                 title: "Your shelves are empty",
                                 message: "Search above to add movies and shows",
+                                showProgress: false
+                            )
+                        } else if filteredItems.isEmpty {
+                            statusBlock(
+                                icon: "line.3.horizontal.decrease.circle",
+                                title: "No matching items",
+                                message: "Try changing your category or watch filter",
                                 showProgress: false
                             )
                         } else {
@@ -173,14 +185,25 @@ struct WantToWatchMainView: View {
                     if selectedCategory == "cartoon" {
                         selectedCategory = "tv"
                     }
+                    deduplicateItems()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .cloudKitDataRefreshed)) { _ in
+                    deduplicateItems()
                 }
                 .inkSlateSheet(isPresented: $showingStats) {
                     WatchStatsView(items: allItems)
                 }
                 .inkSlateSheet(item: $selectedSearchItem) { item in
-                    TMDBItemDetailView(item: item, onAdd: {
-                        addToWantToWatch(item)
-                    })
+                    TMDBItemDetailView(
+                        item: item,
+                        isInLibrary: isItemInLibrary(item),
+                        onAdd: {
+                            addToWantToWatch(item)
+                        }
+                    )
+                }
+                .inkSlateSheet(item: $selectedLibraryItem) { item in
+                    ItemDetailView(item: item)
                 }
                 .keyboardDismissToolbar()
             }
@@ -238,7 +261,7 @@ struct WantToWatchMainView: View {
 
     private var filterSection: some View {
         Group {
-            if searchText.isEmpty {
+            if trimmedSearchText.isEmpty {
                 VStack(spacing: DesignSystem.Spacing.sm) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: DesignSystem.Spacing.sm) {
@@ -322,7 +345,9 @@ struct WantToWatchMainView: View {
             // Filtered category → full poster grid (~4–5 across)
             LazyVGrid(columns: WatchShelfLayout.gridColumns, spacing: WatchShelfLayout.gridSpacing) {
                 ForEach(filteredItems, id: \.objectID) { item in
-                    WatchPosterCard(item: item)
+                    WatchPosterCard(item: item) { selected in
+                        selectedLibraryItem = selected
+                    }
                 }
             }
             .padding(.horizontal, DesignSystem.Spacing.lg)
@@ -331,7 +356,9 @@ struct WantToWatchMainView: View {
             LazyVStack(spacing: DesignSystem.Spacing.xl) {
                 ForEach(orderedCategories, id: \.self) { category in
                     if let items = groupedItems[category], !items.isEmpty {
-                        WatchShelfSection(category: category, items: items)
+                        WatchShelfSection(category: category, items: items) { selected in
+                            selectedLibraryItem = selected
+                        }
                     }
                 }
             }
@@ -354,12 +381,17 @@ struct WantToWatchMainView: View {
             .padding(.horizontal, DesignSystem.Spacing.lg)
 
             LazyVGrid(columns: WatchShelfLayout.gridColumns, spacing: WatchShelfLayout.gridSpacing) {
-                ForEach(searchResults, id: \.id) { item in
-                    SearchPosterCard(item: item, onAdd: {
-                        addToWantToWatch(item)
-                    }, onTitleTap: {
-                        selectedSearchItem = item
-                    })
+                ForEach(searchResults, id: \.uniqueKey) { item in
+                    SearchPosterCard(
+                        item: item,
+                        isInLibrary: isItemInLibrary(item),
+                        onAdd: {
+                            addToWantToWatch(item)
+                        },
+                        onTitleTap: {
+                            selectedSearchItem = item
+                        }
+                    )
                 }
             }
             .padding(.horizontal, DesignSystem.Spacing.lg)
@@ -395,11 +427,22 @@ struct WantToWatchMainView: View {
     }
 
     private func getCount(for filter: WatchFilter) -> Int {
-        switch filter {
-        case .upNext: return notWatchedItems.count
-        case .watched: return watchedItems.count
-        case .all: return allItems.count
+        let base: [WantToWatchItem]
+        if let category = selectedCategory {
+            base = allItems.filter { $0.watchShelfCategory == category }
+        } else {
+            base = Array(allItems)
         }
+        switch filter {
+        case .upNext: return base.filter { !$0.isWatched }.count
+        case .watched: return base.filter { $0.isWatched }.count
+        case .all: return base.count
+        }
+    }
+
+    private func isItemInLibrary(_ item: TMDBItem) -> Bool {
+        let targetIsMovie = item.isMovie
+        return allItems.contains { !$0.isDeleted && Int($0.tmdbId) == item.id && $0.isMovie == targetIsMovie }
     }
 
     private func performSearch(_ query: String) {
@@ -445,16 +488,16 @@ struct WantToWatchMainView: View {
         }
     }
 
-    private func addToWantToWatch(_ item: TMDBItem) {
-        guard item.mediaType == "movie" || item.mediaType == "tv" else { return }
+    @discardableResult
+    private func addToWantToWatch(_ item: TMDBItem) -> Bool {
+        guard item.mediaType == "movie" || item.mediaType == "tv" else { return false }
 
+        let isMovie = item.mediaType == "movie"
         let dupReq: NSFetchRequest<WantToWatchItem> = WantToWatchItem.fetchRequest()
         dupReq.fetchLimit = 1
-        dupReq.predicate = NSPredicate(format: "tmdbId == %d AND isMovie == %@", item.id, NSNumber(value: item.mediaType == "movie"))
+        dupReq.predicate = NSPredicate(format: "tmdbId == %d AND isMovie == %@", item.id, NSNumber(value: isMovie))
         if let existing = try? viewContext.fetch(dupReq), !existing.isEmpty {
-            searchText = ""
-            searchResults = []
-            return
+            return true
         }
 
         let newItem = WantToWatchItem(context: viewContext)
@@ -467,18 +510,59 @@ struct WantToWatchMainView: View {
         newItem.posterPath = item.posterPath
         newItem.backdropPath = item.backdropPath
         newItem.rating = item.rating
-        newItem.isMovie = item.mediaType == "movie"
+        newItem.isMovie = isMovie
         newItem.releaseDate = TMDBService.shared.parseDate(item.releaseDate ?? item.firstAirDate)
         newItem.isWatched = false
-        newItem.mediaCategory = item.mediaType == "movie" ? "movie" : "tv"
-
-        Task {
-            await determineAndSetCategory(for: newItem)
-        }
+        newItem.mediaCategory = isMovie ? "movie" : "tv"
 
         if viewContext.inkSlateSave(module: "WantToWatch") {
-            searchText = ""
-            searchResults = []
+            // Only look up the richer category once the item is really saved.
+            Task {
+                await determineAndSetCategory(for: newItem)
+            }
+            return true
+        } else {
+            // Don't leave an unsaved copy behind: the duplicate check above would see it and silently
+            // swallow the next attempt, and it would be saved along with some unrelated later change.
+            viewContext.delete(newItem)
+            return false
+        }
+    }
+
+    /// Two devices adding the same title before syncing leaves duplicates. Keep one per (tmdbId, isMovie).
+    /// The keeper is chosen deterministically (oldest created, then id) so that every device keeps the
+    /// same item and none of them deletes "the other" copy; watched state is merged into the keeper.
+    private func deduplicateItems() {
+        var groups: [String: [WantToWatchItem]] = [:]
+        for item in allItems where item.tmdbId != 0 && !item.isDeleted && item.managedObjectContext != nil {
+            groups["\(item.tmdbId)-\(item.isMovie)", default: []].append(item)
+        }
+
+        var changed = false
+        for items in groups.values where items.count > 1 {
+            let sorted = items.sorted {
+                let a = $0.createdDate ?? .distantFuture
+                let b = $1.createdDate ?? .distantFuture
+                if a != b { return a < b }
+                return ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "")
+            }
+            guard let keeper = sorted.first else { continue }
+            let duplicates = sorted.dropFirst()
+            if !keeper.isWatched, let watched = duplicates.filter({ $0.isWatched }).min(by: {
+                ($0.watchedDate ?? .distantFuture) < ($1.watchedDate ?? .distantFuture)
+            }) {
+                keeper.isWatched = true
+                keeper.watchedDate = watched.watchedDate ?? Date()
+                keeper.modifiedDate = Date()
+            }
+            for duplicate in duplicates {
+                viewContext.delete(duplicate)
+            }
+            changed = true
+        }
+
+        if changed {
+            _ = viewContext.inkSlateSave(module: "WantToWatch")
         }
     }
 
@@ -512,6 +596,8 @@ struct WantToWatchMainView: View {
 struct WatchShelfSection: View {
     let category: String
     let items: [WantToWatchItem]
+    let onSelect: (WantToWatchItem) -> Void
+    @State private var containerWidth: CGFloat = 390
 
     var categoryTitle: String {
         switch category {
@@ -541,6 +627,9 @@ struct WatchShelfSection: View {
     }
 
     var body: some View {
+        let posterWidth = WatchShelfLayout.shelfPosterWidth(containerWidth: containerWidth)
+        let rowHeight = posterWidth * WatchShelfLayout.posterAspect + 56
+
         VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
             HStack(spacing: 8) {
                 Image(systemName: categoryIcon)
@@ -565,41 +654,39 @@ struct WatchShelfSection: View {
             }
             .padding(.horizontal, DesignSystem.Spacing.lg)
 
-            GeometryReader { geo in
-                let posterWidth = WatchShelfLayout.shelfPosterWidth(containerWidth: geo.size.width)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: WatchShelfLayout.shelfSpacing) {
-                        ForEach(items, id: \.objectID) { item in
-                            WatchPosterCard(item: item)
-                                .frame(width: posterWidth)
-                        }
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: WatchShelfLayout.shelfSpacing) {
+                    ForEach(items, id: \.objectID) { item in
+                        WatchPosterCard(item: item, onSelect: onSelect)
+                            .frame(width: posterWidth)
                     }
-                    .padding(.horizontal, DesignSystem.Spacing.lg)
                 }
+                .padding(.horizontal, DesignSystem.Spacing.lg)
             }
-            .frame(height: shelfRowHeight)
+            .frame(height: rowHeight)
         }
-    }
-
-    private var shelfRowHeight: CGFloat {
-        // Sized for ~4.4 posters across a typical phone width, plus title/meta.
-        let sampleWidth = WatchShelfLayout.shelfPosterWidth(containerWidth: 390)
-        return sampleWidth * WatchShelfLayout.posterAspect + 48
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if newWidth > 0 {
+                containerWidth = newWidth
+            }
+        }
     }
 }
 
 // MARK: - Poster Card (library item)
 struct WatchPosterCard: View {
     @ObservedObject var item: WantToWatchItem
+    let onSelect: (WantToWatchItem) -> Void
     @Environment(\.managedObjectContext) private var viewContext
-    @State private var showDetails = false
     @State private var showDeleteConfirmation = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 Button {
-                    showDetails = true
+                    onSelect(item)
                 } label: {
                     posterImage
                 }
@@ -625,7 +712,7 @@ struct WatchPosterCard: View {
             }
 
             Button {
-                showDetails = true
+                onSelect(item)
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title ?? "Unknown")
@@ -683,25 +770,28 @@ struct WatchPosterCard: View {
         } message: {
             Text("Remove \"\(item.title ?? "this item")\" from your list?")
         }
-        .inkSlateSheet(isPresented: $showDetails) {
-            ItemDetailView(item: item)
-        }
     }
 
     private var posterImage: some View {
         ZStack(alignment: .bottomLeading) {
-            AsyncImage(url: item.posterURL) { phase in
-                switch phase {
-                case .success(let image):
-                    image
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                case .failure:
-                    posterPlaceholder
-                case .empty:
-                    posterPlaceholder
-                        .overlay(ProgressView().controlSize(.mini))
-                @unknown default:
+            Group {
+                if let posterURL = item.posterURL {
+                    AsyncImage(url: posterURL) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                        case .failure:
+                            posterPlaceholder
+                        case .empty:
+                            posterPlaceholder
+                                .overlay(ProgressView().controlSize(.mini))
+                        @unknown default:
+                            posterPlaceholder
+                        }
+                    }
+                } else {
                     posterPlaceholder
                 }
             }
@@ -766,9 +856,25 @@ struct WatchPosterCard: View {
 // MARK: - Search Poster Card
 struct SearchPosterCard: View {
     let item: TMDBItem
-    let onAdd: () -> Void
+    let isInLibrary: Bool
+    let onAdd: () -> Bool
     var onTitleTap: (() -> Void)? = nil
-    @State private var isAdded = false
+    @State private var isAdded: Bool
+
+    init(
+        item: TMDBItem,
+        isInLibrary: Bool = false,
+        onAdd: @escaping () -> Bool,
+        onTitleTap: (() -> Void)? = nil
+    ) {
+        self.item = item
+        self.isInLibrary = isInLibrary
+        self.onAdd = onAdd
+        self.onTitleTap = onTitleTap
+        self._isAdded = State(initialValue: isInLibrary)
+    }
+
+    private var effectivelyAdded: Bool { isAdded || isInLibrary }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -800,25 +906,27 @@ struct SearchPosterCard: View {
                 }
 
                 Button {
-                    guard !isAdded else { return }
-                    onAdd()
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                        isAdded = true
+                    guard !effectivelyAdded else { return }
+                    if onAdd() {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                            isAdded = true
+                        }
                     }
                 } label: {
-                    Image(systemName: isAdded ? "checkmark.circle.fill" : "plus.circle.fill")
+                    Image(systemName: effectivelyAdded ? "checkmark.circle.fill" : "plus.circle.fill")
                         .font(.system(size: 22, weight: .semibold))
                         .symbolRenderingMode(.palette)
                         .foregroundStyle(
-                            isAdded ? DesignSystem.Colors.success : Color.white,
-                            isAdded ? Color.white : DesignSystem.Colors.info
+                            effectivelyAdded ? DesignSystem.Colors.success : Color.white,
+                            effectivelyAdded ? Color.white : DesignSystem.Colors.info
                         )
                         .shadow(color: .black.opacity(0.3), radius: 2, x: 0, y: 1)
                         .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel(isAdded ? "Added" : "Add to list")
+                .disabled(effectivelyAdded)
+                .accessibilityLabel(effectivelyAdded ? "In Library" : "Add to list")
             }
 
             Button {
@@ -979,9 +1087,9 @@ struct WatchStatsView: View {
 
     var watchedCount: Int { items.filter { $0.isWatched }.count }
     var notWatchedCount: Int { items.filter { !$0.isWatched }.count }
-    var movieCount: Int { items.filter { $0.isMovie }.count }
-    var tvCount: Int { items.filter { !$0.isMovie }.count }
-    var animeLibraryCount: Int { items.filter { ($0.mediaCategory ?? "") == "anime" }.count }
+    var movieCount: Int { items.filter { $0.watchShelfCategory == "movie" }.count }
+    var tvCount: Int { items.filter { $0.watchShelfCategory == "tv" }.count }
+    var animeLibraryCount: Int { items.filter { $0.watchShelfCategory == "anime" }.count }
 
     var averageRating: Double {
         let ratedItems = items.filter { $0.rating > 0 }
@@ -1073,6 +1181,7 @@ struct WatchStatsView: View {
                         .foregroundColor(DesignSystem.Colors.info)
                 }
             }
+            .macAdaptiveSheetFrame(minWidth: 480, idealWidth: 540, minHeight: 460, idealHeight: 580)
         }
     }
 }
@@ -1256,7 +1365,7 @@ struct ItemDetailView: View {
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: DesignSystem.Spacing.md) {
-                                    ForEach(cast) { actor in
+                                    ForEach(cast, id: \.uniqueKey) { actor in
                                         CastMemberCard(actor: actor)
                                     }
                                 }
@@ -1273,7 +1382,7 @@ struct ItemDetailView: View {
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
 
                             VStack(alignment: .leading, spacing: 8) {
-                                ForEach(directors) { person in
+                                ForEach(directors, id: \.uniqueKey) { person in
                                     HStack(spacing: 12) {
                                         AsyncImage(url: person.profileURL) { image in
                                             image.resizable().aspectRatio(contentMode: .fill)
@@ -1462,12 +1571,22 @@ struct CastMemberCard: View {
 // MARK: - Item Detail View
 struct TMDBItemDetailView: View {
     let item: TMDBItem
-    let onAdd: () -> Void
-    @State private var isAdded = false
+    let isInLibrary: Bool
+    let onAdd: () -> Bool
+    @State private var isAdded: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var fullDetails: TMDBFullDetails?
     @State private var isLoadingDetails = false
     @State private var loadError: String?
+
+    init(item: TMDBItem, isInLibrary: Bool = false, onAdd: @escaping () -> Bool) {
+        self.item = item
+        self.isInLibrary = isInLibrary
+        self.onAdd = onAdd
+        self._isAdded = State(initialValue: isInLibrary)
+    }
+
+    private var effectivelyAdded: Bool { isAdded || isInLibrary }
 
     var body: some View {
         NavigationStack {
@@ -1531,7 +1650,7 @@ struct TMDBItemDetailView: View {
                                         .cornerRadius(8)
                                 }
 
-                                if let displayDate = item.displayDate {
+                                if let displayDate = item.displayDate?.trimmingCharacters(in: .whitespacesAndNewlines), !displayDate.isEmpty {
                                     Text(String(displayDate.prefix(4)))
                                         .font(DesignSystem.Typography.callout)
                                         .fontWeight(.medium)
@@ -1581,14 +1700,15 @@ struct TMDBItemDetailView: View {
                     .padding(.horizontal, DesignSystem.Spacing.lg)
                     // Add to list action
                     Button(action: {
-                        guard !isAdded else { return }
-                        onAdd()
-                        withAnimation(.spring()) { isAdded = true }
+                        guard !effectivelyAdded else { return }
+                        if onAdd() {
+                            withAnimation(.spring()) { isAdded = true }
+                        }
                     }) {
                         HStack(spacing: 8) {
-                            Image(systemName: isAdded ? "checkmark.circle.fill" : "plus.circle.fill")
+                            Image(systemName: effectivelyAdded ? "checkmark.circle.fill" : "plus.circle.fill")
                                 .font(.system(size: 18, weight: .semibold))
-                            Text(isAdded ? "Added to Watchlist" : "Add to Watchlist")
+                            Text(effectivelyAdded ? "In Library" : "Add to Watchlist")
                                 .font(DesignSystem.Typography.headline)
                                 .fontWeight(.semibold)
                         }
@@ -1597,12 +1717,12 @@ struct TMDBItemDetailView: View {
                         .padding(.vertical, 14)
                         .background(
                             RoundedRectangle(cornerRadius: 12)
-                                .fill(isAdded ? DesignSystem.Colors.success : DesignSystem.Colors.info)
+                                .fill(effectivelyAdded ? DesignSystem.Colors.success : DesignSystem.Colors.info)
                         )
                     }
                     .buttonStyle(.plain)
                     .padding(.horizontal, DesignSystem.Spacing.lg)
-                    .disabled(isAdded)
+                    .disabled(effectivelyAdded)
 
 
                     if let cast = fullDetails?.cast, !cast.isEmpty {
@@ -1615,7 +1735,7 @@ struct TMDBItemDetailView: View {
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: DesignSystem.Spacing.md) {
-                                    ForEach(cast) { actor in
+                                    ForEach(cast, id: \.uniqueKey) { actor in
                                         CastMemberCard(actor: actor)
                                     }
                                 }
@@ -1632,7 +1752,7 @@ struct TMDBItemDetailView: View {
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
 
                             VStack(alignment: .leading, spacing: 8) {
-                                ForEach(directors) { person in
+                                ForEach(directors, id: \.uniqueKey) { person in
                                     HStack(spacing: 12) {
                                         AsyncImage(url: person.profileURL) { image in
                                             image.resizable().aspectRatio(contentMode: .fill)
@@ -1717,6 +1837,7 @@ struct TMDBItemDetailView: View {
                         .foregroundColor(DesignSystem.Colors.info)
                 }
             }
+            .macAdaptiveSheetFrame(minWidth: 520, idealWidth: 640, minHeight: 600, idealHeight: 760)
             .task {
                 await loadFullDetails()
             }

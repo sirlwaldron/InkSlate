@@ -21,6 +21,10 @@ struct CloudKitSyncStatusView: View {
                     Text("Syncing with iCloud...")
                         .font(.caption2)
                         .foregroundColor(.secondary)
+                } else if persistence.syncStatus.isDefinitivelyUnavailable {
+                    Text(statusText)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 } else if let lastSync = persistence.lastSyncDate {
                     Text("Last sync: \(timeAgoString(from: lastSync))")
                         .font(.caption2)

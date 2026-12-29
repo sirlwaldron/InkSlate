@@ -68,11 +68,36 @@ extension DateFormatter {
 // MARK: - Live budget while typing (avoids Core Data writes per keystroke)
 
 private enum BudgetFieldParsing {
+    static let maxAmount: Double = 1_000_000_000_000
+
+    static func sanitizeDecimalInput(_ input: String) -> String {
+        var result = ""
+        var hasDecimal = false
+        for ch in input {
+            if ch.isASCII && ch.isNumber {
+                result.append(ch)
+            } else if ch == "." && !hasDecimal {
+                hasDecimal = true
+                result.append(ch)
+            }
+        }
+        return result
+    }
+
+    static func isValidAmount(_ value: Double) -> Bool {
+        value.isFinite && value >= 0 && value <= maxAmount
+    }
+
     static func displayAmount(text: String, committed: Double) -> Double {
-        let filtered = text.filter { "0123456789.".contains($0) }
+        let filtered = sanitizeDecimalInput(text)
         if filtered.isEmpty { return 0 }
-        if let v = Double(filtered), v.isFinite { return v }
-        return committed
+        if let v = Double(filtered), isValidAmount(v) { return v }
+        return isValidAmount(committed) ? committed : 0
+    }
+
+    static func formatForField(_ amount: Double) -> String {
+        guard isValidAmount(amount), amount > 0 else { return "" }
+        return String(format: "%.2f", amount)
     }
 }
 
@@ -104,7 +129,8 @@ struct BudgetMainView: View {
     ) private var incomeItems: FetchedResults<BudgetItem>
     
     @FetchRequest(
-        sortDescriptors: [NSSortDescriptor(keyPath: \BudgetSubcategory.sortOrder, ascending: true)]
+        sortDescriptors: [NSSortDescriptor(keyPath: \BudgetSubcategory.sortOrder, ascending: true)],
+        predicate: NSPredicate(format: "category != nil")
     ) private var subcategories: FetchedResults<BudgetSubcategory>
     
     @StateObject private var budgetManager = BudgetManager.shared
@@ -236,6 +262,25 @@ struct BudgetMainView: View {
         } message: {
             Text("This will delete the category and all of its subcategories and items. This action cannot be undone.")
         }
+        .alert("Reset Budget Data", isPresented: $showingResetAlert) {
+            Button("Cancel", role: .cancel) { }
+            Button("Reset", role: .destructive) {
+                budgetManager.clearAllBudgetData(with: viewContext)
+                budgetManager.initializeDefaultCategories(with: viewContext)
+                // FetchedResults can still be empty right after create — re-fetch like onAppear.
+                let freshCategories = (try? viewContext.fetch(BudgetCategory.fetchRequest())) ?? []
+                budgetManager.ensureAllDefaultSubcategoriesExist(categories: freshCategories, with: viewContext)
+                didEnsureDefaultSubcategories = true
+                rebuildSubcategoryCache()
+            }
+        } message: {
+            Text("This will permanently delete all budget categories, subcategories, and items. This action cannot be undone.")
+        }
+        .alert("Error", isPresented: $showingErrorAlert) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(errorMessage)
+        }
     }
 
     private var budgetHeader: some View {
@@ -309,8 +354,8 @@ struct BudgetMainView: View {
     }
     
     private func saveMonthlyIncome(_ amount: Double) {
-        guard amount >= 0 else {
-            showError("Income amount cannot be negative")
+        guard BudgetFieldParsing.isValidAmount(amount) else {
+            showError("Please enter a valid non-negative income amount")
             return
         }
         
@@ -410,6 +455,9 @@ struct BudgetMainView: View {
                             onAddItem: { sub in
                                 createNewItem(in: sub)
                             },
+                            onSelectItem: { item in
+                                selectedItem = item
+                            },
                             onAddSubcategory: {
                                 addSubcategoryCategory = category
                             },
@@ -434,25 +482,6 @@ struct BudgetMainView: View {
             .scrollDismissesKeyboard(.interactively)
             #endif
         }
-        .alert("Reset Budget Data", isPresented: $showingResetAlert) {
-            Button("Cancel", role: .cancel) { }
-            Button("Reset", role: .destructive) {
-                budgetManager.clearAllBudgetData(with: viewContext)
-                budgetManager.initializeDefaultCategories(with: viewContext)
-                // FetchedResults can still be empty right after create — re-fetch like onAppear.
-                let freshCategories = (try? viewContext.fetch(BudgetCategory.fetchRequest())) ?? []
-                budgetManager.ensureAllDefaultSubcategoriesExist(categories: freshCategories, with: viewContext)
-                didEnsureDefaultSubcategories = true
-                rebuildSubcategoryCache()
-            }
-        } message: {
-            Text("This will permanently delete all budget categories, subcategories, and items. This action cannot be undone.")
-        }
-        .alert("Error", isPresented: $showingErrorAlert) {
-            Button("OK", role: .cancel) { }
-        } message: {
-            Text(errorMessage)
-        }
     }
 
     private func createNewItem(in subcategory: BudgetSubcategory) {
@@ -460,9 +489,9 @@ struct BudgetMainView: View {
             name: subcategory.name ?? "Item",
             amount: 0.0,
             subcategory: subcategory,
-            with: viewContext
+            with: viewContext,
+            save: false
         )
-        viewContext.saveQuietly(module: "Budget")
     }
     
     private func subcategoriesForCategory(_ category: BudgetCategory) -> [BudgetSubcategory] {
@@ -481,18 +510,9 @@ struct BudgetMainView: View {
         }
     }
 
-    /// True when any known default category is missing one of its factory subcategories
-    /// (e.g. after CloudKit import of categories that were created without defaults).
+    /// True when a default category hasn't had its factory subcategories seeded on this device yet.
     private func categoriesMayNeedDefaultSubcategories(_ categories: [BudgetCategory]) -> Bool {
-        for category in categories {
-            let defaults = BudgetDefaultSubcategories.subcategories(for: category.name ?? "")
-            guard !defaults.isEmpty else { continue }
-            let existing = Set(((category.subcategories as? Set<BudgetSubcategory>) ?? []).compactMap(\.name))
-            if defaults.contains(where: { !existing.contains($0) }) {
-                return true
-            }
-        }
-        return false
+        budgetManager.hasCategoriesNeedingDefaultSubcategories(categories)
     }
 
     private func rebuildSubcategoryCache() {
@@ -598,7 +618,7 @@ struct BudgetMainView: View {
     private var totalBudget: Double {
         subcategories.reduce(0.0) { total, subcategory in
             let amount = liveBudgetBySubcategoryID[subcategory.objectID] ?? subcategory.budgetAmount
-            return total + (amount.isFinite ? amount : 0)
+            return total + (BudgetFieldParsing.isValidAmount(amount) ? amount : 0)
         }
     }
     
@@ -761,7 +781,7 @@ struct BudgetHeroMetric: View {
 struct BudgetCategoryAccordionCard: View {
     let category: BudgetCategory
     let period: Date
-    let budgetManager: BudgetManager
+    @ObservedObject var budgetManager: BudgetManager
     let isCollapsed: Bool
     let subcategories: [BudgetSubcategory]
     
@@ -769,6 +789,7 @@ struct BudgetCategoryAccordionCard: View {
     
     let onToggleCollapsed: () -> Void
     let onAddItem: (BudgetSubcategory) -> Void
+    let onSelectItem: (BudgetItem) -> Void
     let onAddSubcategory: () -> Void
     let onManageSubcategories: () -> Void
     let onEditCategory: () -> Void
@@ -777,7 +798,7 @@ struct BudgetCategoryAccordionCard: View {
     private var totalBudget: Double {
         subcategories.reduce(0.0) { sum, sub in
             let amount = liveBudgetBySubcategoryID[sub.objectID] ?? sub.budgetAmount
-            return sum + (amount.isFinite ? amount : 0)
+            return sum + (BudgetFieldParsing.isValidAmount(amount) ? amount : 0)
         }
     }
     
@@ -809,7 +830,8 @@ struct BudgetCategoryAccordionCard: View {
                             subcategory: sub,
                             period: period,
                             budgetManager: budgetManager,
-                            onAddItem: { onAddItem(sub) }
+                            onAddItem: { onAddItem(sub) },
+                            onSelectItem: onSelectItem
                         )
                         .padding(.horizontal, DesignSystem.Spacing.lg)
                         .padding(.vertical, DesignSystem.Spacing.md)
@@ -865,34 +887,28 @@ struct BudgetCategoryAccordionCard: View {
     
     private var header: some View {
         HStack(spacing: DesignSystem.Spacing.md) {
-            Button {
-                onToggleCollapsed()
-                lightHaptic()
-            } label: {
-                HStack(spacing: DesignSystem.Spacing.md) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 12)
-                            .fill(DesignSystem.Colors.backgroundSecondary)
-                            .frame(width: 44, height: 44)
-                        
-                        Image(systemName: category.icon ?? "tag")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(DesignSystem.Colors.accent)
-                    }
+            HStack(spacing: DesignSystem.Spacing.md) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(DesignSystem.Colors.backgroundSecondary)
+                        .frame(width: 44, height: 44)
                     
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(category.displayName)
-                            .font(DesignSystem.Typography.headline)
-                            .foregroundStyle(DesignSystem.Colors.textPrimary)
-                            .lineLimit(1)
-                        
-                        Text("\(NumberFormatter.currency.string(from: NSNumber(value: totalSpent)) ?? "$0.00") spent")
-                            .font(DesignSystem.Typography.caption)
-                            .foregroundStyle(DesignSystem.Colors.textSecondary)
-                    }
+                    Image(systemName: category.icon ?? "tag")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(DesignSystem.Colors.accent)
+                }
+                
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(category.displayName)
+                        .font(DesignSystem.Typography.headline)
+                        .foregroundStyle(DesignSystem.Colors.textPrimary)
+                        .lineLimit(1)
+                    
+                    Text("\(NumberFormatter.currency.string(from: NSNumber(value: totalSpent)) ?? "$0.00") spent")
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundStyle(DesignSystem.Colors.textSecondary)
                 }
             }
-            .buttonStyle(.plain)
             
             Spacer()
             
@@ -944,11 +960,24 @@ struct BudgetCategoryAccordionCard: View {
                     }
                     .buttonStyle(.plain)
                     
-                    Image(systemName: isCollapsed ? "chevron.down" : "chevron.up")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(DesignSystem.Colors.textTertiary)
+                    Button {
+                        onToggleCollapsed()
+                        lightHaptic()
+                    } label: {
+                        Image(systemName: isCollapsed ? "chevron.down" : "chevron.up")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(DesignSystem.Colors.textTertiary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onToggleCollapsed()
+            lightHaptic()
         }
     }
 }
@@ -957,14 +986,31 @@ struct BudgetCategoryAccordionCard: View {
 struct BudgetSubcategoryInlineCardRow: View {
     @Environment(\.managedObjectContext) private var viewContext
     
-    let subcategory: BudgetSubcategory
+    @ObservedObject var subcategory: BudgetSubcategory
     let period: Date
-    let budgetManager: BudgetManager
+    @ObservedObject var budgetManager: BudgetManager
     let onAddItem: () -> Void
+    let onSelectItem: (BudgetItem) -> Void
     
-    @State private var budgetText: String = ""
+    @State private var budgetText: String
     @FocusState private var isFocused: Bool
     @State private var budgetDebounceTask: Task<Void, Never>?
+    @State private var showingExpenses = false
+    
+    init(
+        subcategory: BudgetSubcategory,
+        period: Date,
+        budgetManager: BudgetManager,
+        onAddItem: @escaping () -> Void,
+        onSelectItem: @escaping (BudgetItem) -> Void
+    ) {
+        self._subcategory = ObservedObject(wrappedValue: subcategory)
+        self.period = period
+        self._budgetManager = ObservedObject(wrappedValue: budgetManager)
+        self.onAddItem = onAddItem
+        self.onSelectItem = onSelectItem
+        self._budgetText = State(initialValue: BudgetFieldParsing.formatForField(subcategory.budgetAmount))
+    }
     
     private var displayBudgetAmount: Double {
         BudgetFieldParsing.displayAmount(text: budgetText, committed: subcategory.budgetAmount)
@@ -972,6 +1018,13 @@ struct BudgetSubcategoryInlineCardRow: View {
     
     private var spent: Double {
         budgetManager.calculateTotalSpent(for: subcategory, in: period)
+    }
+    
+    private var savedExpenseItems: [BudgetItem] {
+        let items = (subcategory.items as? Set<BudgetItem>) ?? []
+        return items
+            .filter { !$0.isDeleted && !$0.isIncome && !$0.objectID.isTemporaryID }
+            .sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
     }
     
     private var status: BalanceStatus {
@@ -983,83 +1036,114 @@ struct BudgetSubcategoryInlineCardRow: View {
     }
     
     var body: some View {
-        HStack(spacing: DesignSystem.Spacing.md) {
-            ZStack {
-                Circle()
-                    .fill(status.color.opacity(0.15))
-                    .frame(width: 28, height: 28)
-                Image(systemName: status.icon)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(status.color)
-            }
-            
-            VStack(alignment: .leading, spacing: 2) {
-                Text(subcategory.displayName)
-                    .font(DesignSystem.Typography.body)
-                    .foregroundStyle(DesignSystem.Colors.textPrimary)
-                    .lineLimit(1)
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+            HStack(spacing: DesignSystem.Spacing.md) {
+                ZStack {
+                    Circle()
+                        .fill(status.color.opacity(0.15))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: status.icon)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(status.color)
+                }
                 
-                Text("\(NumberFormatter.currency.string(from: NSNumber(value: spent)) ?? "$0.00") spent")
-                    .font(DesignSystem.Typography.caption)
-                    .foregroundStyle(DesignSystem.Colors.textSecondary)
-            }
-            
-            Spacer()
-            
-            HStack(spacing: 6) {
-                Text("$")
-                    .font(DesignSystem.Typography.callout)
-                    .foregroundStyle(DesignSystem.Colors.textSecondary)
-                
-                TextField("0.00", text: $budgetText)
-                    .font(DesignSystem.Typography.callout)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(DesignSystem.Colors.textPrimary)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 86)
-                    #if os(iOS)
-                    .keyboardType(.decimalPad)
-                    #endif
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(DesignSystem.Colors.backgroundSecondary)
-                    .cornerRadius(10)
-                    .onChange(of: budgetText) { _, newValue in
-                        let filtered = newValue.filter { "0123456789.".contains($0) }
-                        if filtered != newValue {
-                            budgetText = filtered
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(subcategory.displayName)
+                        .font(DesignSystem.Typography.body)
+                        .foregroundStyle(DesignSystem.Colors.textPrimary)
+                        .lineLimit(1)
+                    
+                    if savedExpenseItems.isEmpty {
+                        Text("\(NumberFormatter.currency.string(from: NSNumber(value: spent)) ?? "$0.00") spent")
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundStyle(DesignSystem.Colors.textSecondary)
+                    } else {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showingExpenses.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("\(NumberFormatter.currency.string(from: NSNumber(value: spent)) ?? "$0.00") spent · \(savedExpenseItems.count) \(savedExpenseItems.count == 1 ? "item" : "items")")
+                                Image(systemName: showingExpenses ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundStyle(DesignSystem.Colors.accent)
                         }
-                        scheduleDebouncedBudgetCommit()
+                        .buttonStyle(.plain)
                     }
-                    .focused($isFocused)
-                    .onSubmit {
-                        budgetDebounceTask?.cancel()
-                        commitBudget()
-                    }
-                    .onChange(of: isFocused) { _, focused in
-                        if !focused {
+                }
+                
+                Spacer()
+                
+                HStack(spacing: 6) {
+                    Text("$")
+                        .font(DesignSystem.Typography.callout)
+                        .foregroundStyle(DesignSystem.Colors.textSecondary)
+                    
+                    TextField("0.00", text: $budgetText)
+                        .font(DesignSystem.Typography.callout)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(DesignSystem.Colors.textPrimary)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 86)
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(DesignSystem.Colors.backgroundSecondary)
+                        .cornerRadius(10)
+                        .onChange(of: budgetText) { _, newValue in
+                            let filtered = BudgetFieldParsing.sanitizeDecimalInput(newValue)
+                            if filtered != newValue {
+                                budgetText = filtered
+                            }
+                            scheduleDebouncedBudgetCommit()
+                        }
+                        .focused($isFocused)
+                        .onSubmit {
                             budgetDebounceTask?.cancel()
-                            commitBudget()
+                            commitBudget(resetFieldOnInvalid: true)
                         }
-                    }
+                        .onChange(of: isFocused) { _, focused in
+                            if !focused {
+                                budgetDebounceTask?.cancel()
+                                commitBudget(resetFieldOnInvalid: true)
+                            }
+                        }
+                }
+                
+                Button {
+                    onAddItem()
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(DesignSystem.Colors.accent)
+                }
+                .buttonStyle(.plain)
             }
             
-            Button {
-                onAddItem()
-            } label: {
-                Image(systemName: "plus.circle.fill")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(DesignSystem.Colors.accent)
+            if showingExpenses && !savedExpenseItems.isEmpty {
+                VStack(spacing: DesignSystem.Spacing.xs) {
+                    ForEach(savedExpenseItems, id: \.objectID) { item in
+                        BudgetItemRowView(item: item, onTap: onSelectItem)
+                    }
+                }
+                .padding(.top, DesignSystem.Spacing.xs)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
-            .buttonStyle(.plain)
         }
         .preference(key: BudgetLiveBudgetPreferenceKey.self, value: [subcategory.objectID: displayBudgetAmount])
-        .onAppear {
-            budgetText = subcategory.budgetAmount == 0 ? "" : String(format: "%.2f", subcategory.budgetAmount)
-        }
         .onChange(of: subcategory.budgetAmount) { _, newAmount in
             guard !isFocused else { return }
-            budgetText = newAmount == 0 ? "" : String(format: "%.2f", newAmount)
+            budgetText = BudgetFieldParsing.formatForField(newAmount)
+        }
+        .onDisappear {
+            budgetDebounceTask?.cancel()
+            budgetDebounceTask = nil
+            commitBudget(resetFieldOnInvalid: true)
         }
     }
 
@@ -1068,23 +1152,32 @@ struct BudgetSubcategoryInlineCardRow: View {
         budgetDebounceTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 220_000_000)
             guard !Task.isCancelled else { return }
-            commitBudget()
+            commitBudget(resetFieldOnInvalid: false)
         }
     }
 
-    private func commitBudget() {
-        let filtered = budgetText.filter { "0123456789.".contains($0) }
+    private func commitBudget(resetFieldOnInvalid: Bool = false) {
+        guard !subcategory.isDeleted, subcategory.managedObjectContext != nil else { return }
+
+        let filtered = BudgetFieldParsing.sanitizeDecimalInput(budgetText)
         if filtered != budgetText {
             budgetText = filtered
         }
 
         let newValue: Double
-        if let value = Double(filtered) {
-            newValue = value
-        } else if filtered.isEmpty {
+        if filtered.isEmpty {
             newValue = 0.0
+        } else if let value = Double(filtered), BudgetFieldParsing.isValidAmount(value) {
+            newValue = value
         } else {
+            if resetFieldOnInvalid {
+                budgetText = BudgetFieldParsing.formatForField(subcategory.budgetAmount)
+            }
             return
+        }
+
+        if resetFieldOnInvalid {
+            budgetText = BudgetFieldParsing.formatForField(newValue)
         }
 
         if abs(newValue - subcategory.budgetAmount) < 0.0001 { return }
@@ -1312,7 +1405,7 @@ struct BudgetSubcategoryBudgetRowView: View {
                     #endif
                     .focused($isFocused)
                     .onChange(of: budgetText) { _, newValue in
-                        let filtered = newValue.filter { "0123456789.".contains($0) }
+                        let filtered = BudgetFieldParsing.sanitizeDecimalInput(newValue)
                         if filtered != newValue {
                             budgetText = filtered
                         }
@@ -1320,12 +1413,12 @@ struct BudgetSubcategoryBudgetRowView: View {
                     }
                     .onSubmit {
                         budgetDebounceTask?.cancel()
-                        commitBudget()
+                        commitBudget(resetFieldOnInvalid: true)
                     }
                     .onChange(of: isFocused) { _, focused in
                         if !focused {
                             budgetDebounceTask?.cancel()
-                            commitBudget()
+                            commitBudget(resetFieldOnInvalid: true)
                         }
                     }
             }
@@ -1340,7 +1433,12 @@ struct BudgetSubcategoryBudgetRowView: View {
             .buttonStyle(.plain)
         }
         .onAppear {
-            budgetText = subcategory.budgetAmount == 0 ? "" : String(format: "%.2f", subcategory.budgetAmount)
+            budgetText = BudgetFieldParsing.formatForField(subcategory.budgetAmount)
+        }
+        .onDisappear {
+            budgetDebounceTask?.cancel()
+            budgetDebounceTask = nil
+            commitBudget(resetFieldOnInvalid: true)
         }
     }
 
@@ -1349,23 +1447,32 @@ struct BudgetSubcategoryBudgetRowView: View {
         budgetDebounceTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 220_000_000)
             guard !Task.isCancelled else { return }
-            commitBudget()
+            commitBudget(resetFieldOnInvalid: false)
         }
     }
 
-    private func commitBudget() {
-        let filtered = budgetText.filter { "0123456789.".contains($0) }
+    private func commitBudget(resetFieldOnInvalid: Bool = false) {
+        guard !subcategory.isDeleted, subcategory.managedObjectContext != nil else { return }
+
+        let filtered = BudgetFieldParsing.sanitizeDecimalInput(budgetText)
         if filtered != budgetText {
             budgetText = filtered
         }
 
         let newValue: Double
-        if let value = Double(filtered) {
-            newValue = value
-        } else if filtered.isEmpty {
+        if filtered.isEmpty {
             newValue = 0.0
+        } else if let value = Double(filtered), BudgetFieldParsing.isValidAmount(value) {
+            newValue = value
         } else {
+            if resetFieldOnInvalid {
+                budgetText = BudgetFieldParsing.formatForField(subcategory.budgetAmount)
+            }
             return
+        }
+
+        if resetFieldOnInvalid {
+            budgetText = BudgetFieldParsing.formatForField(newValue)
         }
 
         if abs(newValue - subcategory.budgetAmount) < 0.0001 { return }
@@ -1603,8 +1710,7 @@ struct BudgetCategoryDetailView: View {
     
     private func createNewItem(in subcategory: BudgetSubcategory) {
         let name = subcategory.name ?? "Item"
-        newItem = budgetManager.createBudgetItem(name: name, amount: 0.0, subcategory: subcategory, with: viewContext)
-        viewContext.saveQuietly(module: "Budget")
+        newItem = budgetManager.createBudgetItem(name: name, amount: 0.0, subcategory: subcategory, with: viewContext, save: false)
     }
 
     private func ensureDefaultSubcategoriesExist() {
@@ -1765,7 +1871,7 @@ struct MonthlyIncomeInputView: View {
                                 .focused($isFieldFocused)
                                 .onChange(of: incomeText) { _, newValue in
                                     if !newValue.isEmpty && newValue != "0" {
-                                        let filtered = newValue.filter { "0123456789.".contains($0) }
+                                        let filtered = BudgetFieldParsing.sanitizeDecimalInput(newValue)
                                         if filtered != newValue {
                                             incomeText = filtered
                                         }
@@ -1810,15 +1916,17 @@ struct MonthlyIncomeInputView: View {
     }
     
     private func saveIncome() {
-        let cleanedText = incomeText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let value = Double(cleanedText), value >= 0 {
-            onSave(value)
-            dismiss()
-        } else if cleanedText.isEmpty {
+        let cleanedText = BudgetFieldParsing.sanitizeDecimalInput(
+            incomeText.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        if cleanedText.isEmpty {
             onSave(0.0)
             dismiss()
+        } else if let value = Double(cleanedText), BudgetFieldParsing.isValidAmount(value) {
+            onSave(value)
+            dismiss()
         } else {
-            errorMessage = "Please enter a valid amount (numbers and decimal point only)"
+            errorMessage = "Please enter a valid non-negative amount."
             showingErrorAlert = true
         }
     }
@@ -2345,6 +2453,10 @@ struct EditSubcategoryView: View {
     @State private var name: String
     @State private var showingError = false
     @State private var errorMessage = ""
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     
     init(subcategory: BudgetSubcategory) {
         self.subcategory = subcategory
@@ -2369,10 +2481,10 @@ struct EditSubcategoryView: View {
                             .foregroundColor(DesignSystem.Colors.textInverse)
                             .frame(maxWidth: .infinity)
                             .padding(DesignSystem.Spacing.lg)
-                            .background(name.isEmpty ? DesignSystem.Colors.textTertiary : DesignSystem.Colors.accent)
+                            .background(trimmedName.isEmpty ? DesignSystem.Colors.textTertiary : DesignSystem.Colors.accent)
                             .cornerRadius(DesignSystem.CornerRadius.md)
                     }
-                    .disabled(name.isEmpty)
+                    .disabled(trimmedName.isEmpty)
                     .padding(.horizontal, DesignSystem.Spacing.lg)
                     .padding(.top, DesignSystem.Spacing.lg)
                 }
@@ -2414,12 +2526,16 @@ struct EditSubcategoryView: View {
             }
         }
         
+        let previousName = subcategory.name
+        let previousModifiedDate = subcategory.modifiedDate
         subcategory.name = trimmedName
         subcategory.modifiedDate = Date()
         
         if viewContext.inkSlateSave(module: "Budget") {
             dismiss()
         } else {
+            subcategory.name = previousName
+            subcategory.modifiedDate = previousModifiedDate
             errorMessage = "Failed to save changes."
             showingError = true
         }
@@ -2490,6 +2606,9 @@ struct BudgetItemDetailView: View {
     @State private var date: Date = Date()
     @State private var notes: String = ""
     @State private var didCommit = false
+    @State private var showingDeleteConfirmation = false
+    @State private var showingErrorAlert = false
+    @State private var errorMessage = ""
     
     var body: some View {
         NavigationStack {
@@ -2535,9 +2654,10 @@ struct BudgetItemDetailView: View {
                     }
 
                     Button {
-                        didCommit = true
-                        saveItem()
-                        dismiss()
+                        if saveItem() {
+                            didCommit = true
+                            dismiss()
+                        }
                     } label: {
                         Text("Save")
                             .font(DesignSystem.Typography.headline)
@@ -2549,6 +2669,23 @@ struct BudgetItemDetailView: View {
                     }
                     .padding(.horizontal, DesignSystem.Spacing.lg)
                     .padding(.top, DesignSystem.Spacing.lg)
+
+                    if !isNewItem && !item.isIncome {
+                        Button(role: .destructive) {
+                            showingDeleteConfirmation = true
+                        } label: {
+                            Text("Delete Expense")
+                                .font(DesignSystem.Typography.headline)
+                                .foregroundColor(DesignSystem.Colors.error)
+                                .frame(maxWidth: .infinity)
+                                .padding(DesignSystem.Spacing.lg)
+                                .background(DesignSystem.Colors.error.opacity(0.12))
+                                .cornerRadius(DesignSystem.CornerRadius.md)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, DesignSystem.Spacing.lg)
+                        .padding(.top, DesignSystem.Spacing.sm)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .padding(.bottom, DesignSystem.Spacing.lg)
@@ -2562,6 +2699,25 @@ struct BudgetItemDetailView: View {
                         .foregroundColor(DesignSystem.Colors.textSecondary)
                 }
             }
+            .alert("Delete Expense", isPresented: $showingDeleteConfirmation) {
+                Button("Cancel", role: .cancel) { }
+                Button("Delete", role: .destructive) {
+                    if budgetManager.deleteBudgetItem(item, with: viewContext) {
+                        dismiss()
+                    } else {
+                        viewContext.rollback()
+                        errorMessage = "Failed to delete expense."
+                        showingErrorAlert = true
+                    }
+                }
+            } message: {
+                Text("Are you sure you want to delete '\(item.name ?? "Untitled Item")'? This action cannot be undone.")
+            }
+            .alert("Error", isPresented: $showingErrorAlert) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text(errorMessage)
+            }
         }
         .onAppear {
             loadItem()
@@ -2569,7 +2725,12 @@ struct BudgetItemDetailView: View {
         .onDisappear {
             guard isNewItem, !didCommit else { return }
             guard !item.isDeleted, item.managedObjectContext != nil else { return }
-            budgetManager.deleteBudgetItem(item, with: viewContext)
+            if item.objectID.isTemporaryID {
+                viewContext.delete(item)
+                budgetManager.invalidateTotalSpentCache()
+            } else {
+                budgetManager.deleteBudgetItem(item, with: viewContext)
+            }
         }
     }
     
@@ -2580,18 +2741,44 @@ struct BudgetItemDetailView: View {
         notes = item.notes ?? ""
     }
     
-    private func saveItem() {
+    private func saveItem() -> Bool {
+        guard BudgetFieldParsing.isValidAmount(amount) else {
+            errorMessage = "Please enter a valid non-negative amount."
+            showingErrorAlert = true
+            return false
+        }
+
+        let previousName = item.name
+        let previousAmount = item.amount
+        let previousDate = item.date
+        let previousNotes = item.notes
+        let previousModifiedDate = item.modifiedDate
+
         if item.isIncome {
             item.name = "Monthly Income"
         } else {
-            item.name = name.isEmpty ? "Untitled Item" : name
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            item.name = trimmed.isEmpty ? "Untitled Item" : trimmed
         }
         item.amount = amount
         item.date = date
         item.notes = notes
         item.modifiedDate = Date()
         
-        budgetManager.saveBudgetItem(item, with: viewContext)
+        if budgetManager.saveBudgetItem(item, with: viewContext) {
+            return true
+        } else {
+            if !isNewItem {
+                item.name = previousName
+                item.amount = previousAmount
+                item.date = previousDate
+                item.notes = previousNotes
+                item.modifiedDate = previousModifiedDate
+            }
+            errorMessage = "Failed to save item."
+            showingErrorAlert = true
+            return false
+        }
     }
 }
 
@@ -2606,13 +2793,18 @@ struct CreateCategoryView: View {
     @State private var selectedIcon = "dollarsign.circle"
     @State private var selectedColor = "#8B4513"
     @State private var showingDuplicateAlert = false
+    @State private var showingInvalidAmountAlert = false
     
     let icons = ["dollarsign.circle", "house.fill", "car.fill", "cart.fill", "fork.knife", "banknote.fill", "graduationcap.fill", "cross.fill", "gift.fill", "ellipsis.circle.fill"]
     let colors = ["#8B4513", "#2196F3", "#FF9800", "#4CAF50", "#E91E63", "#9C27B0", "#3F51B5", "#F44336", "#FF5722", "#607D8B"]
     
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var isDuplicateName: Bool {
         let request: NSFetchRequest<BudgetCategory> = BudgetCategory.fetchRequest()
-        request.predicate = NSPredicate(format: "name == %@", name)
+        request.predicate = NSPredicate(format: "name ==[c] %@", trimmedName)
         let existingCategories = (try? viewContext.fetch(request)) ?? []
         return !existingCategories.isEmpty
     }
@@ -2717,11 +2909,16 @@ struct CreateCategoryView: View {
                     .cornerRadius(DesignSystem.CornerRadius.md)
                     
                     Button {
+                        guard !trimmedName.isEmpty else { return }
+                        guard BudgetFieldParsing.isValidAmount(budget) else {
+                            showingInvalidAmountAlert = true
+                            return
+                        }
                         if isDuplicateName {
                             showingDuplicateAlert = true
                         } else {
                             let _ = budgetManager.createCategory(
-                                name: name,
+                                name: trimmedName,
                                 icon: selectedIcon,
                                 color: selectedColor,
                                 initialBudget: budget,
@@ -2736,10 +2933,10 @@ struct CreateCategoryView: View {
                             .foregroundColor(DesignSystem.Colors.textInverse)
                             .frame(maxWidth: .infinity)
                             .padding(DesignSystem.Spacing.lg)
-                            .background(name.isEmpty ? DesignSystem.Colors.textTertiary : DesignSystem.Colors.accent)
+                            .background(trimmedName.isEmpty ? DesignSystem.Colors.textTertiary : DesignSystem.Colors.accent)
                             .cornerRadius(DesignSystem.CornerRadius.md)
                     }
-                    .disabled(name.isEmpty)
+                    .disabled(trimmedName.isEmpty)
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .padding(.bottom, DesignSystem.Spacing.lg)
@@ -2757,6 +2954,11 @@ struct CreateCategoryView: View {
                 Button("OK", role: .cancel) { }
             } message: {
                 Text("A category with this name already exists. Please choose a different name.")
+            }
+            .alert("Invalid Amount", isPresented: $showingInvalidAmountAlert) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text("Please enter a valid non-negative budget amount.")
             }
         }
     }
@@ -2940,6 +3142,10 @@ struct EditCategoryView: View {
     @State private var selectedColor: String
     @State private var showingError = false
     @State private var errorMessage = ""
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     
     let icons = ["dollarsign.circle", "house.fill", "car.fill", "cart.fill", "fork.knife", "banknote.fill", "graduationcap.fill", "cross.fill", "gift.fill", "ellipsis.circle.fill"]
     let colors = ["#8B4513", "#2196F3", "#FF9800", "#4CAF50", "#E91E63", "#9C27B0", "#3F51B5", "#F44336", "#FF5722", "#607D8B"]
@@ -3029,10 +3235,10 @@ struct EditCategoryView: View {
                             .foregroundColor(DesignSystem.Colors.textInverse)
                             .frame(maxWidth: .infinity)
                             .padding(DesignSystem.Spacing.lg)
-                            .background(name.isEmpty ? DesignSystem.Colors.textTertiary : DesignSystem.Colors.accent)
+                            .background(trimmedName.isEmpty ? DesignSystem.Colors.textTertiary : DesignSystem.Colors.accent)
                             .cornerRadius(DesignSystem.CornerRadius.md)
                     }
-                    .disabled(name.isEmpty)
+                    .disabled(trimmedName.isEmpty)
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .padding(.bottom, DesignSystem.Spacing.lg)
@@ -3057,10 +3263,28 @@ struct EditCategoryView: View {
     }
     
     private func saveChanges() {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty else { return }
+        let trimmed = trimmedName
+        guard !trimmed.isEmpty else { return }
+
+        let existingCategories = (try? viewContext.fetch(BudgetCategory.fetchRequest())) ?? []
+        let duplicateExists = existingCategories.contains { existing in
+            existing.objectID != category.objectID &&
+            (existing.name ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        if duplicateExists {
+            errorMessage = "A category with this name already exists. Please choose a different name."
+            showingError = true
+            return
+        }
+
+        let previousName = category.name
+        let previousIcon = category.icon
+        let previousColor = category.color
+        let previousModifiedDate = category.modifiedDate
         
-        category.name = trimmedName
+        category.name = trimmed
         category.icon = selectedIcon
         category.color = selectedColor
         category.modifiedDate = Date()
@@ -3068,6 +3292,10 @@ struct EditCategoryView: View {
         if viewContext.inkSlateSave(module: "Budget") {
             dismiss()
         } else {
+            category.name = previousName
+            category.icon = previousIcon
+            category.color = previousColor
+            category.modifiedDate = previousModifiedDate
             errorMessage = "Failed to save changes."
             showingError = true
         }

@@ -22,58 +22,24 @@ extension JournalBook {
         return (try? viewContext.fetch(request))?.first?.createdDate
     }
     
+    var effectiveCurrentStreak: Int32 {
+        guard currentStreak > 0, let last = lastWrittenDate else { return 0 }
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let lastDay = calendar.startOfDay(for: last)
+        if calendar.isDate(lastDay, inSameDayAs: today) {
+            return currentStreak
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: today),
+           calendar.isDate(lastDay, inSameDayAs: yesterday) {
+            return currentStreak
+        }
+        return 0
+    }
+    
     func updateStreak(for date: Date) {
         guard let viewContext = managedObjectContext else { return }
-        let calendar = Calendar.current
-        let newDay = calendar.startOfDay(for: date)
-
-        let latestDay = lastWrittenDate.map { calendar.startOfDay(for: $0) }
-        if let latestDay, newDay < latestDay {
-            recomputeStreaks(in: viewContext)
-            return
-        }
-
-        let request = NSFetchRequest<JournalEntry>(entityName: "JournalEntry")
-        request.predicate = NSPredicate(format: "book == %@ AND createdDate < %@", self, newDay as NSDate)
-        request.sortDescriptors = [NSSortDescriptor(keyPath: \JournalEntry.createdDate, ascending: false)]
-        request.fetchLimit = 1
-        request.returnsObjectsAsFaults = true
-        request.includesPropertyValues = true
-
-        let previousDay = (try? viewContext.fetch(request))?.first?.createdDate.map { calendar.startOfDay(for: $0) }
-
-        if let nextDay = calendar.date(byAdding: .day, value: 1, to: newDay) {
-            let countReq = NSFetchRequest<NSNumber>(entityName: "JournalEntry")
-            countReq.predicate = NSPredicate(
-                format: "book == %@ AND createdDate >= %@ AND createdDate < %@",
-                self,
-                newDay as NSDate,
-                nextDay as NSDate
-            )
-            countReq.resultType = .countResultType
-            let entriesToday = (try? viewContext.count(for: countReq)) ?? 0
-            if entriesToday > 1 {
-                // Multiple same-day entries (sync/double-save) — recompute instead of
-                // bailing, which previously stalled streak updates entirely.
-                recomputeStreaks(in: viewContext)
-                return
-            }
-        }
-
-        if let previousDay,
-           let expected = calendar.date(byAdding: .day, value: -1, to: newDay),
-           calendar.isDate(previousDay, inSameDayAs: expected) {
-            currentStreak += 1
-        } else {
-            currentStreak = 1
-        }
-
-        if currentStreak > longestStreak {
-            longestStreak = currentStreak
-        }
-
-        modifiedDate = Date()
-        viewContext.saveQuietly(module: "Journal")
+        recomputeStreaks(in: viewContext)
     }
 
     func recomputeStreaks(in viewContext: NSManagedObjectContext) {
@@ -92,10 +58,12 @@ extension JournalBook {
 
         let uniqueDays = Array(Set(days)).sorted()
         guard !uniqueDays.isEmpty else {
-            currentStreak = 0
-            longestStreak = 0
-            modifiedDate = Date()
-            viewContext.saveQuietly(module: "Journal")
+            if currentStreak != 0 || longestStreak != 0 {
+                currentStreak = 0
+                longestStreak = 0
+                modifiedDate = Date()
+                viewContext.saveQuietly(module: "Journal")
+            }
             return
         }
 
@@ -117,19 +85,25 @@ extension JournalBook {
         let daySet = Set(uniqueDays)
         if !daySet.contains(cursor),
            let prev = calendar.date(byAdding: .day, value: -1, to: cursor) {
-            cursor = prev
+            cursor = calendar.startOfDay(for: prev)
         }
         var current = 0
         while daySet.contains(cursor) {
             current += 1
             guard let prev = calendar.date(byAdding: .day, value: -1, to: cursor) else { break }
-            cursor = prev
+            let normalizedPrev = calendar.startOfDay(for: prev)
+            guard normalizedPrev < cursor else { break }
+            cursor = normalizedPrev
         }
 
-        currentStreak = Int32(current)
-        longestStreak = Int32(longest)
-        modifiedDate = Date()
-        viewContext.saveQuietly(module: "Journal")
+        let newCurrent = Int32(current)
+        let newLongest = Int32(longest)
+        if currentStreak != newCurrent || longestStreak != newLongest {
+            currentStreak = newCurrent
+            longestStreak = newLongest
+            modifiedDate = Date()
+            viewContext.saveQuietly(module: "Journal")
+        }
     }
 }
 
@@ -173,12 +147,7 @@ struct BookshelfView: View {
                             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                         }
                         .onDelete { indexSet in
-                            for index in indexSet {
-                                let book = books[index]
-                                if !book.isDailyJournal {
-                                    deleteBook(book)
-                                }
-                            }
+                            deleteBooks(at: indexSet)
                         }
                     }
                     .listStyle(.plain)
@@ -200,21 +169,34 @@ struct BookshelfView: View {
             }
             .onAppear {
                 createDefaultDailyJournalIfNeeded()
+                refreshDailyJournalStreaks()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+                refreshDailyJournalStreaks()
             }
         }
     }
     
-    private func deleteBook(_ book: JournalBook) {
-        guard !book.isDailyJournal else { return }
+    private func deleteBooks(at indexSet: IndexSet) {
+        let toDelete = indexSet.map { books[$0] }.filter { !$0.isDailyJournal }
+        guard !toDelete.isEmpty else { return }
         withAnimation {
-            book.modifiedDate = Date()
-            
-            viewContext.delete(book)
+            for book in toDelete {
+                book.modifiedDate = Date()
+                viewContext.delete(book)
+            }
 
-            if !viewContext.inkSlateSave(module: "Journal") {
+            if viewContext.inkSlateSave(module: "Journal") {
+                lightHaptic()
+            } else {
                 viewContext.rollback()
             }
-            lightHaptic()
+        }
+    }
+    
+    private func refreshDailyJournalStreaks() {
+        for book in books where book.isDailyJournal {
+            book.recomputeStreaks(in: viewContext)
         }
     }
     
@@ -225,9 +207,10 @@ struct BookshelfView: View {
 
 // MARK: - Journal Book Row
 struct JournalBookRow: View {
-    let book: JournalBook
+    @ObservedObject var book: JournalBook
 
     private var entryCount: Int { book.entries?.count ?? 0 }
+    private var activeStreak: Int32 { book.effectiveCurrentStreak }
     
     var body: some View {
         HStack(spacing: DesignSystem.Spacing.md) {
@@ -257,12 +240,12 @@ struct JournalBookRow: View {
                         .font(DesignSystem.Typography.caption)
                         .foregroundColor(DesignSystem.Colors.textSecondary)
                     
-                    if book.isDailyJournal && book.currentStreak > 0 {
+                    if book.isDailyJournal && activeStreak > 0 {
                         HStack(spacing: 2) {
                             Image(systemName: "flame.fill")
                                 .font(.caption2)
                                 .foregroundColor(.orange)
-                            Text("\(book.currentStreak)")
+                            Text("\(activeStreak)")
                                 .font(DesignSystem.Typography.caption)
                                 .foregroundColor(DesignSystem.Colors.textSecondary)
                         }
@@ -351,9 +334,12 @@ struct NewJournalView: View {
         journal.modifiedDate = Date()
         journal.isDailyJournal = false
         viewContext.insert(journal)
-        viewContext.inkSlateSave(module: "Journal")
-        lightHaptic()
-        dismiss()
+        if viewContext.inkSlateSave(module: "Journal") {
+            lightHaptic()
+            dismiss()
+        } else {
+            viewContext.rollback()
+        }
     }
 }
 
@@ -399,10 +385,10 @@ struct EntriesListView: View {
                     TodayQuickEntryCard(
                         title: $newEntryTitle,
                         text: $newEntryText,
+                        isComposerFocused: $isComposerFocused,
                         accentColor: accentColor,
                         onCommit: saveInlineEntry
                     )
-                    .focused($isComposerFocused)
                     .listRowInsets(EdgeInsets(top: 4, leading: DesignSystem.Spacing.lg, bottom: 8, trailing: DesignSystem.Spacing.lg))
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
@@ -451,7 +437,13 @@ struct EntriesListView: View {
         entry.id = UUID()
         entry.book = book
         viewContext.insert(entry)
-        withAnimation(.spring) { _ = viewContext.inkSlateSave(module: "Journal") }
+        var saved = false
+        withAnimation(.spring) { saved = viewContext.inkSlateSave(module: "Journal") }
+        guard saved else {
+            // Keep what the user typed; drop the unsaved copy so a retry doesn't create a duplicate.
+            viewContext.delete(entry)
+            return
+        }
 
         if book.isDailyJournal {
             book.updateStreak(for: entryDate)
@@ -541,11 +533,17 @@ private struct EntriesResultsSection: View {
     private func delete(_ entry: JournalEntry) {
         withAnimation {
             viewContext.delete(entry)
-            if book.isDailyJournal {
-                book.recomputeStreaks(in: viewContext)
+            // Save the deletion first: the streak query reads saved rows, so recomputing before the
+            // save still counted the entry that was just deleted.
+            let saved = viewContext.inkSlateSave(module: "Journal")
+            if saved {
+                if book.isDailyJournal {
+                    book.recomputeStreaks(in: viewContext)
+                }
+                lightHaptic()
+            } else {
+                viewContext.rollback()
             }
-            _ = viewContext.inkSlateSave(module: "Journal")
-            lightHaptic()
         }
     }
 }
@@ -637,6 +635,7 @@ private struct JournalPromptCard: View {
 struct TodayQuickEntryCard: View {
     @Binding var title: String
     @Binding var text: String
+    var isComposerFocused: FocusState<Bool>.Binding
     var accentColor: Color
     var onCommit: () -> Void
 
@@ -666,6 +665,7 @@ struct TodayQuickEntryCard: View {
                 .scrollContentBackground(.hidden)
                 .background(DesignSystem.Colors.backgroundSecondary)
                 .cornerRadius(DesignSystem.CornerRadius.sm)
+                .focused(isComposerFocused)
                 .onChange(of: text) { _, newValue in
                     wordCount = newValue.split(whereSeparator: \.isWhitespace).count
                 }
@@ -679,10 +679,10 @@ struct TodayQuickEntryCard: View {
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, DesignSystem.Spacing.md)
-                    .background(text.trimmingCharacters(in: .whitespaces).isEmpty ? Color.gray : accentColor)
+                    .background(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.gray : accentColor)
                     .cornerRadius(DesignSystem.CornerRadius.md)
             }
-            .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+            .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(DesignSystem.Spacing.lg)
         .background(DesignSystem.Colors.surface)
@@ -695,7 +695,7 @@ struct TodayQuickEntryCard: View {
 
 // MARK: - Entry Row
 struct EntryRow: View {
-    let entry: JournalEntry
+    @ObservedObject var entry: JournalEntry
     
     private var displayTitle: String {
         if let title = entry.title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -793,7 +793,7 @@ struct NewEntryView: View {
                             .font(DesignSystem.Typography.body)
                             .foregroundColor(DesignSystem.Colors.textSecondary)
                         Spacer()
-                        DatePicker("", selection: $date, displayedComponents: .date)
+                        DatePicker("", selection: $date, in: ...Date(), displayedComponents: .date)
                             .labelsHidden()
                     }
                     .padding(DesignSystem.Spacing.md)
@@ -844,7 +844,11 @@ struct NewEntryView: View {
         entry.id = UUID()
         entry.book = book
         viewContext.insert(entry)
-        _ = viewContext.inkSlateSave(module: "Journal")
+        guard viewContext.inkSlateSave(module: "Journal") else {
+            // Stay on the form so the text isn't lost; drop the unsaved copy so a retry doesn't duplicate it.
+            viewContext.delete(entry)
+            return
+        }
 
         if book.isDailyJournal {
             book.updateStreak(for: date)
@@ -933,12 +937,21 @@ struct EditEntryView: View {
     }
     
     private func saveEntry() {
+        // The entry may have been deleted on another device while this screen was open;
+        // mutating a removed managed object raises an exception.
+        guard entry.managedObjectContext != nil, !entry.isDeleted else {
+            dismiss()
+            return
+        }
         entry.title = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : title
         entry.content = text
         entry.modifiedDate = Date()
-        _ = viewContext.inkSlateSave(module: "Journal")
-        lightHaptic()
-        dismiss()
+        if viewContext.inkSlateSave(module: "Journal") {
+            lightHaptic()
+            dismiss()
+        } else {
+            viewContext.rollback()
+        }
     }
 }
 

@@ -24,9 +24,13 @@ struct InkSlateApp: App {
     #if os(macOS)
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     #endif
+    /// Guard one-time launch work against repeated `.onAppear` deliveries.
+    @State private var didRunLaunchWork = false
 
     init() {
-        PerformanceLogger.measure(log: PerformanceMetrics.appLaunch, name: "AppInitialization") {}
+        PerformanceLogger.measure(log: PerformanceMetrics.appLaunch, name: "AppInitialization") {
+            NSUbiquitousKeyValueStore.default.synchronize()
+        }
     }
 
     @SceneBuilder
@@ -44,17 +48,19 @@ struct InkSlateApp: App {
                         #endif
                     }
                     .environment(\.managedObjectContext, persistenceController.container.viewContext)
+                        .environment(\.inkSlateAppearanceVersion, themeService.appearanceVersion)
                         .environmentObject(SharedStateManager.shared)
                         .environmentObject(themeService)
                         .environmentObject(profileService)
                         .environmentObject(subscriptionService)
                         .preferredColorScheme(themeService.isDarkMode ? .dark : .light)
                         .tint(themeService.accentColor)
-                        .id(themeService.appearanceVersion)
                         .onOpenURL { url in
                             SharedImportManager.handleIncomingURL(url, in: persistenceController.container.viewContext)
                         }
                         .onAppear {
+                            guard !didRunLaunchWork else { return }
+                            didRunLaunchWork = true
                             PerformanceLogger.measure(log: PerformanceMetrics.appLaunch, name: "ContentViewOnAppear") {
                                 performCleanup()
                                 #if os(iOS)
@@ -96,31 +102,31 @@ struct InkSlateApp: App {
                             }
                         }
                         .onReceive(NotificationCenter.default.publisher(for: PlatformLifecycle.willResignActive)) { _ in
-                            Task {
-                                await saveContextAsync()
-                                #if os(iOS)
-                                InkSlateAppDelegate.scheduleBackgroundCleanup()
-                                #endif
-                            }
+                            persistenceController.save()
+                            #if os(iOS)
+                            InkSlateAppDelegate.scheduleBackgroundCleanup()
+                            #endif
                         }
                         .onReceive(NotificationCenter.default.publisher(for: PlatformLifecycle.willTerminate)) { _ in
-                            Task {
-                                await saveContextAsync()
-                            }
+                            persistenceController.save()
                         }
                         #if os(macOS)
                         .focusedSceneValue(\.inkSlateCommandContext, InkSlateCommandContext(
                             newNote: {
-                                NotificationCenter.default.post(name: .inkSlateNewNote, object: nil)
                                 SharedStateManager.shared.requestOpenMenu(.notes)
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    NotificationCenter.default.post(name: .inkSlateNewNote, object: nil)
+                                }
                             },
                             save: {
                                 NotificationCenter.default.post(name: .inkSlateSave, object: nil)
                                 persistenceController.save()
                             },
                             searchNotes: {
-                                NotificationCenter.default.post(name: .inkSlateSearchNotes, object: nil)
                                 SharedStateManager.shared.requestOpenMenu(.notes)
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    NotificationCenter.default.post(name: .inkSlateSearchNotes, object: nil)
+                                }
                             },
                             toggleSidebar: {
                                 NotificationCenter.default.post(name: .inkSlateToggleSidebar, object: nil)
@@ -131,7 +137,9 @@ struct InkSlateApp: App {
                             openSettings: {
                                 NotificationCenter.default.post(name: .inkSlateOpenSettings, object: nil)
                                 SharedStateManager.shared.requestOpenMenu(.settings)
-                                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                            },
+                            selectMenu: { menu in
+                                SharedStateManager.shared.requestOpenMenu(menu)
                             }
                         ))
                         #endif
@@ -149,6 +157,7 @@ struct InkSlateApp: App {
         Settings {
             SettingsView()
                 .environment(\.managedObjectContext, persistenceController.container.viewContext)
+                .environment(\.inkSlateAppearanceVersion, themeService.appearanceVersion)
                 .environmentObject(SharedStateManager.shared)
                 .environmentObject(themeService)
                 .environmentObject(profileService)
@@ -159,12 +168,6 @@ struct InkSlateApp: App {
         }
         .defaultSize(width: 720, height: 640)
         #endif
-    }
-
-    private func saveContextAsync() async {
-        await MainActor.run {
-            persistenceController.save()
-        }
     }
 
     @MainActor
@@ -184,8 +187,11 @@ struct InkSlateApp: App {
     }
 
     #if os(macOS)
+    private static var macCleanupTimer: Timer?
+
     private func scheduleMacPeriodicCleanup() {
-        Timer.scheduledTimer(withTimeInterval: 86400, repeats: true) { _ in
+        Self.macCleanupTimer?.invalidate()
+        Self.macCleanupTimer = Timer.scheduledTimer(withTimeInterval: 86400, repeats: true) { _ in
             Task { @MainActor in
                 PersistenceController.shared.performBackgroundMaintenance()
             }

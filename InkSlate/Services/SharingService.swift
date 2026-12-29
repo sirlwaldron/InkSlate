@@ -19,7 +19,7 @@ class SharingService: ObservableObject {
     #if canImport(UIKit)
     func shareNote(_ note: Notes, from view: UIViewController) {
         let activityViewController = UIActivityViewController(
-            activityItems: [note.content ?? ""],
+            activityItems: [plainBody(of: note)],
             applicationActivities: nil
         )
         if let popover = activityViewController.popoverPresentationController {
@@ -30,6 +30,12 @@ class SharingService: ObservableObject {
         view.present(activityViewController, animated: true)
     }
     #endif
+
+    /// `Notes.content` is an archived rich-text payload (`⟪ATTR⟫<base64>⟪/ATTR⟫plain text`).
+    /// Exports must use the plain text, otherwise the base64 blob ends up in the shared file.
+    func plainBody(of note: Notes) -> String {
+        MarkdownSerialization.plainText(from: note.content ?? "")
+    }
 
     func exportAsHTML(_ note: Notes) -> String {
         let titleEsc = escapingHTML(note.title ?? "Untitled Note")
@@ -51,7 +57,7 @@ class SharingService: ObservableObject {
         </head>
         <body>
             <h1>\(titleEsc)</h1>
-            \(markdownToHTML(note.content ?? ""))
+            \(markdownToHTML(plainBody(of: note)))
         </body>
         </html>
         """
@@ -60,7 +66,7 @@ class SharingService: ObservableObject {
     }
 
     func exportAsMarkdown(_ note: Notes) -> String {
-        return "# \(note.title ?? "")\n\n\(note.content ?? "")"
+        return "# \(note.title ?? "")\n\n\(plainBody(of: note))"
     }
 
     func exportAsPDF(_ note: Notes) -> Data? {
@@ -69,14 +75,19 @@ class SharingService: ObservableObject {
         let printFormatter = UIMarkupTextPrintFormatter(markupText: html)
         let renderer = UIPrintPageRenderer()
         renderer.addPrintFormatter(printFormatter, startingAtPageAt: 0)
-        let pageSize = CGSize(width: 595, height: 842)
-        let printableRect = CGRect(x: 0, y: 0, width: pageSize.width, height: pageSize.height)
-        renderer.setValue(NSValue(cgRect: printableRect), forKey: "paperRect")
+        let paperRect = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let printableRect = paperRect.insetBy(dx: 36, dy: 36)
+        renderer.setValue(NSValue(cgRect: paperRect), forKey: "paperRect")
         renderer.setValue(NSValue(cgRect: printableRect), forKey: "printableRect")
         let pdfData = NSMutableData()
-        UIGraphicsBeginPDFContextToData(pdfData, printableRect, nil)
-        UIGraphicsBeginPDFPage()
-        renderer.drawPage(at: 0, in: UIGraphicsGetPDFContextBounds())
+        UIGraphicsBeginPDFContextToData(pdfData, paperRect, nil)
+        // One PDF page per rendered page; only drawing page 0 used to cut long notes off.
+        let pageCount = max(1, renderer.numberOfPages)
+        renderer.prepare(forDrawingPages: NSRange(location: 0, length: pageCount))
+        for page in 0..<pageCount {
+            UIGraphicsBeginPDFPage()
+            renderer.drawPage(at: page, in: UIGraphicsGetPDFContextBounds())
+        }
         UIGraphicsEndPDFContext()
         return pdfData as Data
         #elseif canImport(AppKit)
@@ -88,19 +99,26 @@ class SharingService: ObservableObject {
                 .characterEncoding: String.Encoding.utf8.rawValue
             ],
             documentAttributes: nil
-        ) ?? NSAttributedString(string: note.content ?? "")
+        ) ?? NSAttributedString(string: plainBody(of: note))
         let pdfData = NSMutableData()
         var mediaBox = CGRect(x: 0, y: 0, width: 595, height: 842)
         guard let consumer = CGDataConsumer(data: pdfData as CFMutableData),
               let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
             return nil
         }
-        context.beginPDFPage(nil)
         let framesetter = CTFramesetterCreateWithAttributedString(attributed as CFAttributedString)
         let path = CGPath(rect: mediaBox.insetBy(dx: 36, dy: 36), transform: nil)
-        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: attributed.length), path, nil)
-        CTFrameDraw(frame, context)
-        context.endPDFPage()
+        // Lay text out page by page; a single frame used to cut long notes off after page one.
+        var location = 0
+        repeat {
+            context.beginPDFPage(nil)
+            let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: location, length: 0), path, nil)
+            CTFrameDraw(frame, context)
+            context.endPDFPage()
+            let visible = CTFrameGetVisibleStringRange(frame)
+            if visible.length == 0 { break }
+            location += visible.length
+        } while location < attributed.length
         context.closePDF()
         return pdfData as Data
         #else
@@ -143,15 +161,61 @@ class SharingService: ObservableObject {
     private func markdownToHTML(_ markdown: String) -> String {
         var html = escapingHTML(markdown)
 
-        html = html.replacingOccurrences(of: "^# (.+)$", with: "<h1>$1</h1>", options: .regularExpression)
-        html = html.replacingOccurrences(of: "^## (.+)$", with: "<h2>$1</h2>", options: .regularExpression)
-        html = html.replacingOccurrences(of: "^### (.+)$", with: "<h3>$1</h3>", options: .regularExpression)
+        let tokenPrefix = "INKSLATECODE\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        var placeholders: [(token: String, replacement: String)] = []
+
+        func extractCode(pattern: String, wrap: (String) -> String) {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return }
+            let nsString = html as NSString
+            let matches = regex.matches(in: html, range: NSRange(location: 0, length: nsString.length))
+            var mutable = html as NSString
+            for match in matches.reversed() {
+                guard match.numberOfRanges >= 2 else { continue }
+                let inner = mutable.substring(with: match.range(at: 1))
+                let token = "\(tokenPrefix)_\(placeholders.count)_END"
+                placeholders.append((token: token, replacement: wrap(inner)))
+                mutable = mutable.replacingCharacters(in: match.range, with: token) as NSString
+            }
+            html = mutable as String
+        }
+
+        // Extract fenced code blocks and inline code before markdown/newline formatting
+        // so code contents are never mangled by emphasis or <br> substitution.
+        extractCode(pattern: "```([\\s\\S]*?)```") { "<pre><code>\($0)</code></pre>" }
+        extractCode(pattern: "`([^`]+)`") { "<code>\($0)</code>" }
+
+        html = html.replacingOccurrences(of: "(?m)^### (.+)$", with: "<h3>$1</h3>", options: .regularExpression)
+        html = html.replacingOccurrences(of: "(?m)^## (.+)$", with: "<h2>$1</h2>", options: .regularExpression)
+        html = html.replacingOccurrences(of: "(?m)^# (.+)$", with: "<h1>$1</h1>", options: .regularExpression)
         html = html.replacingOccurrences(of: "\\*\\*(.+?)\\*\\*", with: "<strong>$1</strong>", options: .regularExpression)
         html = html.replacingOccurrences(of: "\\*(.+?)\\*", with: "<em>$1</em>", options: .regularExpression)
-        html = html.replacingOccurrences(of: "```([\\s\\S]*?)```", with: "<pre><code>$1</code></pre>", options: .regularExpression)
-        html = html.replacingOccurrences(of: "`([^`]+)`", with: "<code>$1</code>", options: .regularExpression)
-        html = html.replacingOccurrences(of: "\\[([^\\]]+)\\]\\(([^\\)]+)\\)", with: "<a href=\"$2\">$1</a>", options: .regularExpression)
+
+        if let linkRegex = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\(([^\\)]+)\\)", options: []) {
+            var mutable = html as NSString
+            let matches = linkRegex.matches(in: html, range: NSRange(location: 0, length: mutable.length))
+            for match in matches.reversed() {
+                guard match.numberOfRanges >= 3 else { continue }
+                let label = mutable.substring(with: match.range(at: 1))
+                let rawURL = mutable.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = rawURL.lowercased()
+                let isAllowedScheme = lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("mailto:")
+                let hasUnsafeWhitespace = rawURL.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+                let replacement: String
+                if isAllowedScheme && !hasUnsafeWhitespace {
+                    replacement = "<a href=\"\(rawURL)\">\(label)</a>"
+                } else {
+                    replacement = label
+                }
+                mutable = mutable.replacingCharacters(in: match.range, with: replacement) as NSString
+            }
+            html = mutable as String
+        }
+
         html = html.replacingOccurrences(of: "\n", with: "<br>")
+
+        for placeholder in placeholders {
+            html = html.replacingOccurrences(of: placeholder.token, with: placeholder.replacement)
+        }
 
         return html
     }
@@ -177,13 +241,10 @@ struct PlatformShareSheet: View {
         #if canImport(UIKit)
         ShareSheet(items: items)
         #elseif canImport(AppKit)
-        MacShareSheetRepresentable(items: shareableItems)
-            .frame(width: 1, height: 1)
-            .onAppear {
-                DispatchQueue.main.async {
-                    presentMacSharePicker()
-                }
-            }
+        MacShareSheetRepresentable(items: shareableItems) {
+            dismiss()
+        }
+        .frame(width: 1, height: 1)
         #else
         EmptyView()
         #endif
@@ -197,30 +258,59 @@ struct PlatformShareSheet: View {
             return item
         }
     }
-
-    private func presentMacSharePicker() {
-        guard let view = NSApp.keyWindow?.contentView else {
-            dismiss()
-            return
-        }
-        let picker = NSSharingServicePicker(items: shareableItems)
-        picker.show(relativeTo: .zero, of: view, preferredEdge: .minY)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            dismiss()
-        }
-    }
     #endif
 }
 
 #if canImport(AppKit)
 private struct MacShareSheetRepresentable: NSViewRepresentable {
     let items: [Any]
+    let onDismiss: () -> Void
 
-    func makeNSView(context: Context) -> NSView {
-        NSView()
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onDismiss: onDismiss)
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {}
+    func makeNSView(context: Context) -> NSView {
+        NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.onDismiss = onDismiss
+        context.coordinator.presentIfNeeded(items: items, in: nsView)
+    }
+
+    final class Coordinator: NSObject, NSSharingServicePickerDelegate {
+        var onDismiss: () -> Void
+        private var hasPresented = false
+        private var activePicker: NSSharingServicePicker?
+
+        init(onDismiss: @escaping () -> Void) {
+            self.onDismiss = onDismiss
+        }
+
+        func presentIfNeeded(items: [Any], in view: NSView) {
+            guard !hasPresented else { return }
+            hasPresented = true
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self else { return }
+                guard let anchorView = (view?.window != nil ? view : NSApp.keyWindow?.contentView) else {
+                    self.onDismiss()
+                    return
+                }
+                let picker = NSSharingServicePicker(items: items)
+                picker.delegate = self
+                self.activePicker = picker
+                picker.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
+            }
+        }
+
+        func sharingServicePicker(_ sharingServicePicker: NSSharingServicePicker, didChoose service: NSSharingService?) {
+            activePicker = nil
+            DispatchQueue.main.async { [weak self] in
+                self?.onDismiss()
+            }
+        }
+    }
 }
 #endif
 
@@ -243,7 +333,7 @@ struct ExportOptionsView: View {
 
                 VStack(spacing: 16) {
                     Button("Share as Text") {
-                        shareItems = [note.content ?? ""]
+                        shareItems = [SharingService.shared.plainBody(of: note)]
                         showingShareSheet = true
                     }
                     .buttonStyle(.bordered)

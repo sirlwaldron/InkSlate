@@ -10,13 +10,16 @@ extension Recipe {
     }
     
     var ingredientsArray: [RecipeIngredient] {
-        (ingredients?.allObjects as? [RecipeIngredient]) ?? []
+        let all = (ingredients?.allObjects as? [RecipeIngredient]) ?? []
+        return all.sorted {
+            ($0.sortOrder, $0.name ?? "") < ($1.sortOrder, $1.name ?? "")
+        }
     }
     
     fileprivate var recipeDetails: StoredRecipeDetails {
         if let instructions = instructions,
            let data = instructions.data(using: .utf8),
-           let details = try? recipeDetailsDecoder.decode(StoredRecipeDetails.self, from: data) {
+           let details = try? JSONDecoder().decode(StoredRecipeDetails.self, from: data) {
             return details
         }
         
@@ -44,7 +47,7 @@ extension Recipe {
         guard
             let source = source,
             let data = source.data(using: .utf8),
-            let rawValues = try? dietaryTagsDecoder.decode([String].self, from: data)
+            let rawValues = try? JSONDecoder().decode([String].self, from: data)
         else { return [] }
         
         return Set(rawValues.compactMap { DietaryTag(rawValue: $0) })
@@ -60,7 +63,7 @@ extension Recipe {
             notes: notes.isEmpty ? nil : notes
         )
         
-        if let data = try? recipeDetailsEncoder.encode(storedDetails),
+        if let data = try? JSONEncoder().encode(storedDetails),
            let json = String(data: data, encoding: .utf8) {
             instructions = json
         } else {
@@ -70,7 +73,7 @@ extension Recipe {
     
     func updateDietaryTags(_ tags: Set<DietaryTag>) {
         let rawValues = tags.map { $0.rawValue }
-        if let data = try? dietaryTagsEncoder.encode(rawValues),
+        if let data = try? JSONEncoder().encode(rawValues),
            let json = String(data: data, encoding: .utf8) {
             source = json
         } else {
@@ -85,7 +88,9 @@ extension RecipeIngredient {
     }
     
     var formattedAmount: String {
-        if amount == 0 { return "" }
+        guard amount.isFinite, amount != 0, abs(amount) < 1_000_000_000 else {
+            return ""
+        }
         if amount.truncatingRemainder(dividingBy: 1) == 0 {
             return String(Int(amount))
         }
@@ -134,9 +139,4 @@ fileprivate struct StoredRecipeDetails: Codable {
     var steps: [StoredRecipeStep]
     var notes: String?
 }
-
-private let recipeDetailsDecoder = JSONDecoder()
-private let recipeDetailsEncoder = JSONEncoder()
-private let dietaryTagsDecoder = JSONDecoder()
-private let dietaryTagsEncoder = JSONEncoder()
 

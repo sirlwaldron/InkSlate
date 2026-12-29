@@ -37,16 +37,17 @@ struct PaywallView: View {
             }
         }
         .interactiveDismissDisabled(subscription.isPurchasing)
+        .onChange(of: subscription.isPro) { _, isPro in
+            if isPro {
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    dismiss()
+                }
+            }
+        }
         .task {
             if subscription.products.isEmpty {
                 await subscription.loadProducts()
-            }
-        }
-        .onChange(of: subscription.isPro) { _, isPro in
-            if isPro {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                    dismiss()
-                }
             }
         }
         .inkSlateFormContainer()
@@ -165,7 +166,7 @@ struct PaywallView: View {
                 Task { await purchaseSelectedPlan() }
             } label: {
                 Group {
-                    if subscription.isPurchasing {
+                    if subscription.isPurchasing || subscription.isLoadingProducts {
                         ProgressView()
                             .tint(.white)
                     } else {
@@ -180,7 +181,7 @@ struct PaywallView: View {
             .background(themeService.accentColor)
             .foregroundStyle(Color.white)
             .clipShape(RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md, style: .continuous))
-            .disabled(subscription.isPurchasing || productForSelectedPlan == nil)
+            .disabled(subscription.isPurchasing || subscription.isLoadingProducts)
 
             if selectedPlanShowsFreeTrial {
                 Text("Cancel anytime in Settings › Apple ID › Subscriptions.")
@@ -304,6 +305,9 @@ struct PaywallView: View {
     }
 
     private var primaryButtonTitle: String {
+        if productForSelectedPlan == nil {
+            return "Retry Loading Plans"
+        }
         switch selectedPlan {
         case .monthly, .yearly:
             if selectedPlanShowsFreeTrial,
@@ -352,8 +356,10 @@ struct PaywallView: View {
 
     private func purchaseSelectedPlan() async {
         guard let product = productForSelectedPlan else {
-            subscription.purchaseErrorMessage = "Plans aren’t available yet. Try again in a moment."
             await subscription.loadProducts()
+            if productForSelectedPlan == nil && subscription.purchaseErrorMessage == nil {
+                subscription.purchaseErrorMessage = "Plans aren’t available yet. Try again in a moment."
+            }
             return
         }
         await subscription.purchase(product)

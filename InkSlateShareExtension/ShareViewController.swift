@@ -6,6 +6,7 @@ final class ShareViewController: UIViewController {
     private let appGroupID = "group.com.lucas.InkSlateNew"
     private let pendingPayloadDirectoryName = "pending-share-imports"
     private let attachmentsFolderName = "share-import-attachments"
+    private var hasHandledShare = false
 
     struct AttachmentItem: Codable {
         enum Kind: String, Codable {
@@ -31,6 +32,8 @@ final class ShareViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        guard !hasHandledShare else { return }
+        hasHandledShare = true
 
         Task { @MainActor in
             await handleShare()
@@ -52,12 +55,14 @@ final class ShareViewController: UIViewController {
         var title = extensionTitle(from: extensionItems)
 
         let providers = extensionItems.flatMap { $0.attachments ?? [] }
+        var consumedProviders = Set<ObjectIdentifier>()
 
         // Prefer the rich attributed content so formatting (bullets, bold, headings)
         // survives all the way into InkSlate's editor.
         var richSource = extensionItems.compactMap(\.attributedContentText).first { $0.length > 0 }
-        if richSource == nil {
-            richSource = await loadFirstAttributedContent(from: providers)
+        if richSource == nil, let loadedRich = await loadFirstAttributedContent(from: providers) {
+            richSource = loadedRich.attributed
+            consumedProviders.insert(ObjectIdentifier(loadedRich.provider))
         }
 
         var editorBody: NSAttributedString? = richSource.map { ShareImportFormatting.editorAttributedString(from: $0) }
@@ -67,20 +72,29 @@ final class ShareViewController: UIViewController {
 
         var body: String? = editorBody?.string.trimmingCharacters(in: .whitespacesAndNewlines)
         if body == nil {
-            if let text = await loadFirstText(from: providers) {
-                body = text
-            } else if let urlString = await loadFirstURLString(from: providers) {
-                body = urlString
+            if let loadedText = await loadFirstText(from: providers) {
+                body = loadedText.text
+                consumedProviders.insert(ObjectIdentifier(loadedText.provider))
+            } else if let loadedURL = await loadFirstURLString(from: providers) {
+                body = loadedURL.urlString
+                consumedProviders.insert(ObjectIdentifier(loadedURL.provider))
+            }
+        }
+
+        // Always import shared photos/files from remaining providers (even when text/URL is also present).
+        var savedAttachments: [AttachmentItem] = []
+        for provider in providers {
+            guard !consumedProviders.contains(ObjectIdentifier(provider)) else { continue }
+            if let image = await saveFirstImage(from: [provider], containerURL: containerURL) {
+                savedAttachments.append(image)
+            } else if let file = await saveFirstFile(from: [provider], containerURL: containerURL) {
+                savedAttachments.append(file)
             }
         }
 
         if body == nil {
-            if let saved = await saveFirstImage(from: providers, containerURL: containerURL) {
-                await presentSharePreview(containerURL: containerURL, title: title, items: [saved], richBody: nil)
-                return
-            }
-            if let saved = await saveFirstFile(from: providers, containerURL: containerURL) {
-                await presentSharePreview(containerURL: containerURL, title: title, items: [saved], richBody: nil)
+            if !savedAttachments.isEmpty {
+                await presentSharePreview(containerURL: containerURL, title: title, items: savedAttachments, richBody: nil)
                 return
             }
             finish()
@@ -99,14 +113,15 @@ final class ShareViewController: UIViewController {
             }
         }
 
-        let item = AttachmentItem(
+        let textItem = AttachmentItem(
             kind: .text,
             text: body,
             relativePath: nil,
             filename: nil,
             uti: UTType.plainText.identifier
         )
-        await presentSharePreview(containerURL: containerURL, title: title, items: [item], richBody: editorBody)
+        let combinedItems = [textItem] + savedAttachments
+        await presentSharePreview(containerURL: containerURL, title: title, items: combinedItems, richBody: editorBody)
     }
 
     private func extensionTitle(from items: [NSExtensionItem]) -> String? {
@@ -130,18 +145,19 @@ final class ShareViewController: UIViewController {
     }
 
     private func bodyHasLeadingTitle(_ title: String, in body: String) -> Bool {
+        // Only when the body's FIRST LINE is the title. A bare prefix test stripped e.g. "Apple" off
+        // the front of "Apple pie recipe" whenever the page title happened to be "Apple".
         let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmedBody.hasPrefix(title)
+        let firstLine = trimmedBody.components(separatedBy: .newlines).first ?? ""
+        return firstLine.trimmingCharacters(in: .whitespacesAndNewlines) == title.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func stripLeadingTitle(_ title: String, from body: String) -> String {
         var remainder = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        if remainder.hasPrefix(title) {
-            remainder.removeFirst(title.count)
-            remainder = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
-            if remainder.hasPrefix("\n") {
-                remainder.removeFirst()
-            }
+        if bodyHasLeadingTitle(title, in: remainder) {
+            var lines = remainder.components(separatedBy: .newlines)
+            lines.removeFirst()
+            remainder = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return remainder
     }
@@ -161,7 +177,7 @@ final class ShareViewController: UIViewController {
         return mutable
     }
 
-    private func loadFirstAttributedContent(from providers: [NSItemProvider]) async -> NSAttributedString? {
+    private func loadFirstAttributedContent(from providers: [NSItemProvider]) async -> (attributed: NSAttributedString, provider: NSItemProvider)? {
         let richTypes: [UTType] = [
             .rtf,
             .rtfd,
@@ -173,7 +189,7 @@ final class ShareViewController: UIViewController {
             for type in richTypes {
                 guard provider.hasItemConformingToTypeIdentifier(type.identifier) else { continue }
                 if let attributed = await loadAttributedItem(from: provider, typeIdentifier: type.identifier) {
-                    return attributed
+                    return (attributed, provider)
                 }
             }
         }
@@ -208,7 +224,7 @@ final class ShareViewController: UIViewController {
         return nil
     }
 
-    private func loadFirstText(from providers: [NSItemProvider]) async -> String? {
+    private func loadFirstText(from providers: [NSItemProvider]) async -> (text: String, provider: NSItemProvider)? {
         for provider in providers {
             for type in [UTType.plainText, UTType.text] {
                 guard provider.hasItemConformingToTypeIdentifier(type.identifier) else { continue }
@@ -216,7 +232,7 @@ final class ShareViewController: UIViewController {
                     let item = try await provider.loadItem(forTypeIdentifier: type.identifier)
                     if let string = item as? String {
                         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty { return trimmed }
+                        if !trimmed.isEmpty { return (trimmed, provider) }
                     }
                     if let url = item as? URL {
                         let didAccess = url.startAccessingSecurityScopedResource()
@@ -224,7 +240,7 @@ final class ShareViewController: UIViewController {
                         
                         if let string = try? String(contentsOf: url, encoding: .utf8) {
                             let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty { return trimmed }
+                            if !trimmed.isEmpty { return (trimmed, provider) }
                         }
                     }
                 } catch {
@@ -235,13 +251,23 @@ final class ShareViewController: UIViewController {
         return nil
     }
 
-    private func loadFirstURLString(from providers: [NSItemProvider]) async -> String? {
+    private func loadFirstURLString(from providers: [NSItemProvider]) async -> (urlString: String, provider: NSItemProvider)? {
         for provider in providers {
+            guard !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else { continue }
             guard provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) else { continue }
             do {
                 let item = try await provider.loadItem(forTypeIdentifier: UTType.url.identifier)
-                if let url = item as? URL { return url.absoluteString }
-                if let string = item as? String { return string }
+                if let url = item as? URL {
+                    guard !url.isFileURL else { continue }
+                    return (url.absoluteString, provider)
+                }
+                if let string = item as? String {
+                    let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    if let parsed = URL(string: trimmed), parsed.isFileURL { continue }
+                    if trimmed.lowercased().hasPrefix("file://") { continue }
+                    return (trimmed, provider)
+                }
             } catch {
                 continue
             }
@@ -390,6 +416,8 @@ final class ShareViewController: UIViewController {
                 self.writePayloadAndFinish(containerURL: containerURL, title: finalTitle, content: content, items: finalItems)
             },
             onCancel: { [weak self] in
+                // The shared image/file was already copied into the app group; don't leave it orphaned.
+                self?.removeSavedAttachments(of: items, containerURL: containerURL)
                 self?.finish()
             }
         )
@@ -402,6 +430,13 @@ final class ShareViewController: UIViewController {
         hostingController.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         self.view.addSubview(hostingController.view)
         hostingController.didMove(toParent: self)
+    }
+
+    private func removeSavedAttachments(of items: [AttachmentItem], containerURL: URL) {
+        for item in items {
+            guard let relativePath = item.relativePath, relativePath.hasPrefix("\(attachmentsFolderName)/") else { continue }
+            try? FileManager.default.removeItem(at: containerURL.appendingPathComponent(relativePath, isDirectory: false))
+        }
     }
 
     private func archiveRichBody(_ attributed: NSAttributedString, containerURL: URL) throws -> (relativePath: String, filename: String) {
@@ -430,8 +465,9 @@ final class ShareViewController: UIViewController {
             let data = try JSONEncoder().encode(payload)
             try data.write(to: payloadURL, options: [.atomic])
         } catch {
-            print("Failed to save pending import: \(error)")
-            finish()
+            // Don't close silently as if the note was saved: tell the user, and clean up the copied files.
+            removeSavedAttachments(of: finalItems, containerURL: containerURL)
+            presentWriteFailure(error)
             return
         }
 
@@ -471,15 +507,38 @@ final class ShareViewController: UIViewController {
     }
 
     private func openViaResponderChain(_ url: URL) {
-        let selector = sel_registerName("openURL:")
+        let modernSelector = sel_registerName("openURL:options:completionHandler:")
+        let legacySelector = sel_registerName("openURL:")
+        typealias OpenURLFunc = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+
         var responder: UIResponder? = self
         while let current = responder {
-            if current.responds(to: selector), !(current is UIViewController) {
-                current.perform(selector, with: url)
-                return
+            if !(current is UIViewController) {
+                if current.responds(to: modernSelector),
+                   let imp = current.method(for: modernSelector) {
+                    let openFunc = unsafeBitCast(imp, to: OpenURLFunc.self)
+                    openFunc(current, modernSelector, url as NSURL, [:] as NSDictionary, nil)
+                    return
+                }
+                if current.responds(to: legacySelector) {
+                    current.perform(legacySelector, with: url)
+                    return
+                }
             }
             responder = current.next
         }
+    }
+
+    private func presentWriteFailure(_ error: Error) {
+        let alert = UIAlertController(
+            title: "Couldn't save to InkSlate",
+            message: "The shared content wasn't saved (\(error.localizedDescription)). Please try again.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in
+            self?.finish()
+        })
+        present(alert, animated: true)
     }
 
     private func finish() {
@@ -491,6 +550,7 @@ import SwiftUI
 struct SharePreviewView: View {
     @State var initialTitle: String
     @State var initialContent: String
+    @State private var isSaving = false
     let containerURL: URL
     let items: [ShareViewController.AttachmentItem]
     
@@ -531,11 +591,15 @@ struct SharePreviewView: View {
                     Button("Cancel") {
                         onCancel()
                     }
+                    .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
+                        guard !isSaving else { return }
+                        isSaving = true
                         onSave(initialTitle, initialContent)
                     }
+                    .disabled(isSaving)
                     .fontWeight(.bold)
                 }
             }

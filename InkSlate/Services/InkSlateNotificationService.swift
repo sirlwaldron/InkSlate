@@ -39,6 +39,9 @@ final class InkSlateNotificationService {
     private let captureNudgeRandomEndHour = 21
     private let legacyNudgeSlotCount = 14
 
+    private var pendingScheduleTask: Task<Void, Never>?
+    private var scheduleGeneration: UInt64 = 0
+
     private init() {}
 
     // MARK: - Preferences
@@ -103,9 +106,38 @@ final class InkSlateNotificationService {
         await scheduleJournalAndNudgeFromDefaults()
     }
 
+    private func enqueueSerializedSchedule(_ operation: @escaping @MainActor (UInt64) async -> Void) async {
+        scheduleGeneration &+= 1
+        let generation = scheduleGeneration
+        let previous = pendingScheduleTask
+        let task = Task { @MainActor in
+            await previous?.value
+            guard self.scheduleGeneration == generation else { return }
+            await operation(generation)
+            if self.scheduleGeneration == generation {
+                self.pendingScheduleTask = nil
+            }
+        }
+        pendingScheduleTask = task
+        await task.value
+    }
+
     func scheduleJournalAndNudgeFromDefaults() async {
+        await enqueueSerializedSchedule { generation in
+            await self.performScheduleJournalAndNudge(generation: generation)
+        }
+    }
+
+    func rescheduleCaptureNudgeIfNeeded() async {
+        await enqueueSerializedSchedule { generation in
+            await self.performRescheduleCaptureNudge(generation: generation)
+        }
+    }
+
+    private func performScheduleJournalAndNudge(generation: UInt64) async {
         let center = UNUserNotificationCenter.current()
         await removeLegacyNudgeSlotNotifications(using: center)
+        guard scheduleGeneration == generation else { return }
 
         center.removePendingNotificationRequests(withIdentifiers: [InkSlateNotificationIdentifiers.journalDaily])
 
@@ -128,12 +160,14 @@ final class InkSlateNotificationService {
             try? await center.add(request)
         }
 
-        await rescheduleCaptureNudgeIfNeeded()
+        guard scheduleGeneration == generation else { return }
+        await performRescheduleCaptureNudge(generation: generation)
     }
 
-    func rescheduleCaptureNudgeIfNeeded() async {
+    private func performRescheduleCaptureNudge(generation: UInt64) async {
         let center = UNUserNotificationCenter.current()
         await removeLegacyNudgeSlotNotifications(using: center)
+        guard scheduleGeneration == generation else { return }
 
         guard captureNudgeEnabled else {
             center.removePendingNotificationRequests(withIdentifiers: [InkSlateNotificationIdentifiers.nudgeDaily])
@@ -142,9 +176,11 @@ final class InkSlateNotificationService {
         }
 
         let status = await authorizationStatus()
+        guard scheduleGeneration == generation else { return }
         guard status == .authorized || status == .provisional else { return }
 
         let pending = await center.pendingNotificationRequests()
+        guard scheduleGeneration == generation else { return }
         if let existing = pending.first(where: { $0.identifier == InkSlateNotificationIdentifiers.nudgeDaily }),
            let calTrigger = existing.trigger as? UNCalendarNotificationTrigger,
            let next = calTrigger.nextTriggerDate(),
@@ -171,8 +207,6 @@ final class InkSlateNotificationService {
             fireDate = nextRandomCaptureNudgeFireDate(from: now, calendar: calendar)
         }
 
-        defaults.set(fireDate.timeIntervalSince1970, forKey: InkSlateNotificationPreferenceKeys.nudgeLastScheduledFireTime)
-
         let content = UNMutableNotificationContent()
         content.title = "InkSlate"
         content.body = "Come back to InkSlate — open the app and capture what’s on your mind."
@@ -186,7 +220,14 @@ final class InkSlateNotificationService {
             content: content,
             trigger: trigger
         )
-        try? await center.add(request)
+        do {
+            try await center.add(request)
+            if scheduleGeneration == generation {
+                defaults.set(fireDate.timeIntervalSince1970, forKey: InkSlateNotificationPreferenceKeys.nudgeLastScheduledFireTime)
+            }
+        } catch {
+            // Do not persist lastScheduledFireTime when scheduling fails.
+        }
     }
 
     private func removeLegacyNudgeSlotNotifications(using center: UNUserNotificationCenter) async {

@@ -77,6 +77,10 @@ struct ModernQuotesMainView: View {
     @State private var searchText = ""
     @State private var showingAddQuote = false
     
+    private var trimmedSearchText: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var filteredQuotes: [Quote] {
         let categoryQuotes: [Quote]
         
@@ -86,13 +90,13 @@ struct ModernQuotesMainView: View {
             categoryQuotes = Array(allQuotes)
         }
         
-        
-        if searchText.isEmpty {
+        let query = trimmedSearchText
+        if query.isEmpty {
             return categoryQuotes
         } else {
             return categoryQuotes.filter { quote in
-                (quote.text?.localizedCaseInsensitiveContains(searchText) ?? false) ||
-                (quote.author?.localizedCaseInsensitiveContains(searchText) ?? false)
+                (quote.text?.localizedCaseInsensitiveContains(query) ?? false) ||
+                (quote.author?.localizedCaseInsensitiveContains(query) ?? false)
             }
         }
     }
@@ -169,7 +173,7 @@ struct ModernQuotesMainView: View {
             .padding(.vertical, DesignSystem.Spacing.md)
             
             if filteredQuotes.isEmpty {
-                ModernEmptyQuotesView(category: selectedCategory)
+                ModernEmptyQuotesView(category: selectedCategory, searchQuery: trimmedSearchText)
             } else {
                 ScrollView {
                     LazyVStack(spacing: DesignSystem.Spacing.md) {
@@ -243,17 +247,21 @@ struct ModernQuoteCategoryTab: View {
     }
 }
 
+private struct QuoteSharePayload: Identifiable {
+    let id = UUID()
+    let items: [Any]
+}
+
 // MARK: - Modern Quote Card
 struct ModernQuoteCard: View {
     @Environment(\.managedObjectContext) private var viewContext
     
-    let quote: Quote
+    @ObservedObject var quote: Quote
     @State private var isHovered = false
     @State private var showingEditSheet = false
     @State private var showingDetailView = false
     @State private var showingDeleteAlert = false
-    @State private var showingShareSheet = false
-    @State private var shareItems: [Any] = []
+    @State private var sharePayload: QuoteSharePayload?
     
     var body: some View {
         VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
@@ -364,8 +372,8 @@ struct ModernQuoteCard: View {
         .inkSlateSheet(isPresented: $showingDetailView) {
             EnhancedModernQuoteDetailView(quote: quote)
         }
-        .inkSlateSheet(isPresented: $showingShareSheet) {
-            PlatformShareSheet(items: shareItems)
+        .inkSlateSheet(item: $sharePayload) { payload in
+            PlatformShareSheet(items: payload.items)
         }
         .alert("Delete Quote", isPresented: $showingDeleteAlert) {
             Button("Cancel", role: .cancel) { }
@@ -382,7 +390,9 @@ struct ModernQuoteCard: View {
             quote.isFavorite.toggle()
             quote.modifiedDate = Date()
         }
-        viewContext.inkSlateSave(module: "Quotes")
+        if !viewContext.inkSlateSave(module: "Quotes") {
+            viewContext.rollback()
+        }
     }
     
     private func deleteQuote() {
@@ -398,29 +408,39 @@ struct ModernQuoteCard: View {
         let text = quote.text ?? ""
         let author = quote.author ?? ""
         let payload = author.isEmpty ? "“\(text)”" : "“\(text)” — \(author)"
-        shareItems = [payload]
-        showingShareSheet = true
+        sharePayload = QuoteSharePayload(items: [payload])
     }
 }
 
 // MARK: - Modern Empty Quotes View
 struct ModernEmptyQuotesView: View {
     let category: QuoteCategory?
+    var searchQuery: String = ""
     
     var body: some View {
         VStack(spacing: DesignSystem.Spacing.lg) {
             ZStack {
                 Circle()
-                    .fill((category?.color ?? DesignSystem.Colors.accent).opacity(0.1))
+                    .fill((searchQuery.isEmpty ? (category?.color ?? DesignSystem.Colors.accent) : DesignSystem.Colors.accent).opacity(0.1))
                     .frame(width: 80, height: 80)
                 
-                Image(systemName: category?.icon ?? "list.bullet")
+                Image(systemName: searchQuery.isEmpty ? (category?.icon ?? "list.bullet") : "magnifyingglass")
                     .font(.system(size: 32, weight: .light))
-                    .foregroundColor(category?.color ?? DesignSystem.Colors.accent)
+                    .foregroundColor(searchQuery.isEmpty ? (category?.color ?? DesignSystem.Colors.accent) : DesignSystem.Colors.accent)
             }
             
             VStack(spacing: DesignSystem.Spacing.sm) {
-                if let category = category {
+                if !searchQuery.isEmpty {
+                    Text("No matching quotes")
+                        .font(DesignSystem.Typography.title2)
+                        .fontWeight(.semibold)
+                        .foregroundColor(DesignSystem.Colors.textPrimary)
+                    
+                    Text("No quotes match \"\(searchQuery)\".")
+                        .font(DesignSystem.Typography.body)
+                        .foregroundColor(DesignSystem.Colors.textSecondary)
+                        .multilineTextAlignment(.center)
+                } else if let category = category {
                     Text("No \(category.rawValue.lowercased()) quotes yet")
                         .font(DesignSystem.Typography.title2)
                         .fontWeight(.semibold)
@@ -456,6 +476,14 @@ struct ModernAddQuoteView: View {
     @State private var quoteText = ""
     @State private var author = ""
     @State private var selectedCategory: QuoteCategory = .motivation
+
+    private var trimmedQuoteText: String {
+        quoteText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedAuthor: String {
+        author.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     
     var body: some View {
         NavigationStack {
@@ -542,17 +570,19 @@ struct ModernAddQuoteView: View {
                     }
                     .fontWeight(.semibold)
                     .foregroundColor(DesignSystem.Colors.accent)
-                    .disabled(quoteText.isEmpty || author.isEmpty)
+                    .disabled(trimmedQuoteText.isEmpty || trimmedAuthor.isEmpty)
                 }
             }
         }
     }
     
     private func saveQuote() {
+        guard !trimmedQuoteText.isEmpty && !trimmedAuthor.isEmpty else { return }
+
         let newQuote = Quote(context: viewContext)
         newQuote.id = UUID()
-        newQuote.text = quoteText.trimmingCharacters(in: .whitespacesAndNewlines)
-        newQuote.author = author.trimmingCharacters(in: .whitespacesAndNewlines)
+        newQuote.text = trimmedQuoteText
+        newQuote.author = trimmedAuthor
         newQuote.category = selectedCategory.rawValue
         newQuote.createdDate = Date()
         newQuote.modifiedDate = Date()
@@ -560,6 +590,8 @@ struct ModernAddQuoteView: View {
         
         if viewContext.inkSlateSave(module: "Quotes", retry: { saveQuote() }) {
             dismiss()
+        } else {
+            viewContext.rollback()
         }
     }
 }
@@ -573,6 +605,14 @@ struct ModernEditQuoteView: View {
     @State private var quoteText: String
     @State private var author: String
     @State private var selectedCategory: QuoteCategory
+
+    private var trimmedQuoteText: String {
+        quoteText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedAuthor: String {
+        author.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     
     init(quote: Quote) {
         self.quote = quote
@@ -666,20 +706,24 @@ struct ModernEditQuoteView: View {
                     }
                     .fontWeight(.semibold)
                     .foregroundColor(DesignSystem.Colors.accent)
-                    .disabled(quoteText.isEmpty || author.isEmpty)
+                    .disabled(trimmedQuoteText.isEmpty || trimmedAuthor.isEmpty)
                 }
             }
         }
     }
     
     private func saveChanges() {
-        quote.text = quoteText.trimmingCharacters(in: .whitespacesAndNewlines)
-        quote.author = author.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuoteText.isEmpty && !trimmedAuthor.isEmpty else { return }
+
+        quote.text = trimmedQuoteText
+        quote.author = trimmedAuthor
         quote.category = selectedCategory.rawValue
         quote.modifiedDate = Date()
         
         if viewContext.inkSlateSave(module: "Quotes", retry: { saveChanges() }) {
             dismiss()
+        } else {
+            viewContext.rollback()
         }
     }
 }
@@ -689,7 +733,7 @@ struct EnhancedModernQuoteDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.managedObjectContext) private var viewContext
     
-    let quote: Quote
+    @ObservedObject var quote: Quote
     @State private var showingEditSheet = false
     @State private var showingDeleteAlert = false
     
@@ -697,8 +741,9 @@ struct EnhancedModernQuoteDetailView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: DesignSystem.Spacing.xl) {
-                    if let category = QuoteCategory(rawValue: quote.category ?? "") {
-                        HStack {
+                    let resolvedCategory = QuoteCategory(rawValue: quote.category ?? "")
+                    HStack {
+                        if let category = resolvedCategory {
                             ZStack {
                                 Circle()
                                     .fill(category.color.opacity(0.1))
@@ -719,19 +764,40 @@ struct EnhancedModernQuoteDetailView: View {
                                     .font(DesignSystem.Typography.caption)
                                     .foregroundColor(DesignSystem.Colors.textSecondary)
                             }
-                            
-                            Spacer()
-                            
-                            Button(action: toggleFavorite) {
-                                Image(systemName: quote.isFavorite ? "star.fill" : "star")
-                                    .font(.system(size: 24, weight: .semibold))
-                                    .foregroundColor(quote.isFavorite ? .yellow : DesignSystem.Colors.textSecondary)
+                        } else {
+                            ZStack {
+                                Circle()
+                                    .fill(DesignSystem.Colors.accent.opacity(0.1))
+                                    .frame(width: 60, height: 60)
+                                
+                                Image(systemName: "quote.bubble")
+                                    .font(.system(size: 28, weight: .semibold))
+                                    .foregroundColor(DesignSystem.Colors.accent)
                             }
-                            .buttonStyle(PlainButtonStyle())
+                            
+                            VStack(alignment: .leading, spacing: DesignSystem.Spacing.xs) {
+                                Text((quote.category ?? "").isEmpty ? "Uncategorized" : (quote.category ?? "Uncategorized"))
+                                    .font(DesignSystem.Typography.title3)
+                                    .fontWeight(.semibold)
+                                    .foregroundColor(DesignSystem.Colors.textPrimary)
+                                
+                                Text("Quote Category")
+                                    .font(DesignSystem.Typography.caption)
+                                    .foregroundColor(DesignSystem.Colors.textSecondary)
+                            }
                         }
-                        .padding(DesignSystem.Spacing.lg)
-                        .minimalistCard(.outlined)
+                        
+                        Spacer()
+                        
+                        Button(action: toggleFavorite) {
+                            Image(systemName: quote.isFavorite ? "star.fill" : "star")
+                                .font(.system(size: 24, weight: .semibold))
+                                .foregroundColor(quote.isFavorite ? .yellow : DesignSystem.Colors.textSecondary)
+                        }
+                        .buttonStyle(PlainButtonStyle())
                     }
+                    .padding(DesignSystem.Spacing.lg)
+                    .minimalistCard(.outlined)
                     
                     VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
                         Text("Quote")
@@ -892,7 +958,9 @@ struct EnhancedModernQuoteDetailView: View {
             quote.isFavorite.toggle()
             quote.modifiedDate = Date()
         }
-        viewContext.inkSlateSave(module: "Quotes")
+        if !viewContext.inkSlateSave(module: "Quotes") {
+            viewContext.rollback()
+        }
     }
     
     private func deleteQuote() {

@@ -56,8 +56,8 @@ final class FactoryResetService {
     @MainActor
     func confirmRemoteReset(token: String, viewContext: NSManagedObjectContext, shared: SharedStateManager) throws {
         log.warning("User confirmed remote factory reset; token=\(token)")
-        UserDefaults.standard.set(token, forKey: Keys.lastHandledToken)
         try performLocalReset(viewContext: viewContext, shared: shared, preserveResetToken: true)
+        UserDefaults.standard.set(token, forKey: Keys.lastHandledToken)
     }
 
     @MainActor
@@ -69,10 +69,19 @@ final class FactoryResetService {
     func performLocalReset(
         viewContext: NSManagedObjectContext,
         shared: SharedStateManager,
-        preserveResetToken: Bool
+        preserveResetToken: Bool,
+        resetSharedState: Bool = true
     ) throws {
-        for entity in Self.entitiesToWipe {
-            try batchDelete(entityName: entity, viewContext: viewContext)
+        do {
+            for entity in Self.entitiesToWipe {
+                try deleteAllObjects(entityName: entity, viewContext: viewContext)
+            }
+            if viewContext.hasChanges {
+                try viewContext.save()
+            }
+        } catch {
+            viewContext.rollback()
+            throw error
         }
 
         viewContext.reset()
@@ -89,8 +98,17 @@ final class FactoryResetService {
         clearKeychainData()
         clearLocalFileStorage()
 
+        RecipeImageStore.clearCache()
+        PlaceImageStore.clearCache()
+
         ProfileService.shared.resetToDefaults()
-        shared.resetToDefaults()
+        ThemeService.shared.resetToDefaults()
+        SavedLocationManager.shared.resetToDefaults()
+        CalendarManager.shared.resetSelection()
+        if resetSharedState {
+            shared.resetToDefaults()
+        }
+        NotificationCenter.default.post(name: .inkSlateMenuConfigurationChanged, object: nil)
     }
 
     // MARK: - Core Data
@@ -107,21 +125,17 @@ final class FactoryResetService {
         "ShoppingItemEntity", "PantryItemEntity"
     ]
 
-    private func batchDelete(entityName: String, viewContext: NSManagedObjectContext) throws {
-        let fetchRequest = NSFetchRequest<NSFetchRequestResult>(entityName: entityName)
+    /// Deletes all objects for `entityName` through the normal managed-object delete path so
+    /// `NSPersistentCloudKitContainer` records persistent history and exports tombstones to iCloud.
+    private func deleteAllObjects(entityName: String, viewContext: NSManagedObjectContext) throws {
+        let fetchRequest = NSFetchRequest<NSManagedObject>(entityName: entityName)
         fetchRequest.includesPropertyValues = false
         fetchRequest.includesSubentities = true
+        fetchRequest.fetchBatchSize = 200
 
-        let deleteRequest = NSBatchDeleteRequest(fetchRequest: fetchRequest)
-        deleteRequest.resultType = .resultTypeObjectIDs
-
-        let result = try viewContext.execute(deleteRequest) as? NSBatchDeleteResult
-        let objectIDs = (result?.result as? [NSManagedObjectID]) ?? []
-        if !objectIDs.isEmpty {
-            NSManagedObjectContext.mergeChanges(
-                fromRemoteContextSave: [NSDeletedObjectsKey: objectIDs],
-                into: [viewContext]
-            )
+        let objects = try viewContext.fetch(fetchRequest)
+        for object in objects where !object.isDeleted {
+            viewContext.delete(object)
         }
     }
 
@@ -156,7 +170,8 @@ final class FactoryResetService {
             let docPaths: [(String, Bool)] = [
                 ("profile-user-image.jpg", false),
                 ("home-background.jpg", false),
-                ("RecipeImages", true)
+                ("RecipeImages", true),
+                ("PlaceImages", true)
             ]
             for (relative, isDir) in docPaths {
                 let url = docs.appendingPathComponent(relative, isDirectory: isDir)
@@ -172,14 +187,19 @@ final class FactoryResetService {
         }
 
         if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            let legacy = caches.appendingPathComponent("InkSlateNotePhotoCache", isDirectory: true)
-            if fm.fileExists(atPath: legacy.path) { try? fm.removeItem(at: legacy) }
+            for name in ["InkSlateNotePhotoCache", "InkSlateNoteAttachments"] {
+                let dir = caches.appendingPathComponent(name, isDirectory: true)
+                if fm.fileExists(atPath: dir.path) { try? fm.removeItem(at: dir) }
+            }
         }
 
 // App Group share-import payload + downloaded attachments. These are written by the share
         if let group = fm.containerURL(forSecurityApplicationGroupIdentifier: SharedImportManager.appGroupID) {
             let pending = group.appendingPathComponent("pending-share-import.json", isDirectory: false)
             if fm.fileExists(atPath: pending.path) { try? fm.removeItem(at: pending) }
+            // Current payload folder (the JSON above is only the legacy single-file location).
+            let pendingDir = group.appendingPathComponent("pending-share-imports", isDirectory: true)
+            if fm.fileExists(atPath: pendingDir.path) { try? fm.removeItem(at: pendingDir) }
             let attachments = group.appendingPathComponent("share-import-attachments", isDirectory: true)
             if fm.fileExists(atPath: attachments.path) { try? fm.removeItem(at: attachments) }
         }

@@ -12,9 +12,6 @@ import CoreData
 // MARK: - Main Notes List View
 struct NotesListView: View {
     @Environment(\.managedObjectContext) private var viewContext
-    @ObservedObject private var persistence = PersistenceController.shared
-    @FetchRequest private var normalNotes: FetchedResults<Notes>
-    @FetchRequest private var deletedNotes: FetchedResults<Notes>
 
     @FetchRequest(
         sortDescriptors: [NSSortDescriptor(keyPath: \FSProject.name, ascending: true)]
@@ -51,28 +48,11 @@ struct NotesListView: View {
     @State private var errorMessage = ""
     @State private var isLoading = false
 
-    @State private var filteredNoteIDs: [NSManagedObjectID] = []
-    @State private var isFiltering = false
+    /// Notes resolved once per background refresh, so body never has to do per-render Core Data lookups.
+    @State private var resolvedNotes: [Notes] = []
+    @State private var didLoadNoteList = false
     @State private var filterGeneration = 0
     @State private var refreshWorkItem: DispatchWorkItem?
-    
-    @State private var notesChromeAppeared = false
-    
-    init() {
-        let defaultSort = [NSSortDescriptor(key: "modifiedDate", ascending: false)]
-        
-        let normalRequest = NSFetchRequest<Notes>(entityName: "Notes")
-        normalRequest.sortDescriptors = defaultSort
-        normalRequest.predicate = NSPredicate(format: "isMarkedDeleted == NO")
-        normalRequest.fetchBatchSize = 50
-        _normalNotes = FetchRequest(fetchRequest: normalRequest, animation: .default)
-        
-        let deletedRequest = NSFetchRequest<Notes>(entityName: "Notes")
-        deletedRequest.sortDescriptors = defaultSort
-        deletedRequest.predicate = NSPredicate(format: "isMarkedDeleted == YES")
-        deletedRequest.fetchBatchSize = 50
-        _deletedNotes = FetchRequest(fetchRequest: deletedRequest, animation: .default)
-    }
     
     private var defaultProject: FSProject? {
         projects.first { $0.isDefault } ?? projects.first
@@ -99,10 +79,6 @@ struct NotesListView: View {
         } else {
             lastSelectedFolderID = nil
         }
-    }
-
-    private var activeNotes: FetchedResults<Notes> {
-        showingDeletedNotes ? deletedNotes : normalNotes
     }
 
     private var tagColorByLowercasedName: [String: String] {
@@ -142,7 +118,6 @@ struct NotesListView: View {
                 showPinnedOnly: showPinnedOnly,
                 sortBy: sortBy,
                 sortDirection: sortDirection,
-                notesChromeAppeared: $notesChromeAppeared,
                 onLoadFolder: loadLastSelectedFolder,
                 onSaveFolder: saveLastSelectedFolder,
                 onPurgeTrash: purgeOldDeletedNotes,
@@ -158,16 +133,10 @@ struct NotesListView: View {
                 VStack(spacing: 0) {
                     notesHeroHeader
                     notesSearchAndFilters
-                    if filteredNotes.isEmpty, !isFiltering {
+                    if !didLoadNoteList {
+                        Spacer(minLength: 0)
+                    } else if filteredNotes.isEmpty {
                         notesEmptyState
-                    } else if isFiltering {
-                        VStack(spacing: 12) {
-                            ProgressView()
-                            Text("Loading notes…")
-                                .font(DesignSystem.Typography.body)
-                                .foregroundColor(DesignSystem.Colors.textSecondary)
-                        }
-                        .padding(.top, 40)
                     } else {
                         notesListView
                     }
@@ -233,7 +202,7 @@ private struct NotesListPresentationModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .inkSlateSheet(isPresented: $showingFoldersSheet) {
-                FoldersListView(selectedProject: $selectedProject, showingNewProjectSheet: $showingNewProjectSheet)
+                FoldersListView(selectedProject: $selectedProject)
             }
             .inkSlateSheet(isPresented: $showingNewNoteSheet) {
                 NewNoteView(selectedProject: selectedProject)
@@ -291,12 +260,21 @@ private struct NotesListLifecycleModifier: ViewModifier {
     let showPinnedOnly: Bool
     let sortBy: SortBy
     let sortDirection: SortDirection
-    @Binding var notesChromeAppeared: Bool
     let onLoadFolder: () -> Void
     let onSaveFolder: (FSProject?) -> Void
     let onPurgeTrash: () -> Void
     let onRefresh: () -> Void
     let onScheduleRefresh: (TimeInterval) -> Void
+
+    private static func changeAffectsNotesList(_ notification: Notification) -> Bool {
+        let keys = [NSInsertedObjectsKey, NSUpdatedObjectsKey, NSDeletedObjectsKey, NSRefreshedObjectsKey, NSInvalidatedObjectsKey]
+        for key in keys {
+            guard let objects = notification.userInfo?[key] as? Set<NSManagedObject> else { continue }
+            if objects.contains(where: { $0 is Notes || $0 is FSProject || $0 is ProjectSettings }) { return true }
+        }
+        // Invalidate-all / reset notifications carry no object sets.
+        return notification.userInfo?[NSInvalidatedAllObjectsKey] != nil
+    }
 
     func body(content: Content) -> some View {
         content
@@ -305,9 +283,6 @@ private struct NotesListLifecycleModifier: ViewModifier {
                 onPurgeTrash()
                 onLoadFolder()
                 onRefresh()
-                withAnimation(.easeOut(duration: 0.45)) {
-                    notesChromeAppeared = true
-                }
                 Task {
                     await NotePhotoSync.flushPendingUploads()
                 }
@@ -324,8 +299,12 @@ private struct NotesListLifecycleModifier: ViewModifier {
             .onChange(of: sortBy) { _, _ in onRefresh() }
             .onChange(of: sortDirection) { _, _ in onRefresh() }
             .onChange(of: searchDebouncer.debouncedText) { _, _ in onRefresh() }
-            .onReceive(NotificationCenter.default.publisher(for: .NSManagedObjectContextDidSave, object: viewContext)) { _ in
-                onScheduleRefresh(0.35)
+            // ObjectsDidChange also fires for changes merged in from background contexts and CloudKit
+            // imports (DidSave on viewContext only covers the view context's own saves).
+            .onReceive(NotificationCenter.default.publisher(for: .NSManagedObjectContextObjectsDidChange, object: viewContext)) { notification in
+                if Self.changeAffectsNotesList(notification) {
+                    onScheduleRefresh(0.35)
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: .cloudKitDataRefreshed)) { _ in
                 onScheduleRefresh(0.35)
@@ -348,10 +327,10 @@ struct FoldersListView: View {
     ) private var projects: FetchedResults<FSProject>
     
     @Binding var selectedProject: FSProject?
-    @Binding var showingNewProjectSheet: Bool
     
     @AppStorage("lastSelectedFolderID") private var lastSelectedFolderID: String?
     
+    @State private var showingLocalNewFolder = false
     @State private var projectToDelete: FSProject?
     @State private var showingDeleteAlert = false
     @State private var showingFolderSaveError = false
@@ -393,7 +372,7 @@ struct FoldersListView: View {
                                 folderSelectCard(
                                     title: project.name ?? "Unnamed folder",
                                     subtitle: folderNoteCount(project),
-                                    isSelected: selectedProject?.id == project.id,
+                                    isSelected: selectedProject?.objectID == project.objectID,
                                     systemImage: "folder"
                                 ) {
                                     withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
@@ -415,7 +394,7 @@ struct FoldersListView: View {
                         }
                         
                         Button {
-                            showingNewProjectSheet = true
+                            showingLocalNewFolder = true
                         } label: {
                             HStack {
                                 Image(systemName: "plus.circle.fill")
@@ -447,7 +426,7 @@ struct FoldersListView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        showingNewProjectSheet = true
+                        showingLocalNewFolder = true
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 16, weight: .semibold))
@@ -466,7 +445,7 @@ struct FoldersListView: View {
             } message: {
                 Text("Are you sure you want to delete this folder? All notes in this folder will be moved to 'All Notes'.")
             }
-            .inkSlateSheet(isPresented: $showingNewProjectSheet) {
+            .inkSlateSheet(isPresented: $showingLocalNewFolder) {
                 NewProjectView()
             }
             .alert("Couldn’t save", isPresented: $showingFolderSaveError) {
@@ -530,7 +509,7 @@ struct FoldersListView: View {
     private func deleteProject(_ project: FSProject) {
         mediumHaptic()
         
-        if selectedProject?.id == project.id {
+        if selectedProject?.objectID == project.objectID {
             selectedProject = nil
         }
         
@@ -675,8 +654,6 @@ extension NotesListView {
         }
         .padding(.horizontal, DesignSystem.Spacing.lg)
         .padding(.top, DesignSystem.Spacing.md)
-        .opacity(notesChromeAppeared ? 1 : 0)
-        .offset(y: notesChromeAppeared ? 0 : -10)
     }
     
     private var notesHeroSubtitle: String {
@@ -779,8 +756,6 @@ extension NotesListView {
             }
         }
         .padding(.bottom, DesignSystem.Spacing.sm)
-        .opacity(notesChromeAppeared ? 1 : 0)
-        .offset(y: notesChromeAppeared ? 0 : 6)
     }
     
     private var folderChipTitle: String {
@@ -836,12 +811,12 @@ extension NotesListView {
             ForEach(displayNoteSections) { section in
                 if let header = section.header {
                     Section(header: Text(header)) {
-                        ForEach(section.notes, id: \.id) { note in
+                        ForEach(section.notes, id: \.objectID) { note in
                             noteListRow(note)
                         }
                     }
                 } else {
-                    ForEach(section.notes, id: \.id) { note in
+                    ForEach(section.notes, id: \.objectID) { note in
                         noteListRow(note)
                     }
                 }
@@ -849,7 +824,9 @@ extension NotesListView {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .animation(persistence.isSyncing ? nil : .easeInOut(duration: 0.2), value: filteredNotes.map { $0.id })
+        .transaction { transaction in
+            transaction.animation = nil
+        }
         .padding(.bottom, 88)
     }
 
@@ -925,7 +902,7 @@ extension NotesListView {
     private func softDelete(_ note: Notes) {
         mediumHaptic()
 
-        if selectedNote?.id == note.id { selectedNote = nil }
+        if selectedNote?.objectID == note.objectID { selectedNote = nil }
 
         note.isMarkedDeleted = true
         note.deletedDate = Date()
@@ -956,48 +933,32 @@ extension NotesListView {
             selectedNote = nil
         }
         let noteUUID = note.id
+        let photoRecordNames = NotePhotoRefCollector.allRecordNames(content: note.content, imageUrlsJSON: note.imageUrls)
         viewContext.delete(note)
-        if let noteUUID {
-            Task {
-                try? await CloudKitAssetService.shared.deleteNotePhotosForNote(noteID: noteUUID)
-                try? await CloudKitAssetService.shared.deleteNoteAttachmentsForNote(noteID: noteUUID)
+        if viewContext.inkSlateSave(module: "Notes") {
+            // Only remove local and CloudKit assets once the note is really gone.
+            NotePhotoCloudHydrator.discardLocalCopies(recordNames: photoRecordNames)
+            if let noteUUID {
+                PersistenceController.shared.cleanUpCloudAssets(forNoteIDs: [noteUUID])
             }
+        } else {
+            errorMessage = "Failed to permanently delete note."
+            showingError = true
         }
-        saveOrAlert("Failed to permanently delete note")
     }
 
     private func emptyTrash() {
         withAnimation(.easeInOut) { isLoading = true }
-        let bg = PersistenceController.shared.backgroundContext()
+        let persistence = PersistenceController.shared
+        let bg = persistence.backgroundContext()
         bg.perform {
-            let fetchRequest = NSFetchRequest<NSFetchRequestResult>(entityName: "Notes")
-            fetchRequest.predicate = NSPredicate(format: "isMarkedDeleted == YES")
-
-            let idFetch = NSFetchRequest<Notes>(entityName: "Notes")
-            idFetch.predicate = NSPredicate(format: "isMarkedDeleted == YES")
-            idFetch.propertiesToFetch = ["id"]
-            let doomedIDs: [UUID]
             do {
-                doomedIDs = try bg.fetch(idFetch).compactMap { $0.id }
-            } catch {
-                doomedIDs = []
-            }
-            
-            let batchDelete = NSBatchDeleteRequest(fetchRequest: fetchRequest)
-            batchDelete.resultType = .resultTypeObjectIDs
-            
-            do {
-                let result = try bg.execute(batchDelete) as? NSBatchDeleteResult
-                let objectIDs = (result?.result as? [NSManagedObjectID]) ?? []
-                for uid in doomedIDs {
-                    Task {
-                        try? await CloudKitAssetService.shared.deleteNotePhotosForNote(noteID: uid)
-                        try? await CloudKitAssetService.shared.deleteNoteAttachmentsForNote(noteID: uid)
-                    }
-                }
+                let doomedIDs = try persistence.deleteNotes(
+                    matching: NSPredicate(format: "isMarkedDeleted == YES"),
+                    in: bg
+                )
+                persistence.cleanUpCloudAssets(forNoteIDs: doomedIDs)
                 DispatchQueue.main.async {
-                    let changes: [AnyHashable: Any] = [NSDeletedObjectsKey: objectIDs]
-                    NSManagedObjectContext.mergeChanges(fromRemoteContextSave: changes, into: [viewContext])
                     selectedNote = nil
                     withAnimation(.easeInOut) { isLoading = false }
                 }
@@ -1021,39 +982,20 @@ extension NotesListView {
     }
 
     private func purgeOldDeletedNotes() {
-        let bg = PersistenceController.shared.backgroundContext()
+        let persistence = PersistenceController.shared
+        let bg = persistence.backgroundContext()
         bg.perform {
-            let fetchRequest = NSFetchRequest<NSFetchRequestResult>(entityName: "Notes")
             let cutoffDate = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
             let deletedPred = NSPredicate(format: "isMarkedDeleted == YES AND deletedDate != nil AND deletedDate < %@", cutoffDate as NSDate)
             let legacyPred = NSPredicate(format: "isMarkedDeleted == YES AND deletedDate == nil AND modifiedDate < %@", cutoffDate as NSDate)
-            fetchRequest.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: [deletedPred, legacyPred])
-
-            let idFetch = NSFetchRequest<Notes>(entityName: "Notes")
-            idFetch.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: [deletedPred, legacyPred])
-            idFetch.propertiesToFetch = ["id"]
-            let doomedIDs: [UUID]
             do {
-                doomedIDs = try bg.fetch(idFetch).compactMap { $0.id }
-            } catch {
-                doomedIDs = []
-            }
-            
-            let batchDelete = NSBatchDeleteRequest(fetchRequest: fetchRequest)
-            batchDelete.resultType = .resultTypeObjectIDs
-            
-            do {
-                let result = try bg.execute(batchDelete) as? NSBatchDeleteResult
-                let objectIDs = (result?.result as? [NSManagedObjectID]) ?? []
-                for uid in doomedIDs {
-                    Task {
-                        try? await CloudKitAssetService.shared.deleteNotePhotosForNote(noteID: uid)
-                        try? await CloudKitAssetService.shared.deleteNoteAttachmentsForNote(noteID: uid)
-                    }
-                }
+                let doomedIDs = try persistence.deleteNotes(
+                    matching: NSCompoundPredicate(orPredicateWithSubpredicates: [deletedPred, legacyPred]),
+                    in: bg
+                )
+                persistence.cleanUpCloudAssets(forNoteIDs: doomedIDs)
+                guard !doomedIDs.isEmpty else { return }
                 DispatchQueue.main.async {
-                    let changes: [AnyHashable: Any] = [NSDeletedObjectsKey: objectIDs]
-                    NSManagedObjectContext.mergeChanges(fromRemoteContextSave: changes, into: [viewContext])
                     clearSelectedNoteIfPurgedOrInvalid()
                 }
             } catch {
@@ -1085,10 +1027,9 @@ extension NotesListView {
         }
     }
     
+    /// Cheap per-render filter: drops notes deleted since the last refresh instead of fetching again.
     private var filteredNotes: [Notes] {
-        filteredNoteIDs.compactMap { id in
-            (try? viewContext.existingObject(with: id)) as? Notes
-        }
+        resolvedNotes.filter { !$0.isDeleted && $0.managedObjectContext != nil }
     }
     
     private var rowDisplaySettings: (showCreated: Bool, showModified: Bool, showPreview: Bool, showTags: Bool) {
@@ -1130,8 +1071,7 @@ extension NotesListView {
         }()
         let scope = folderSettings?.searchScope ?? "titleAndContent"
         let filterBy = folderSettings?.filterBy ?? "all"
-        
-        isFiltering = true
+
         filterGeneration += 1
         let generation = filterGeneration
         let bg = PersistenceController.shared.backgroundContext()
@@ -1142,9 +1082,24 @@ extension NotesListView {
             
             var predicates: [NSPredicate] = []
             predicates.append(NSPredicate(format: "isMarkedDeleted == %@", NSNumber(value: showingDeletedNotes)))
-            if let selectedProjectID, !showingDeletedNotes,
-               let bgProject = try? bg.existingObject(with: selectedProjectID) as? FSProject {
-                predicates.append(NSPredicate(format: "project == %@", bgProject))
+            if let selectedProjectID, !showingDeletedNotes {
+                if let bgProject = try? bg.existingObject(with: selectedProjectID) as? FSProject, !bgProject.isDeleted {
+                    predicates.append(NSPredicate(format: "project == %@", bgProject))
+                } else {
+                    DispatchQueue.main.async {
+                        guard generation == filterGeneration else { return }
+                        if selectedProject?.objectID == selectedProjectID {
+                            selectedProject = nil
+                        }
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            resolvedNotes = []
+                            didLoadNoteList = true
+                        }
+                    }
+                    return
+                }
             }
             if !showingDeletedNotes {
                 switch filterBy {
@@ -1185,12 +1140,15 @@ extension NotesListView {
             case .modificationDate:
                 sortDescriptors = [NSSortDescriptor(key: "modifiedDate", ascending: ascending)]
             case .pin:
-                sortDescriptors = [
-                    NSSortDescriptor(key: "isPinned", ascending: ascending),
-                    NSSortDescriptor(key: "modifiedDate", ascending: false)
-                ]
+                sortDescriptors = [NSSortDescriptor(key: "modifiedDate", ascending: false)]
             }
-            fetch.sortDescriptors = sortDescriptors
+            
+            if effectiveSortBy == .pin {
+                fetch.sortDescriptors = [NSSortDescriptor(key: "isPinned", ascending: ascending)] + sortDescriptors
+            } else {
+                // ALWAYS sort by isPinned first, descending (true first)
+                fetch.sortDescriptors = [NSSortDescriptor(key: "isPinned", ascending: false)] + sortDescriptors
+            }
             
             let ids: [NSManagedObjectID]
             if query.isEmpty {
@@ -1200,7 +1158,7 @@ extension NotesListView {
                 // formatting blob, so re-verify matches against the real plain text.
                 let noteFetch = NSFetchRequest<Notes>(entityName: "Notes")
                 noteFetch.predicate = fetch.predicate
-                noteFetch.sortDescriptors = sortDescriptors
+                noteFetch.sortDescriptors = fetch.sortDescriptors
                 noteFetch.fetchBatchSize = 80
                 let candidates = (try? bg.fetch(noteFetch)) ?? []
                 let opts: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
@@ -1215,8 +1173,15 @@ extension NotesListView {
             }
             DispatchQueue.main.async {
                 guard generation == filterGeneration else { return }
-                filteredNoteIDs = ids
-                isFiltering = false
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                let resolved = ids.compactMap { id in
+                    (try? viewContext.existingObject(with: id)) as? Notes
+                }
+                withTransaction(transaction) {
+                    resolvedNotes = resolved
+                    didLoadNoteList = true
+                }
             }
         }
     }
@@ -1398,7 +1363,7 @@ extension NotesListView {
     private func deleteProject(_ project: FSProject) {
         mediumHaptic()
         
-        if selectedProject?.id == project.id {
+        if selectedProject?.objectID == project.objectID {
             withAnimation {
                 selectedProject = nil
             }
@@ -1452,9 +1417,9 @@ extension Notes {
     func rowPreviewLineText() -> String {
         let trimmed = (preview ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
-        let raw = (content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return "" }
-        return MarkdownSerialization.plainText(from: content ?? "")
+        let raw = content ?? ""
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        return String(MarkdownSerialization.searchablePlainText(from: raw).prefix(160))
     }
 }
 
@@ -1701,6 +1666,13 @@ struct NoteRowView: View {
                             .font(DesignSystem.Typography.caption)
                             .foregroundColor(DesignSystem.Colors.textTertiary)
                     }
+                    if showCreatedDate {
+                        let createdStr = (note.createdDate ?? Date()).formatted(.dateTime.month(.abbreviated).day().year(.defaultDigits))
+                        Text(showModifiedDate ? "Created \(createdStr)" : createdStr)
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundColor(DesignSystem.Colors.textTertiary)
+                            .lineLimit(1)
+                    }
                     if let project = note.project, let name = project.name, !name.isEmpty {
                         HStack(spacing: 4) {
                             Image(systemName: "folder")
@@ -1752,7 +1724,6 @@ struct NoteRowView: View {
                 RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg, style: .continuous)
                     .stroke(DesignSystem.Colors.border, lineWidth: 1)
             )
-            .shadow(color: DesignSystem.Shadows.small.opacity(0.35), radius: 6, x: 0, y: 2)
             .contentShape(Rectangle())
             .onTapGesture(perform: onTap)
         .simultaneousGesture(
@@ -1818,6 +1789,34 @@ struct SearchBar: View {
 }
 
 // MARK: - Note Editor View
+
+private struct NoteEditorFormattingBar: View {
+    @ObservedObject var coordinatorRef: MarkdownEditorCoordinatingRef
+
+    var body: some View {
+        MarkdownToolbarView(coordinator: coordinatorRef.value)
+            .padding(.vertical, DesignSystem.Spacing.sm)
+            .background(DesignSystem.Colors.surface)
+            .overlay(
+                Rectangle()
+                    .frame(height: 1)
+                    .foregroundColor(DesignSystem.Colors.border),
+                alignment: .bottom
+            )
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func noteEditorToolbarVisible() -> some View {
+        #if os(macOS)
+        self.toolbarBackgroundVisibility(.visible, for: .windowToolbar)
+        #else
+        self.toolbarBackgroundVisibility(.visible, for: .navigationBar)
+        #endif
+    }
+}
+
 struct TextEditorView: View {
     private static var recentConflictSignatures: [String: Date] = [:]
 
@@ -1835,6 +1834,7 @@ struct TextEditorView: View {
     @State private var errorMessage = ""
 
     @State private var hasUnsavedChanges = false
+    @State private var photoDeletionsSafeToCommit = false
     @State private var autoSaveTimer: Timer?
     @State private var isSaving = false
     
@@ -1847,17 +1847,7 @@ struct TextEditorView: View {
             ZStack {
                 DesignSystem.Colors.background.ignoresSafeArea()
                 VStack(spacing: 0) {
-                    if let coordinator = coordinatorRef.value {
-                        MarkdownToolbarView(coordinator: coordinator)
-                            .padding(.vertical, DesignSystem.Spacing.sm)
-                            .background(DesignSystem.Colors.surface)
-                            .overlay(
-                                Rectangle()
-                                    .frame(height: 1)
-                                    .foregroundColor(DesignSystem.Colors.border),
-                                alignment: .bottom
-                            )
-                    }
+                    NoteEditorFormattingBar(coordinatorRef: coordinatorRef)
                     titleSection
                     NoteAttachmentsSection(note: note)
                     contentSection
@@ -1875,6 +1865,7 @@ struct TextEditorView: View {
             .navigationTitle((note.title?.isEmpty ?? true) ? "Note" : (note.title ?? "Note"))
             .inlineNavigationTitle()
             .toolbarBackgroundForNavigationBar(DesignSystem.Colors.background)
+            .noteEditorToolbarVisible()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { saveAndDismiss() }
@@ -1929,6 +1920,8 @@ struct TextEditorView: View {
                     pendingRemoteContent = nil
                 }
                 Button("Load Synced Version") {
+                    photoDeletionsSafeToCommit = false
+                    coordinatorRef.value?.cancelPendingPhotoDeletions()
                     if let remote = pendingRemoteContent {
                         note.content = remote
                         reloadEditorFromNoteContent()
@@ -1953,6 +1946,11 @@ struct TextEditorView: View {
                 if hasUnsavedChanges, note.managedObjectContext != nil, !note.isDeleted {
                     saveNote()
                 }
+                // Purge photos removed from the text only after the final successful save
+                // (a save conflict rolls the note back, so its photos must stay).
+                if photoDeletionsSafeToCommit, !hasUnsavedChanges {
+                    coordinatorRef.value?.commitPendingPhotoDeletions()
+                }
             }
         }
     }
@@ -1965,6 +1963,7 @@ struct TextEditorView: View {
     private func overwriteRemoteWithLocalEditor() {
         guard let coordinator = coordinatorRef.value,
               let serialized = coordinator.currentSerializedContent() else { return }
+        photoDeletionsSafeToCommit = false
         note.content = serialized
         note.imageUrls = coordinator.currentImageUrlsJSON()
             ?? MarkdownSerialization.deserialize(serialized, maxWidth: 400).map { NotePhotoRefCollector.jsonIndex(for: $0.0) }
@@ -2096,6 +2095,7 @@ struct TextEditorView: View {
                 noteCloudKitID: note.id,
                 notePhotosDisabled: false,
                 onPhotoIndexChanged: { json in
+                    photoDeletionsSafeToCommit = false
                     note.imageUrls = json
                     hasUnsavedChanges = true
                     note.modifiedDate = Date()
@@ -2154,6 +2154,7 @@ struct TextEditorView: View {
             return
         }
 
+        photoDeletionsSafeToCommit = false
         hasUnsavedChanges = true
         note.modifiedDate = Date()
 
@@ -2220,6 +2221,10 @@ struct TextEditorView: View {
         let capturedContent = note.content
         let capturedPreview = note.preview
         let capturedProject = note.project
+        let capturedTags = note.tags
+        let capturedIsPinned = note.isPinned
+        let capturedImageUrls = note.imageUrls
+        let capturedAttachments = note.attachments
         
         defer { isSaving = false }
         
@@ -2227,8 +2232,10 @@ struct TextEditorView: View {
             try viewContext.save()
             PersistenceController.shared.pingSyncToPeers()
             hasUnsavedChanges = false
-            coordinatorRef.value?.commitPendingPhotoDeletions()
+            // Photo purges are deferred until the editor closes so undo can still bring a photo back.
+            photoDeletionsSafeToCommit = true
         } catch let error as NSError {
+            photoDeletionsSafeToCommit = false
             if error.domain == NSCocoaErrorDomain {
                 if error.code == 133020 || error.userInfo[NSPersistentStoreSaveConflictsErrorKey] != nil {
                     let updatedOtherThanNote = viewContext.updatedObjects.filter { $0.objectID != note.objectID }
@@ -2247,6 +2254,7 @@ struct TextEditorView: View {
                         .filter { now.timeIntervalSince($0.value) < 120 }
                     if let last = TextEditorView.recentConflictSignatures[signature], now.timeIntervalSince(last) < 60 {
                         viewContext.rollback()
+                        coordinatorRef.value?.cancelPendingPhotoDeletions()
                         reloadEditorFromNoteContent()
                         hasUnsavedChanges = false
                         errorMessage = "Sync conflict detected while saving. The latest synced version was loaded to prevent duplicate conflict copies."
@@ -2264,14 +2272,20 @@ struct TextEditorView: View {
                         conflictCopy.title = ((capturedTitle?.isEmpty == false) ? capturedTitle! : "Untitled") + " (Conflict Copy)"
                         conflictCopy.content = capturedContent
                         conflictCopy.preview = capturedPreview
+                        conflictCopy.tags = capturedTags
+                        conflictCopy.isPinned = capturedIsPinned
+                        conflictCopy.imageUrls = capturedImageUrls
+                        conflictCopy.attachments = capturedAttachments
                         return conflictCopy
                     }
 
                     viewContext.rollback()
+                    coordinatorRef.value?.cancelPendingPhotoDeletions()
                     let conflictCopy = makeConflictCopy()
                     do {
                         try viewContext.save()
                         PersistenceController.shared.pingSyncToPeers()
+                        reloadEditorFromNoteContent()
                         hasUnsavedChanges = false
                         if hasOtherDirty {
                             errorMessage = "Sync conflict detected. Your text for this note was saved as \"\(conflictCopy.title ?? "Conflict Copy")\". Other unsaved changes elsewhere in the app may have been reverted—re-open those screens if something looks missing."
@@ -2285,6 +2299,8 @@ struct TextEditorView: View {
                             )
                         }
                     } catch {
+                        viewContext.delete(conflictCopy)
+                        reloadEditorFromNoteContent()
                         errorMessage = "Sync conflict detected, but saving a conflict copy failed: \(error.localizedDescription)"
                         showingError = true
                         ErrorHandlingService.shared.reportSaveFailure(error, module: "Notes", retry: { [self] in saveNote() })
@@ -2494,6 +2510,9 @@ struct NewNoteView: View {
     @State private var title: String = ""
     @State private var content: String = ""
     @State private var draftNoteCloudID = UUID()
+    @State private var didSaveDraft = false
+    @State private var didInitializeProject = false
+    @State private var hasEditorContent = false
     @State private var project: FSProject?
     @State private var showingError = false
     @State private var errorMessage = ""
@@ -2506,17 +2525,7 @@ struct NewNoteView: View {
             ZStack {
                 DesignSystem.Colors.background.ignoresSafeArea()
                 VStack(spacing: 0) {
-                    if let coordinator = coordinatorRef.value {
-                        MarkdownToolbarView(coordinator: coordinator)
-                            .padding(.vertical, DesignSystem.Spacing.sm)
-                            .background(DesignSystem.Colors.surface)
-                            .overlay(
-                                Rectangle()
-                                    .frame(height: 1)
-                                    .foregroundColor(DesignSystem.Colors.border),
-                                alignment: .bottom
-                            )
-                    }
+                    NoteEditorFormattingBar(coordinatorRef: coordinatorRef)
                     VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
                         Text("Title")
                             .font(DesignSystem.Typography.caption)
@@ -2587,9 +2596,13 @@ struct NewNoteView: View {
             .navigationTitle("New note")
             .inlineNavigationTitle()
             .toolbarBackgroundForNavigationBar(DesignSystem.Colors.background)
+            .noteEditorToolbarVisible()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        discardDraftPhotos()
+                        dismiss()
+                    }
                         .font(DesignSystem.Typography.button)
                         .foregroundColor(DesignSystem.Colors.textSecondary)
                 }
@@ -2597,26 +2610,48 @@ struct NewNoteView: View {
                     Button("Save") { saveNote() }
                         .font(DesignSystem.Typography.button)
                         .foregroundColor(DesignSystem.Colors.accent)
-                        .disabled(isSaving || (title.isEmpty && content.isEmpty))
+                        .disabled(isSaving || (title.isEmpty && content.isEmpty && !hasEditorContent))
                 }
             }
             .alert("Error", isPresented: $showingError) { Button("OK") {} } message: { Text(errorMessage) }
             .onAppear {
-                project = selectedProject
+                if !didInitializeProject {
+                    project = selectedProject
+                    didInitializeProject = true
+                }
             }
+            .onChange(of: selectedRange) { _, _ in
+                hasEditorContent = !content.isEmpty || (coordinatorRef.value?.hasNonEmptyContent == true)
+            }
+            .onChange(of: content) { _, newValue in
+                hasEditorContent = !newValue.isEmpty || (coordinatorRef.value?.hasNonEmptyContent == true)
+            }
+            // A swipe-down skipped Cancel, so the draft's already-uploaded photos were orphaned (and the
+            // typed text silently lost). Once there is anything to lose, Save or Cancel must be chosen.
+            .interactiveDismissDisabled(!didSaveDraft && (!title.isEmpty || !content.isEmpty || hasEditorContent))
         }
+    }
+
+    /// Cancelling a draft must not leave its uploaded photos behind (CloudKit + on-device copies).
+    private func discardDraftPhotos() {
+        guard !didSaveDraft else { return }
+        let names = coordinatorRef.value?.allTrackedPhotoRecordNames() ?? []
+        guard !names.isEmpty else { return }
+        NotePhotoCloudHydrator.discardLocalCopies(recordNames: Array(names))
+        PersistenceController.shared.cleanUpCloudAssets(forNoteIDs: [draftNoteCloudID])
     }
 
     private func saveNote() {
         guard !isSaving else { return }
-        guard !title.isEmpty || !content.isEmpty else { dismiss(); return }
-
-        isSaving = true
-        
+        coordinatorRef.value?.flushPendingEditsToParent()
         var finalContent = content
         if let coordinator = coordinatorRef.value, let serialized = coordinator.currentSerializedContent() {
             finalContent = serialized
         }
+        guard !title.isEmpty || !finalContent.isEmpty else { dismiss(); return }
+
+        isSaving = true
+        
         let newNote = Notes(context: viewContext)
         newNote.id = draftNoteCloudID
         newNote.title = title.isEmpty ? "Untitled" : title
@@ -2632,17 +2667,17 @@ struct NewNoteView: View {
         newNote.isMarkedDeleted = false
         newNote.createdDate = Date()
         newNote.modifiedDate = Date()
-        newNote.project = project ?? selectedProject
+        newNote.project = project
         
         let plain = MarkdownSerialization.plainText(from: finalContent)
         newNote.preview = String(plain.prefix(100))
 
-        viewContext.insert(newNote)
-
         if viewContext.inkSlateSave(module: "Notes") {
+            didSaveDraft = true
             coordinatorRef.value?.commitPendingPhotoDeletions()
             dismiss()
         } else {
+            viewContext.delete(newNote)
             errorMessage = "Failed to save note."
             showingError = true
             isSaving = false
@@ -2744,6 +2779,9 @@ struct NewProjectView: View {
         if viewContext.inkSlateSave(module: "Notes") {
             dismiss()
         } else {
+            viewContext.delete(settings)
+            viewContext.delete(newProject)
+            viewContext.rollback()
             errorMessage = "Failed to create folder."
             showingError = true
             isSaving = false
@@ -2785,7 +2823,7 @@ struct ProjectSettingsView: View {
                     Section("Sorting") {
                         Picker("Sort By", selection: $sortBy) {
                             Text("Modified Date").tag("modifiedDate")
-                            Text("Created Date").tag("createdDate")
+                            Text("Created Date").tag("creationDate")
                             Text("Title").tag("title")
                             Text("Pin Status").tag("pin")
                         }
@@ -2848,36 +2886,52 @@ struct ProjectSettingsView: View {
             filterBy = existingSettings.filterBy ?? "all"
             groupBy = existingSettings.groupBy ?? "none"
             searchScope = existingSettings.searchScope ?? "titleAndContent"
-            sortBy = existingSettings.sortBy ?? "modifiedDate"
+            let rawSortBy = existingSettings.sortBy ?? "modifiedDate"
+            sortBy = (rawSortBy == "createdDate") ? "creationDate" : rawSortBy
             sortOrder = existingSettings.sortOrder ?? "descending"
             showCreatedDate = existingSettings.showCreatedDate
             showModifiedDate = existingSettings.showModifiedDate
             showPreview = existingSettings.showPreview
             showTags = existingSettings.showTags
         } else {
-            let newSettings = ProjectSettings(context: viewContext)
-            newSettings.id = UUID()
-            newSettings.project = project
-            settings = newSettings
+            settings = nil
         }
     }
     
     private func saveSettings() {
-        guard let settings = settings else { return }
+        let targetSettings: ProjectSettings
+        let createdNew: Bool
+        if let existing = settings ?? project.settings {
+            targetSettings = existing
+            createdNew = false
+        } else {
+            let newSettings = ProjectSettings(context: viewContext)
+            newSettings.id = UUID()
+            newSettings.project = project
+            targetSettings = newSettings
+            createdNew = true
+        }
         
-        settings.filterBy = filterBy
-        settings.groupBy = groupBy
-        settings.searchScope = searchScope
-        settings.sortBy = sortBy
-        settings.sortOrder = sortOrder
-        settings.showCreatedDate = showCreatedDate
-        settings.showModifiedDate = showModifiedDate
-        settings.showPreview = showPreview
-        settings.showTags = showTags
+        targetSettings.filterBy = filterBy
+        targetSettings.groupBy = groupBy
+        targetSettings.searchScope = searchScope
+        targetSettings.sortBy = sortBy
+        targetSettings.sortOrder = sortOrder
+        targetSettings.showCreatedDate = showCreatedDate
+        targetSettings.showModifiedDate = showModifiedDate
+        targetSettings.showPreview = showPreview
+        targetSettings.showTags = showTags
         
         if viewContext.inkSlateSave(module: "Notes") {
+            settings = targetSettings
             dismiss()
         } else {
+            if createdNew {
+                project.settings = nil
+                viewContext.delete(targetSettings)
+            } else {
+                viewContext.rollback()
+            }
             errorMessage = "Failed to save settings."
             showingError = true
         }
@@ -3177,6 +3231,7 @@ struct NewTagView: View {
         if viewContext.inkSlateSave(module: "Notes") {
             dismiss()
         } else {
+            viewContext.delete(newTag)
             errorMessage = "Failed to save tag."
             showingError = true
             isSaving = false
@@ -3275,9 +3330,45 @@ struct EditTagView: View {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         
+        let oldName = (tag.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         tag.name = trimmed
         tag.color = selectedColorHex
         tag.modifiedDate = Date()
+
+        if !oldName.isEmpty, oldName != trimmed {
+            let request = NSFetchRequest<Notes>(entityName: "Notes")
+            request.predicate = NSPredicate(format: "tags != nil AND tags CONTAINS[cd] %@", oldName)
+            if let notes = try? viewContext.fetch(request) {
+                for note in notes {
+                    let parts = (note.tags ?? "")
+                        .components(separatedBy: ",")
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    var changed = false
+                    var updated: [String] = []
+                    var seenLower = Set<String>()
+                    for part in parts {
+                        let token: String
+                        if part.caseInsensitiveCompare(oldName) == .orderedSame {
+                            token = trimmed
+                            if part != trimmed { changed = true }
+                        } else {
+                            token = part
+                        }
+                        let lower = token.lowercased()
+                        if seenLower.insert(lower).inserted {
+                            updated.append(token)
+                        } else {
+                            changed = true
+                        }
+                    }
+                    if changed {
+                        note.tags = updated.isEmpty ? nil : updated.joined(separator: ",")
+                        note.modifiedDate = Date()
+                    }
+                }
+            }
+        }
         
         if viewContext.inkSlateSave(module: "Notes") {
             dismiss()
@@ -3503,7 +3594,7 @@ struct MoveToFolderView: View {
                                     
                                     Spacer()
                                     
-                                    if note.project?.id == project.id {
+                                    if note.project?.objectID == project.objectID {
                                         Image(systemName: "checkmark.circle.fill")
                                             .foregroundColor(DesignSystem.Colors.accent)
                                             .font(.system(size: 18))

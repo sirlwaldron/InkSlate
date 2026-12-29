@@ -14,12 +14,16 @@ private actor PrivatePhotoZoneGate {
         ensuredZoneNames.removeAll()
     }
 
+    func invalidate(zoneName: String) {
+        ensuredZoneNames.remove(zoneName)
+    }
+
     func ensureExists(database: CKDatabase, zoneName: String, logger: Logger) async throws {
         if ensuredZoneNames.contains(zoneName) { return }
         let zoneID = CKRecordZone.ID(zoneName: zoneName, ownerName: CKCurrentUserDefaultName)
         do {
             _ = try await database.recordZone(for: zoneID)
-        } catch let error as CKError where error.code == .zoneNotFound {
+        } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone {
             let zone = CKRecordZone(zoneName: zoneName)
             do {
                 try await Self.saveRecordZones(database: database, zonesToSave: [zone])
@@ -48,6 +52,23 @@ private actor PrivatePhotoZoneGate {
             }
             database.add(operation)
         }
+    }
+}
+
+private final class LockedArray<Element>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Element] = []
+
+    func append(_ element: Element) {
+        lock.lock()
+        storage.append(element)
+        lock.unlock()
+    }
+
+    var elements: [Element] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
     }
 }
 
@@ -102,6 +123,24 @@ final class CloudKitAssetService {
         }
     }
 
+    /// Runs a CloudKit operation against `zoneName`, recreating the zone and retrying once if
+    /// CloudKit reports `.zoneNotFound` or `.userDeletedZone`.
+    private func withZoneRetry<T>(
+        zoneName: String,
+        operation: () async throws -> T
+    ) async throws -> T {
+        let database = container.privateCloudDatabase
+        try await zoneGate.ensureExists(database: database, zoneName: zoneName, logger: logger)
+        do {
+            return try await operation()
+        } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone {
+            logger.warning("CloudKit zone \(zoneName) missing (\(error.code.rawValue)); recreating and retrying once")
+            await zoneGate.invalidate(zoneName: zoneName)
+            try await zoneGate.ensureExists(database: database, zoneName: zoneName, logger: logger)
+            return try await operation()
+        }
+    }
+
     /// Uploads an image to CloudKit as an asset and returns the asset URL
     func uploadPhoto(_ image: PlatformImage, for placeID: UUID) async throws -> String {
         let tempURL: URL = try await withCheckedThrowingContinuation { continuation in
@@ -135,24 +174,17 @@ final class CloudKitAssetService {
         }
 
         do {
-            let asset = CKAsset(fileURL: tempURL)
-
             let database = container.privateCloudDatabase
-            try await zoneGate.ensureExists(database: database, zoneName: Self.placePhotosZoneName, logger: logger)
-
-            // Stable per-place ID so re-saves upsert instead of failing with serverRecordChanged
-            // or leaving orphan PlacePhoto records behind.
-            let recordName = "PlacePhoto-\(placeID.uuidString)"
+            // Unique record name per upload so replaced photos invalidate caches across devices.
+            let recordName = "PlacePhoto-\(placeID.uuidString)-\(UUID().uuidString.prefix(8))"
             let recordID = CKRecord.ID(recordName: recordName, zoneID: placePhotosZoneID)
-            let record = try await fetchOrCreateRecord(
-                database: database,
-                recordID: recordID,
-                recordType: "PlacePhoto"
-            )
-            record["photo"] = asset
-            record["placeID"] = placeID.uuidString
 
-            let savedRecord = try await database.save(record)
+            let savedRecord = try await withZoneRetry(zoneName: Self.placePhotosZoneName) {
+                let record = CKRecord(recordType: "PlacePhoto", recordID: recordID)
+                record["photo"] = CKAsset(fileURL: tempURL)
+                record["placeID"] = placeID.uuidString
+                return try await database.save(record)
+            }
 
             try? FileManager.default.removeItem(at: tempURL)
 
@@ -174,18 +206,16 @@ final class CloudKitAssetService {
         let database = container.privateCloudDatabase
 
         do {
-            try await zoneGate.ensureExists(database: database, zoneName: Self.placePhotosZoneName, logger: logger)
-
-            let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: placePhotosZoneID)
-            do {
-                let record = try await database.record(for: dedicatedID)
-                let image = try imageFromRecord(record)
-                return image
-            } catch let err as CKError where err.code == .unknownItem {
-                let legacyID = CKRecord.ID(recordName: recordName)
-                let record = try await database.record(for: legacyID)
-                let image = try imageFromRecord(record)
-                return image
+            return try await withZoneRetry(zoneName: Self.placePhotosZoneName) {
+                let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: placePhotosZoneID)
+                do {
+                    let record = try await database.record(for: dedicatedID)
+                    return try imageFromRecord(record)
+                } catch let err as CKError where err.code == .unknownItem {
+                    let legacyID = CKRecord.ID(recordName: recordName)
+                    let record = try await database.record(for: legacyID)
+                    return try imageFromRecord(record)
+                }
             }
         } catch {
             logger.error("Failed to download photo: \(error.localizedDescription)")
@@ -198,21 +228,21 @@ final class CloudKitAssetService {
         let database = container.privateCloudDatabase
 
         do {
-            try await zoneGate.ensureExists(database: database, zoneName: Self.placePhotosZoneName, logger: logger)
-
-            let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: placePhotosZoneID)
-            do {
-                try await database.deleteRecord(withID: dedicatedID)
-                return
-            } catch let err as CKError where err.code == .unknownItem {
-                let legacyID = CKRecord.ID(recordName: recordName)
+            try await withZoneRetry(zoneName: Self.placePhotosZoneName) {
+                let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: placePhotosZoneID)
                 do {
-                    try await database.deleteRecord(withID: legacyID)
-                } catch let legacyErr as CKError where legacyErr.code == .unknownItem {
-                } catch let legacyFailure {
-                    throw legacyFailure
+                    try await database.deleteRecord(withID: dedicatedID)
+                    return
+                } catch let err as CKError where err.code == .unknownItem {
+                    let legacyID = CKRecord.ID(recordName: recordName)
+                    do {
+                        try await database.deleteRecord(withID: legacyID)
+                    } catch let legacyErr as CKError where legacyErr.code == .unknownItem {
+                    } catch let legacyFailure {
+                        throw legacyFailure
+                    }
+                    return
                 }
-                return
             }
         } catch {
             logger.error("Failed to delete photo: \(error.localizedDescription)")
@@ -260,22 +290,17 @@ final class CloudKitAssetService {
         }
 
         do {
-            let asset = CKAsset(fileURL: tempURL)
             let database = container.privateCloudDatabase
-            try await zoneGate.ensureExists(database: database, zoneName: Self.recipePhotosZoneName, logger: logger)
-
-            // Stable per-recipe ID so updating a cover photo upserts the existing record.
-            let recordName = "RecipePhoto-\(recipeID.uuidString)"
+            // Unique record name per upload so replaced cover photos invalidate caches across devices.
+            let recordName = "RecipePhoto-\(recipeID.uuidString)-\(UUID().uuidString.prefix(8))"
             let recordID = CKRecord.ID(recordName: recordName, zoneID: recipePhotosZoneID)
-            let record = try await fetchOrCreateRecord(
-                database: database,
-                recordID: recordID,
-                recordType: "RecipePhoto"
-            )
-            record["photo"] = asset
-            record["recipeID"] = recipeID.uuidString
 
-            _ = try await database.save(record)
+            try await withZoneRetry(zoneName: Self.recipePhotosZoneName) {
+                let record = CKRecord(recordType: "RecipePhoto", recordID: recordID)
+                record["photo"] = CKAsset(fileURL: tempURL)
+                record["recipeID"] = recipeID.uuidString
+                _ = try await database.save(record)
+            }
             try? FileManager.default.removeItem(at: tempURL)
             return recordName
         } catch {
@@ -289,15 +314,16 @@ final class CloudKitAssetService {
     func downloadRecipePhoto(recordName: String) async throws -> PlatformImage? {
         let database = container.privateCloudDatabase
         do {
-            try await zoneGate.ensureExists(database: database, zoneName: Self.recipePhotosZoneName, logger: logger)
-            let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: recipePhotosZoneID)
-            do {
-                let record = try await database.record(for: dedicatedID)
-                return try imageFromRecord(record)
-            } catch let err as CKError where err.code == .unknownItem {
-                let legacyID = CKRecord.ID(recordName: recordName)
-                let record = try await database.record(for: legacyID)
-                return try imageFromRecord(record)
+            return try await withZoneRetry(zoneName: Self.recipePhotosZoneName) {
+                let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: recipePhotosZoneID)
+                do {
+                    let record = try await database.record(for: dedicatedID)
+                    return try imageFromRecord(record)
+                } catch let err as CKError where err.code == .unknownItem {
+                    let legacyID = CKRecord.ID(recordName: recordName)
+                    let record = try await database.record(for: legacyID)
+                    return try imageFromRecord(record)
+                }
             }
         } catch {
             logger.error("Failed to download recipe photo: \(error.localizedDescription)")
@@ -309,20 +335,21 @@ final class CloudKitAssetService {
     func deleteRecipePhoto(recordName: String) async throws {
         let database = container.privateCloudDatabase
         do {
-            try await zoneGate.ensureExists(database: database, zoneName: Self.recipePhotosZoneName, logger: logger)
-            let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: recipePhotosZoneID)
-            do {
-                try await database.deleteRecord(withID: dedicatedID)
-                return
-            } catch let err as CKError where err.code == .unknownItem {
-                let legacyID = CKRecord.ID(recordName: recordName)
+            try await withZoneRetry(zoneName: Self.recipePhotosZoneName) {
+                let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: recipePhotosZoneID)
                 do {
-                    try await database.deleteRecord(withID: legacyID)
-                } catch let legacyErr as CKError where legacyErr.code == .unknownItem {
-                } catch let legacyFailure {
-                    throw legacyFailure
+                    try await database.deleteRecord(withID: dedicatedID)
+                    return
+                } catch let err as CKError where err.code == .unknownItem {
+                    let legacyID = CKRecord.ID(recordName: recordName)
+                    do {
+                        try await database.deleteRecord(withID: legacyID)
+                    } catch let legacyErr as CKError where legacyErr.code == .unknownItem {
+                    } catch let legacyFailure {
+                        throw legacyFailure
+                    }
+                    return
                 }
-                return
             }
         } catch {
             logger.error("Failed to delete recipe photo: \(error.localizedDescription)")
@@ -356,7 +383,7 @@ final class CloudKitAssetService {
             logger.error("Failed to delete zone \(zoneName): \(error.localizedDescription)")
             throw error
         }
-        await zoneGate.reset()
+        await zoneGate.invalidate(zoneName: zoneName)
     }
 
     /// Deletes all CloudKit photo assets (places + notes)
@@ -395,42 +422,42 @@ final class CloudKitAssetService {
 
     /// Uploads a JPEG for an inline note image; returns the CloudKit record name (`NotePhoto-{uuid}`)
     func uploadNotePhoto(_ image: PlatformImage, noteID: UUID, attachmentID: UUID) async throws -> String {
-        let tempURL: URL = try await withCheckedThrowingContinuation { continuation in
+        let imageData: Data = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let maxSize = 5 * 1024 * 1024
-                guard let imageData = image.inkSlateJPEGDataFitting(maxBytes: maxSize) else {
+                guard let data = image.inkSlateJPEGDataFitting(maxBytes: 5 * 1024 * 1024) else {
                     continuation.resume(throwing: CloudKitAssetError.imageTooLarge)
                     return
                 }
-                let url = FileManager.default.temporaryDirectory
-                    .appendingPathComponent(UUID().uuidString)
-                    .appendingPathExtension("jpg")
-                do {
-                    try imageData.write(to: url)
-                    continuation.resume(returning: url)
-                } catch {
-                    continuation.resume(throwing: error)
-                }
+                continuation.resume(returning: data)
             }
         }
+        return try await uploadNotePhoto(jpegData: imageData, noteID: noteID, attachmentID: attachmentID)
+    }
+
+    /// Uploads already-encoded JPEG bytes (avoids re-encoding a photo that was just normalized).
+    func uploadNotePhoto(jpegData imageData: Data, noteID: UUID, attachmentID: UUID) async throws -> String {
+        guard imageData.count <= 5 * 1024 * 1024 else { throw CloudKitAssetError.imageTooLarge }
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("jpg")
+        try imageData.write(to: tempURL)
 
         let recordName = "NotePhoto-\(attachmentID.uuidString)"
 
         do {
-            let asset = CKAsset(fileURL: tempURL)
             let database = container.privateCloudDatabase
-            try await zoneGate.ensureExists(database: database, zoneName: Self.notePhotosZoneName, logger: logger)
-
             let recordID = CKRecord.ID(recordName: recordName, zoneID: notePhotosZoneID)
-            let record = try await fetchOrCreateRecord(
-                database: database,
-                recordID: recordID,
-                recordType: "NotePhoto"
-            )
-            record["photo"] = asset
-            record["noteID"] = noteID.uuidString
 
-            _ = try await database.save(record)
+            try await withZoneRetry(zoneName: Self.notePhotosZoneName) {
+                let record = try await fetchOrCreateRecord(
+                    database: database,
+                    recordID: recordID,
+                    recordType: "NotePhoto"
+                )
+                record["photo"] = CKAsset(fileURL: tempURL)
+                record["noteID"] = noteID.uuidString
+                _ = try await database.save(record)
+            }
             try? FileManager.default.removeItem(at: tempURL)
             return recordName
         } catch {
@@ -443,16 +470,16 @@ final class CloudKitAssetService {
     func downloadNotePhoto(recordName: String) async throws -> PlatformImage? {
         let database = container.privateCloudDatabase
         do {
-            try await zoneGate.ensureExists(database: database, zoneName: Self.notePhotosZoneName, logger: logger)
-
-            let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: notePhotosZoneID)
-            do {
-                let record = try await database.record(for: dedicatedID)
-                return try imageFromRecord(record)
-            } catch let err as CKError where err.code == .unknownItem {
-                let legacyID = CKRecord.ID(recordName: recordName)
-                let record = try await database.record(for: legacyID)
-                return try imageFromRecord(record)
+            return try await withZoneRetry(zoneName: Self.notePhotosZoneName) {
+                let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: notePhotosZoneID)
+                do {
+                    let record = try await database.record(for: dedicatedID)
+                    return try imageFromRecord(record)
+                } catch let err as CKError where err.code == .unknownItem {
+                    let legacyID = CKRecord.ID(recordName: recordName)
+                    let record = try await database.record(for: legacyID)
+                    return try imageFromRecord(record)
+                }
             }
         } catch {
             logger.error("Failed to download note photo: \(error.localizedDescription)")
@@ -463,21 +490,21 @@ final class CloudKitAssetService {
     func deleteNotePhoto(recordName: String) async throws {
         let database = container.privateCloudDatabase
         do {
-            try await zoneGate.ensureExists(database: database, zoneName: Self.notePhotosZoneName, logger: logger)
-
-            let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: notePhotosZoneID)
-            do {
-                try await database.deleteRecord(withID: dedicatedID)
-                return
-            } catch let err as CKError where err.code == .unknownItem {
-                let legacyID = CKRecord.ID(recordName: recordName)
+            try await withZoneRetry(zoneName: Self.notePhotosZoneName) {
+                let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: notePhotosZoneID)
                 do {
-                    try await database.deleteRecord(withID: legacyID)
-                } catch let legacyErr as CKError where legacyErr.code == .unknownItem {
-                } catch let legacyFailure {
-                    throw legacyFailure
+                    try await database.deleteRecord(withID: dedicatedID)
+                    return
+                } catch let err as CKError where err.code == .unknownItem {
+                    let legacyID = CKRecord.ID(recordName: recordName)
+                    do {
+                        try await database.deleteRecord(withID: legacyID)
+                    } catch let legacyErr as CKError where legacyErr.code == .unknownItem {
+                    } catch let legacyFailure {
+                        throw legacyFailure
+                    }
+                    return
                 }
-                return
             }
         } catch {
             logger.error("Failed to delete note photo: \(error.localizedDescription)")
@@ -487,45 +514,53 @@ final class CloudKitAssetService {
 
     func deleteNotePhotosForNote(noteID: UUID) async throws {
         let database = container.privateCloudDatabase
-        try await zoneGate.ensureExists(database: database, zoneName: Self.notePhotosZoneName, logger: logger)
-
-        let predicate = NSPredicate(format: "noteID == %@", noteID.uuidString as NSString)
-        let query = CKQuery(recordType: "NotePhoto", predicate: predicate)
-        var recordIDs: [CKRecord.ID] = []
-        var cursor: CKQueryOperation.Cursor?
-        repeat {
-            let operation: CKQueryOperation
-            if let cursor {
-                operation = CKQueryOperation(cursor: cursor)
-            } else {
-                operation = CKQueryOperation(query: query)
-                operation.zoneID = notePhotosZoneID
-            }
-            operation.resultsLimit = 200
-            let nextCursor: CKQueryOperation.Cursor? = try await withCheckedThrowingContinuation { continuation in
-                operation.recordMatchedBlock = { _, result in
-                    if case .success(let record) = result {
-                        recordIDs.append(record.recordID)
+        do {
+            try await withZoneRetry(zoneName: Self.notePhotosZoneName) {
+                let predicate = NSPredicate(format: "noteID == %@", noteID.uuidString as NSString)
+                let query = CKQuery(recordType: "NotePhoto", predicate: predicate)
+                let recordIDsBox = LockedArray<CKRecord.ID>()
+                var cursor: CKQueryOperation.Cursor?
+                repeat {
+                    let operation: CKQueryOperation
+                    if let cursor {
+                        operation = CKQueryOperation(cursor: cursor)
+                    } else {
+                        operation = CKQueryOperation(query: query)
+                        operation.zoneID = notePhotosZoneID
                     }
-                }
-                operation.queryResultBlock = { result in
-                    switch result {
-                    case .success(let newCursor):
-                        continuation.resume(returning: newCursor)
-                    case .failure(let error):
-                        continuation.resume(throwing: error)
+                    // Only record IDs are needed; without this CloudKit downloads every photo asset just to delete it.
+                    operation.desiredKeys = []
+                    operation.resultsLimit = 200
+                    let nextCursor: CKQueryOperation.Cursor? = try await withCheckedThrowingContinuation { continuation in
+                        operation.recordMatchedBlock = { _, result in
+                            if case .success(let record) = result {
+                                recordIDsBox.append(record.recordID)
+                            }
+                        }
+                        operation.queryResultBlock = { result in
+                            switch result {
+                            case .success(let newCursor):
+                                continuation.resume(returning: newCursor)
+                            case .failure(let error):
+                                continuation.resume(throwing: error)
+                            }
+                        }
+                        database.add(operation)
                     }
-                }
-                database.add(operation)
-            }
-            cursor = nextCursor
-        } while cursor != nil
+                    cursor = nextCursor
+                } while cursor != nil
 
-        guard !recordIDs.isEmpty else { return }
-        let batchSize = 200
-        for batchStart in stride(from: 0, to: recordIDs.count, by: batchSize) {
-            let batch = Array(recordIDs[batchStart..<min(batchStart + batchSize, recordIDs.count)])
-            try await deleteRecords(database: database, recordIDs: batch)
+                let recordIDs = recordIDsBox.elements
+                guard !recordIDs.isEmpty else { return }
+                let batchSize = 200
+                for batchStart in stride(from: 0, to: recordIDs.count, by: batchSize) {
+                    let batch = Array(recordIDs[batchStart..<min(batchStart + batchSize, recordIDs.count)])
+                    try await deleteRecords(database: database, recordIDs: batch)
+                }
+            }
+        } catch let error as CKError where error.code == .unknownItem {
+            // Record type does not yet exist in a fresh iCloud schema — treat as 0 records to delete.
+            return
         }
     }
 
@@ -553,20 +588,20 @@ final class CloudKitAssetService {
         }
         
         let recordName = "NoteAttachment-\(attachmentID.uuidString)"
-        let asset = CKAsset(fileURL: fileURL)
-        
         let database = container.privateCloudDatabase
-        try await zoneGate.ensureExists(database: database, zoneName: Self.noteAttachmentsZoneName, logger: logger)
-        
         let recordID = CKRecord.ID(recordName: recordName, zoneID: noteAttachmentsZoneID)
-        let record = CKRecord(recordType: "NoteAttachment", recordID: recordID)
-        record["file"] = asset
-        record["noteID"] = noteID.uuidString
-        record["filename"] = filename
-        record["uti"] = uti
-        record["kind"] = kind
-        
-        _ = try await database.save(record)
+
+        try await withZoneRetry(zoneName: Self.noteAttachmentsZoneName) {
+            // Reuse an existing record: if an earlier upload succeeded but the note was never updated, saving
+            // a brand-new CKRecord with the same ID fails with serverRecordChanged on every retry.
+            let record = try await fetchOrCreateRecord(database: database, recordID: recordID, recordType: "NoteAttachment")
+            record["file"] = CKAsset(fileURL: fileURL)
+            record["noteID"] = noteID.uuidString
+            record["filename"] = filename
+            record["uti"] = uti
+            record["kind"] = kind
+            _ = try await database.save(record)
+        }
         return recordName
     }
     
@@ -578,22 +613,49 @@ final class CloudKitAssetService {
         return dir
     }
 
+    private static func sanitizedAttachmentFilename(_ filename: String) -> String {
+        let trimmed = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lastComponent = URL(fileURLWithPath: trimmed).lastPathComponent
+        let cleaned = lastComponent
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "..", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == "." || cleaned == "_" {
+            return "Attachment"
+        }
+        return cleaned
+    }
+
     static func cachedNoteAttachmentURL(recordName: String, filename: String) -> URL {
-        let safeName = filename.isEmpty ? "Attachment" : filename
-        let dir = noteAttachmentsCacheDirectory().appendingPathComponent(recordName, isDirectory: true)
+        let safeRecordDir = sanitizedAttachmentFilename(recordName)
+        let safeName = sanitizedAttachmentFilename(filename)
+        let dir = noteAttachmentsCacheDirectory().appendingPathComponent(safeRecordDir, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent(safeName, isDirectory: false)
     }
 
     private static func persistDownloadedAttachment(from assetURL: URL, recordName: String, filename: String) -> URL? {
         let dest = cachedNoteAttachmentURL(recordName: recordName, filename: filename)
+        let fm = FileManager.default
+        let tempURL = dest.deletingLastPathComponent()
+            .appendingPathComponent(".tmp-\(UUID().uuidString)-\(dest.lastPathComponent)", isDirectory: false)
         do {
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
+            try fm.copyItem(at: assetURL, to: tempURL)
+            if fm.fileExists(atPath: dest.path) {
+                let replaced = try fm.replaceItemAt(dest, withItemAt: tempURL, backupItemName: nil, options: [])
+                return replaced ?? dest
+            } else {
+                do {
+                    try fm.moveItem(at: tempURL, to: dest)
+                    return dest
+                } catch let moveError as NSError where moveError.domain == NSCocoaErrorDomain && moveError.code == NSFileWriteFileExistsError {
+                    let replaced = try fm.replaceItemAt(dest, withItemAt: tempURL, backupItemName: nil, options: [])
+                    return replaced ?? dest
+                }
             }
-            try FileManager.default.copyItem(at: assetURL, to: dest)
-            return dest
         } catch {
+            try? fm.removeItem(at: tempURL)
             return nil
         }
     }
@@ -601,15 +663,14 @@ final class CloudKitAssetService {
     /// Downloads a previously uploaded note attachment and copies it into durable on-device storage
     func downloadNoteAttachment(recordName: String) async throws -> URL? {
         let database = container.privateCloudDatabase
-        try await zoneGate.ensureExists(database: database, zoneName: Self.noteAttachmentsZoneName, logger: logger)
-        
-        let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: noteAttachmentsZoneID)
-        let record: CKRecord
-        do {
-            record = try await database.record(for: dedicatedID)
-        } catch let err as CKError where err.code == .unknownItem {
-            let legacyID = CKRecord.ID(recordName: recordName)
-            record = try await database.record(for: legacyID)
+        let record: CKRecord = try await withZoneRetry(zoneName: Self.noteAttachmentsZoneName) {
+            let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: noteAttachmentsZoneID)
+            do {
+                return try await database.record(for: dedicatedID)
+            } catch let err as CKError where err.code == .unknownItem {
+                let legacyID = CKRecord.ID(recordName: recordName)
+                return try await database.record(for: legacyID)
+            }
         }
         guard let assetURL = (record["file"] as? CKAsset)?.fileURL else { return nil }
         let filename = (record["filename"] as? String) ?? "Attachment"
@@ -618,65 +679,71 @@ final class CloudKitAssetService {
     
     func deleteNoteAttachment(recordName: String) async throws {
         let database = container.privateCloudDatabase
-        try await zoneGate.ensureExists(database: database, zoneName: Self.noteAttachmentsZoneName, logger: logger)
-        
-        let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: noteAttachmentsZoneID)
-        do {
-            try await database.deleteRecord(withID: dedicatedID)
-            return
-        } catch let err as CKError where err.code == .unknownItem {
-            let legacyID = CKRecord.ID(recordName: recordName)
+        try await withZoneRetry(zoneName: Self.noteAttachmentsZoneName) {
+            let dedicatedID = CKRecord.ID(recordName: recordName, zoneID: noteAttachmentsZoneID)
             do {
-                try await database.deleteRecord(withID: legacyID)
-            } catch let legacyErr as CKError where legacyErr.code == .unknownItem {
-            } catch let legacyFailure {
-                throw legacyFailure
+                try await database.deleteRecord(withID: dedicatedID)
+                return
+            } catch let err as CKError where err.code == .unknownItem {
+                let legacyID = CKRecord.ID(recordName: recordName)
+                do {
+                    try await database.deleteRecord(withID: legacyID)
+                } catch let legacyErr as CKError where legacyErr.code == .unknownItem {
+                } catch let legacyFailure {
+                    throw legacyFailure
+                }
             }
         }
     }
     
     func deleteNoteAttachmentsForNote(noteID: UUID) async throws {
         let database = container.privateCloudDatabase
-        try await zoneGate.ensureExists(database: database, zoneName: Self.noteAttachmentsZoneName, logger: logger)
-        
-        let predicate = NSPredicate(format: "noteID == %@", noteID.uuidString as NSString)
-        let query = CKQuery(recordType: "NoteAttachment", predicate: predicate)
-        var recordIDs: [CKRecord.ID] = []
-        var cursor: CKQueryOperation.Cursor?
-        repeat {
-            let operation: CKQueryOperation
-            if let cursor {
-                operation = CKQueryOperation(cursor: cursor)
-            } else {
-                operation = CKQueryOperation(query: query)
-                operation.zoneID = noteAttachmentsZoneID
-            }
-            operation.desiredKeys = []
-            operation.resultsLimit = 200
-            let nextCursor: CKQueryOperation.Cursor? = try await withCheckedThrowingContinuation { continuation in
-                operation.recordMatchedBlock = { _, result in
-                    if case .success(let record) = result {
-                        recordIDs.append(record.recordID)
+        do {
+            try await withZoneRetry(zoneName: Self.noteAttachmentsZoneName) {
+                let predicate = NSPredicate(format: "noteID == %@", noteID.uuidString as NSString)
+                let query = CKQuery(recordType: "NoteAttachment", predicate: predicate)
+                let recordIDsBox = LockedArray<CKRecord.ID>()
+                var cursor: CKQueryOperation.Cursor?
+                repeat {
+                    let operation: CKQueryOperation
+                    if let cursor {
+                        operation = CKQueryOperation(cursor: cursor)
+                    } else {
+                        operation = CKQueryOperation(query: query)
+                        operation.zoneID = noteAttachmentsZoneID
                     }
-                }
-                operation.queryResultBlock = { result in
-                    switch result {
-                    case .success(let newCursor):
-                        continuation.resume(returning: newCursor)
-                    case .failure(let error):
-                        continuation.resume(throwing: error)
+                    operation.desiredKeys = []
+                    operation.resultsLimit = 200
+                    let nextCursor: CKQueryOperation.Cursor? = try await withCheckedThrowingContinuation { continuation in
+                        operation.recordMatchedBlock = { _, result in
+                            if case .success(let record) = result {
+                                recordIDsBox.append(record.recordID)
+                            }
+                        }
+                        operation.queryResultBlock = { result in
+                            switch result {
+                            case .success(let newCursor):
+                                continuation.resume(returning: newCursor)
+                            case .failure(let error):
+                                continuation.resume(throwing: error)
+                            }
+                        }
+                        database.add(operation)
                     }
+                    cursor = nextCursor
+                } while cursor != nil
+                
+                let recordIDs = recordIDsBox.elements
+                guard !recordIDs.isEmpty else { return }
+                let batchSize = 200
+                for batchStart in stride(from: 0, to: recordIDs.count, by: batchSize) {
+                    let batch = Array(recordIDs[batchStart..<min(batchStart + batchSize, recordIDs.count)])
+                    try await deleteRecords(database: database, recordIDs: batch)
                 }
-                database.add(operation)
             }
-            cursor = nextCursor
-        } while cursor != nil
-        
-        guard !recordIDs.isEmpty else { return }
-        let batchSize = 200
-        for batchStart in stride(from: 0, to: recordIDs.count, by: batchSize) {
-            let batch = Array(recordIDs[batchStart..<min(batchStart + batchSize, recordIDs.count)])
-            try await deleteRecords(database: database, recordIDs: batch)
+        } catch let error as CKError where error.code == .unknownItem {
+            // Record type does not yet exist in a fresh iCloud schema — treat as 0 records to delete.
+            return
         }
     }
     

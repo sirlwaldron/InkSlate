@@ -95,6 +95,7 @@ struct SettingsView: View {
             }
 
             Section("Navigation") {
+                #if os(iOS)
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Menu Style")
                         .font(DesignSystem.Typography.subheadline)
@@ -113,6 +114,17 @@ struct SettingsView: View {
                         .foregroundStyle(DesignSystem.Colors.textTertiary)
                 }
                 .padding(.vertical, 4)
+                #else
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("macOS Sidebar")
+                        .font(DesignSystem.Typography.subheadline)
+                        .foregroundStyle(DesignSystem.Colors.textSecondary)
+                    Text("InkSlate uses the native macOS sidebar for quick navigation. Customize the order and visibility of modules below.")
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundStyle(DesignSystem.Colors.textTertiary)
+                }
+                .padding(.vertical, 4)
+                #endif
 
                 SettingsRowButton(
                     title: "Menu Order",
@@ -236,9 +248,17 @@ struct SettingsView: View {
         }
         .alert("Factory reset complete", isPresented: Binding(
             get: { factoryResetSuccessMessage != nil },
-            set: { if !$0 { factoryResetSuccessMessage = nil } }
+            set: {
+                if !$0 && factoryResetSuccessMessage != nil {
+                    factoryResetSuccessMessage = nil
+                    shared.resetToDefaults()
+                }
+            }
         )) {
-            Button("OK", role: .cancel) { factoryResetSuccessMessage = nil }
+            Button("OK", role: .cancel) {
+                factoryResetSuccessMessage = nil
+                shared.resetToDefaults()
+            }
         } message: {
             Text(factoryResetSuccessMessage ?? "")
         }
@@ -266,19 +286,22 @@ struct SettingsView: View {
             var cloudKitPhotoWarning: String?
             defer { isPerformingFactoryReset = false }
 
-            _ = FactoryResetService.shared.requestRemoteReset()
-
             do {
                 try FactoryResetService.shared.performLocalReset(
                     viewContext: viewContext,
                     shared: shared,
-                    preserveResetToken: true
+                    preserveResetToken: false,
+                    resetSharedState: false
                 )
             } catch {
                 factoryResetError = error.localizedDescription
                 settingsLog.error("Factory reset failed: \(error.localizedDescription)")
                 return
             }
+
+            // Only ask the other devices to reset once this device's reset actually succeeded
+            // (previously the request went out first, so a failed local reset still prompted them).
+            _ = FactoryResetService.shared.requestRemoteReset()
 
             do {
                 try await CloudKitAssetService.shared.deleteAllCloudAssetsForFactoryReset()
@@ -410,12 +433,23 @@ enum InkSlateUserDefaultsKeys {
         "profileUserName",
         "profileUserIcon",
         "profileUserImage",
+        "profileUserImageModified",
+        "places.geocode.failCounts",
+        "hasSeenLocationOnboarding",
+        "InkSlate_SavedLocations",
+        "InkSlate_ActiveLocation",
+        "InkSlate_SavedLocations_Modified",
+        "NavigationMenuStyle",
+        "recipeTimer.activeSnapshots",
         "homeBackgroundScale",
         "homeBackgroundOffsetX",
+        "homeBackgroundRelativeOffsetX",
+        "homeBackgroundRelativeOffsetY",
         "homeBackgroundOffsetY",
         
         "lastQuoteDate",
         "currentQuoteId",
+        "currentQuoteKey",
         
         "theme.isDarkMode",
         "theme.accentTheme",
@@ -425,8 +459,15 @@ enum InkSlateUserDefaultsKeys {
         "hasCompletedOnboarding",
 
         "budget.didEnsureDefaultSubcategories",
+        "budget.seededDefaultSubcategoryCategoryIDs",
+
+        "InkSlate.PendingNotePhotoUploads",
+        "InkSlate.PendingNoteAssetCleanups",
 
         "migration.schemaFixups.version",
+        "inkslate.notes.encryptionRemoved.v1",
+        "inkslate.encryption.failedAttempts",
+        "inkslate.encryption.lockoutUntil",
 
         "lastSyncDate",
 
@@ -459,7 +500,8 @@ struct MenuReorderView: View {
         NavigationStack {
             List {
                 Section {
-                    ForEach(menuItems.filter { !hiddenItems.contains($0) }, id: \.self) { item in
+                    ForEach(visibleItems, id: \.self) { item in
+                        let hideAllowed = canHide(item)
                         HStack(spacing: DesignSystem.Spacing.md) {
                             Image(systemName: item.icon)
                                 .foregroundColor(item.requiresPro && !subscription.isPro ? .gray : .blue)
@@ -474,9 +516,11 @@ struct MenuReorderView: View {
                                     toggleVisibility(for: item)
                                 }) {
                                     Image(systemName: "eye.slash")
-                                        .foregroundColor(.red)
+                                        .foregroundColor(hideAllowed ? .red : Color.gray.opacity(0.35))
                                         .frame(width: 24, height: 24)
                                 }
+                                .disabled(!hideAllowed)
+                                .accessibilityLabel(item == .settings ? "Settings cannot be hidden" : "Hide \(item.menuTitle)")
                                 Image(systemName: "arrow.up.arrow.down")
                                     .foregroundColor(.gray)
                                     .frame(width: 24, height: 24)
@@ -557,8 +601,17 @@ struct MenuReorderView: View {
         }
     }
     
+    private var visibleItems: [MenuViewType] {
+        menuItems.filter { !hiddenItems.contains($0) }
+    }
+
+    private func canHide(_ item: MenuViewType) -> Bool {
+        guard item != .settings else { return false }
+        let visibleNonSettings = visibleItems.filter { $0 != .settings }
+        return visibleNonSettings.count > 1
+    }
+
     private func moveVisibleItems(from source: IndexSet, to destination: Int) {
-        let visibleItems = menuItems.filter { !hiddenItems.contains($0) }
         var newOrder = visibleItems
         newOrder.move(fromOffsets: source, toOffset: destination)
         
@@ -580,8 +633,10 @@ struct MenuReorderView: View {
         if hiddenItems.contains(item) {
             hiddenItems.remove(item)
         } else {
+            guard canHide(item) else { return }
             hiddenItems.insert(item)
         }
+        hiddenItems.remove(.settings)
     }
     
     private func loadMenuConfiguration() {
@@ -597,16 +652,26 @@ struct MenuReorderView: View {
         }
         
         if let savedOrder = menuOrder {
-            let orderedItems = savedOrder.compactMap { MenuViewType(rawValue: $0) }
-            if !orderedItems.isEmpty {
-                menuItems = orderedItems
+            var orderedItems: [MenuViewType] = []
+            var seen = Set<MenuViewType>()
+            for raw in savedOrder {
+                if let item = MenuViewType(rawValue: raw), seen.insert(item).inserted {
+                    orderedItems.append(item)
+                }
             }
+            for item in MenuViewType.allCases where seen.insert(item).inserted {
+                orderedItems.append(item)
+            }
+            menuItems = orderedItems
+        } else {
+            menuItems = MenuViewType.allCases
         }
         
         let hiddenItemsData: [String]?
-        if let cloudHidden = cloudStore.array(forKey: hiddenMenuItemsKey) as? [String], !cloudHidden.isEmpty {
+        if let cloudHidden = cloudStore.array(forKey: hiddenMenuItemsKey) as? [String] {
             hiddenItemsData = cloudHidden
-        } else if let localHidden = userDefaults.array(forKey: hiddenMenuItemsKey) as? [String], !localHidden.isEmpty {
+        } else if cloudStore.object(forKey: hiddenMenuItemsKey) == nil,
+                  let localHidden = userDefaults.array(forKey: hiddenMenuItemsKey) as? [String] {
             hiddenItemsData = localHidden
             cloudStore.set(localHidden, forKey: hiddenMenuItemsKey)
             cloudStore.synchronize()
@@ -615,11 +680,16 @@ struct MenuReorderView: View {
         }
         
         if let hiddenData = hiddenItemsData {
-            hiddenItems = Set(hiddenData.compactMap { MenuViewType(rawValue: $0) })
+            var parsed = Set(hiddenData.compactMap { MenuViewType(rawValue: $0) })
+            parsed.remove(.settings)
+            hiddenItems = parsed
+        } else {
+            hiddenItems = []
         }
     }
     
     private func saveMenuConfiguration() {
+        hiddenItems.remove(.settings)
         let menuOrderArray = menuItems.map { $0.rawValue }
         let hiddenItemsArray = Array(hiddenItems).map { $0.rawValue }
         
@@ -629,6 +699,8 @@ struct MenuReorderView: View {
         
         userDefaults.set(menuOrderArray, forKey: menuOrderKey)
         userDefaults.set(hiddenItemsArray, forKey: hiddenMenuItemsKey)
+
+        NotificationCenter.default.post(name: .inkSlateMenuConfigurationChanged, object: nil)
     }
 }
 

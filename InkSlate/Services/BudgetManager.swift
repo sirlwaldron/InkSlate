@@ -9,6 +9,9 @@ class BudgetManager: ObservableObject {
 
     private let logger = Logger(subsystem: "com.lucas.InkSlateNew", category: "Budget")
 
+    @Published private(set) var cacheRevision: Int = 0
+
+    private let cacheLock = NSLock()
     private var totalSpentCache: [String: Double] = [:]
     private var totalSpentObserversInstalled = false
     /// Prevents concurrent default seeding from racing and creating duplicate categories.
@@ -19,6 +22,20 @@ class BudgetManager: ObservableObject {
         installCacheInvalidationObservers()
     }
 
+    func invalidateTotalSpentCache() {
+        cacheLock.lock()
+        totalSpentCache.removeAll(keepingCapacity: true)
+        cacheLock.unlock()
+
+        if Thread.isMainThread {
+            cacheRevision &+= 1
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.cacheRevision &+= 1
+            }
+        }
+    }
+
     private func installCacheInvalidationObservers() {
         guard !totalSpentObserversInstalled else { return }
         totalSpentObserversInstalled = true
@@ -26,26 +43,25 @@ class BudgetManager: ObservableObject {
         center.addObserver(
             forName: .NSManagedObjectContextDidSave,
             object: nil,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            self?.totalSpentCache.removeAll(keepingCapacity: true)
+            self?.invalidateTotalSpentCache()
         }
         center.addObserver(
             forName: .cloudKitDataRefreshed,
             object: nil,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            self?.totalSpentCache.removeAll(keepingCapacity: true)
+            self?.invalidateTotalSpentCache()
         }
     }
 
-    private static let cachePeriodFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM"
-        return formatter
-    }()
+    private static func cacheKey(for subcategory: BudgetSubcategory, in period: Date, calendar: Calendar = .current) -> String {
+        let components = calendar.dateComponents([.year, .month], from: period)
+        let year = components.year ?? 0
+        let month = components.month ?? 0
+        return "\(subcategory.objectID.uriRepresentation().absoluteString)|\(calendar.identifier)|\(year)-\(month)"
+    }
     
     // MARK: - Category Management
     
@@ -121,7 +137,13 @@ class BudgetManager: ObservableObject {
     
     // MARK: - Budget Item Management
     
-    func createBudgetItem(name: String, amount: Double, subcategory: BudgetSubcategory?, with context: NSManagedObjectContext) -> BudgetItem {
+    func createBudgetItem(
+        name: String,
+        amount: Double,
+        subcategory: BudgetSubcategory?,
+        with context: NSManagedObjectContext,
+        save: Bool = true
+    ) -> BudgetItem {
         let item = BudgetItem(context: context)
         item.id = UUID()
         item.name = name
@@ -133,18 +155,22 @@ class BudgetManager: ObservableObject {
         item.modifiedDate = Date()
         
         context.insert(item)
-        saveContext(context)
+        if save {
+            saveContext(context)
+        }
         return item
     }
     
-    func saveBudgetItem(_ item: BudgetItem, with context: NSManagedObjectContext) {
+    @discardableResult
+    func saveBudgetItem(_ item: BudgetItem, with context: NSManagedObjectContext) -> Bool {
         item.modifiedDate = Date()
-        saveContext(context)
+        return saveContext(context)
     }
     
-    func deleteBudgetItem(_ item: BudgetItem, with context: NSManagedObjectContext) {
+    @discardableResult
+    func deleteBudgetItem(_ item: BudgetItem, with context: NSManagedObjectContext) -> Bool {
         context.delete(item)
-        saveContext(context)
+        return saveContext(context)
     }
     
     // MARK: - Calculations
@@ -152,19 +178,26 @@ class BudgetManager: ObservableObject {
     func calculateTotalSpent(for subcategory: BudgetSubcategory, in period: Date) -> Double {
         guard let context = subcategory.managedObjectContext else { return 0.0 }
 
-        if (subcategory.items?.count ?? 0) == 0 { return 0.0 }
+        let calendar = Calendar.current
+        let cacheKey = Self.cacheKey(for: subcategory, in: period, calendar: calendar)
 
-        let cacheKey = "\(subcategory.objectID.uriRepresentation().absoluteString)|\(BudgetManager.cachePeriodFormatter.string(from: period))"
+        cacheLock.lock()
         if let cached = totalSpentCache[cacheKey] {
+            cacheLock.unlock()
             return cached
         }
+        cacheLock.unlock()
 
-        let calendar = Calendar.current
         let startOfMonth = calendar.dateInterval(of: .month, for: period)?.start ?? period
         let endOfMonth = calendar.dateInterval(of: .month, for: period)?.end ?? period
 
         var total: Double = 0.0
         context.performAndWait {
+            if subcategory.isDeleted || (subcategory.items?.count ?? 0) == 0 {
+                total = 0.0
+                return
+            }
+
             let request = NSFetchRequest<NSDictionary>(entityName: "BudgetItem")
             request.resultType = .dictionaryResultType
             request.predicate = NSPredicate(
@@ -192,7 +225,9 @@ class BudgetManager: ObservableObject {
             }
         }
 
+        cacheLock.lock()
         totalSpentCache[cacheKey] = total
+        cacheLock.unlock()
         return total
     }
     
@@ -206,21 +241,8 @@ class BudgetManager: ObservableObject {
     }
     
     func calculateTotalBudget(for subcategory: BudgetSubcategory, in period: Date) -> Double {
-        guard let items = subcategory.items else { return 0.0 }
-        
-        let calendar = Calendar.current
-        let startOfMonth = calendar.dateInterval(of: .month, for: period)?.start ?? period
-        let endOfMonth = calendar.dateInterval(of: .month, for: period)?.end ?? period
-        
-        return items.reduce(0.0) { total, item in
-            guard let budgetItem = item as? BudgetItem,
-                  !budgetItem.isIncome,
-                  let itemDate = budgetItem.date,
-                  itemDate >= startOfMonth && itemDate < endOfMonth else {
-                return total
-            }
-            return total + budgetItem.amount
-        }
+        let amount = subcategory.budgetAmount
+        return amount.isFinite && amount >= 0 ? amount : 0.0
     }
     
     // MARK: - Default Categories
@@ -432,33 +454,69 @@ class BudgetManager: ObservableObject {
         saveContext(context)
     }
     
+    /// Deletes every budget category, subcategory and item (including the Monthly Income item).
+    /// Uses per-object deletes + a normal save instead of `NSBatchDeleteRequest` so CloudKit
+    /// mirroring records each deletion and relationship rules are applied.
     func clearAllBudgetData(with context: NSManagedObjectContext) {
         context.performAndWait {
             do {
-                try batchDelete(entityName: "BudgetItem", in: context)
-                try batchDelete(entityName: "BudgetSubcategory", in: context)
-                try batchDelete(entityName: "BudgetCategory", in: context)
+                for entityName in ["BudgetItem", "BudgetSubcategory", "BudgetCategory"] {
+                    let fetch = NSFetchRequest<NSManagedObject>(entityName: entityName)
+                    for object in try context.fetch(fetch) {
+                        context.delete(object)
+                    }
+                }
+                try context.save()
+                invalidateTotalSpentCache()
+                // The next seeding pass should treat the recreated categories as new.
+                UserDefaults.standard.removeObject(forKey: Self.seededSubcategoryCategoriesKey)
             } catch {
+                logger.error("Budget reset failed: \(error.localizedDescription)")
+                context.rollback()
+                ErrorHandlingService.shared.reportSaveFailure(error, module: "Budget")
             }
         }
     }
 
+    private static let seededSubcategoryCategoriesKey = "budget.seededDefaultSubcategoryCategoryIDs"
+
+    private func seededCategoryIDs() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: Self.seededSubcategoryCategoriesKey) ?? [])
+    }
+
+    /// True when a category with factory subcategories hasn't been looked at yet on this device.
+    func hasCategoriesNeedingDefaultSubcategories(_ categories: [BudgetCategory]) -> Bool {
+        let seeded = seededCategoryIDs()
+        return categories.contains { category in
+            guard let id = category.id?.uuidString else { return false }
+            return !seeded.contains(id) && !BudgetDefaultSubcategories.subcategories(for: category.name ?? "").isEmpty
+        }
+    }
+
+    /// Adds the factory subcategories to a default category the FIRST time this device sees it empty.
+    /// Afterwards the category is remembered, so subcategories the user deletes (e.g. a streaming
+    /// service they don't use) are not brought back every time the Budget screen appears.
     func ensureAllDefaultSubcategoriesExist(
         categories: [BudgetCategory],
         with context: NSManagedObjectContext
     ) {
         context.performAndWait {
             var didChange = false
+            var seeded = seededCategoryIDs()
+            let seededBefore = seeded.count
 
             for category in categories {
+                guard let categoryID = category.id?.uuidString, !seeded.contains(categoryID) else { continue }
                 let categoryName = category.name ?? ""
                 let defaults = BudgetDefaultSubcategories.subcategories(for: categoryName)
                 guard !defaults.isEmpty else { continue }
 
                 let existing = (category.subcategories as? Set<BudgetSubcategory>) ?? []
-                let existingNames = Set(existing.compactMap { $0.name })
+                seeded.insert(categoryID)
+                // Categories that already have subcategories are left exactly as the user has them.
+                guard existing.isEmpty else { continue }
 
-                for name in defaults where !existingNames.contains(name) {
+                for name in defaults {
                     _ = createSubcategory(
                         name: name,
                         category: category,
@@ -467,15 +525,14 @@ class BudgetManager: ObservableObject {
                     )
                     didChange = true
                 }
-
-// Re-index subcategory sort orders (especially after factory reset).
-                if normalizeSubcategorySortOrdersIfNeeded(category: category, defaults: defaults) {
-                    didChange = true
-                }
+                _ = normalizeSubcategorySortOrdersIfNeeded(category: category, defaults: defaults)
             }
 
             if didChange {
                 saveContext(context)
+            }
+            if seeded.count != seededBefore {
+                UserDefaults.standard.set(Array(seeded), forKey: Self.seededSubcategoryCategoriesKey)
             }
         }
     }
@@ -528,29 +585,19 @@ class BudgetManager: ObservableObject {
         }
     }
     
-    private func saveContext(_ context: NSManagedObjectContext) {
-        guard context.hasChanges else { return }
+    @discardableResult
+    private func saveContext(_ context: NSManagedObjectContext) -> Bool {
+        guard context.hasChanges else { return true }
         
         do {
             try context.save()
+            invalidateTotalSpentCache()
+            return true
         } catch {
             logger.error("Budget save failed: \(error.localizedDescription)")
+            // Don't fail silently: a failed budget save used to leave the edit unsaved with no message.
+            ErrorHandlingService.shared.reportSaveFailure(error, module: "Budget")
+            return false
         }
-    }
-
-    private func batchDelete(entityName: String, in context: NSManagedObjectContext) throws {
-        let fetch = NSFetchRequest<NSFetchRequestResult>(entityName: entityName)
-        let deleteRequest = NSBatchDeleteRequest(fetchRequest: fetch)
-        deleteRequest.resultType = .resultTypeObjectIDs
-
-        let result = try context.execute(deleteRequest) as? NSBatchDeleteResult
-        let objectIDs = (result?.result as? [NSManagedObjectID]) ?? []
-
-        guard !objectIDs.isEmpty else { return }
-
-        NSManagedObjectContext.mergeChanges(
-            fromRemoteContextSave: [NSDeletedObjectsKey: objectIDs],
-            into: [context]
-        )
     }
 }

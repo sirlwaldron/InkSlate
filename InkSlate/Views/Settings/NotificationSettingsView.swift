@@ -200,6 +200,8 @@ struct NotificationSettingsView: View {
         if enabled {
             _ = await InkSlateNotificationService.shared.requestAuthorization()
             await refreshAuthorizationStatus()
+        } else {
+            await InkSlateNotificationService.shared.cancelAllCookTimerNotifications()
         }
     }
 

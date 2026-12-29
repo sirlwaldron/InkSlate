@@ -12,8 +12,11 @@ enum EditorTheme {
     static var baseFont: UIFont { UIFont.preferredFont(forTextStyle: .body) }
     static func font(size: CGFloat, weight: UIFont.Weight = .regular, italic: Bool = false) -> UIFont {
         var f = UIFont.systemFont(ofSize: size, weight: weight)
-        if italic, let d = f.fontDescriptor.withSymbolicTraits(.traitItalic) {
-            f = UIFont(descriptor: d, size: size)
+        if italic {
+            let traits = f.fontDescriptor.symbolicTraits.union(.traitItalic)
+            if let d = f.fontDescriptor.withSymbolicTraits(traits) {
+                f = UIFont(descriptor: d, size: size)
+            }
         }
         return f
     }
@@ -24,7 +27,8 @@ enum EditorTheme {
     static func font(size: CGFloat, weight: NSFont.Weight = .regular, italic: Bool = false) -> NSFont {
         var f = NSFont.systemFont(ofSize: size, weight: weight)
         if italic {
-            let descriptor = f.fontDescriptor.withSymbolicTraits(.italic)
+            let traits = f.fontDescriptor.symbolicTraits.union(.italic)
+            let descriptor = f.fontDescriptor.withSymbolicTraits(traits)
             f = NSFont(descriptor: descriptor, size: size) ?? f
         }
         return f
@@ -168,6 +172,15 @@ struct MarkdownSerialization {
 
             let mutable = NSMutableAttributedString(attributedString: attributed)
             restoreFontAttributes(in: mutable)
+            let fullRange = NSRange(location: 0, length: mutable.length)
+            mutable.enumerateAttribute(.inkSlateNotePhoto, in: fullRange, options: []) { value, range, _ in
+                guard value != nil, range.length > 0,
+                      let att = mutable.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment
+                else { return }
+                if att.image == nil {
+                    att.image = NotePhotoAttachment.placeholderImage
+                }
+            }
             return (mutable, plainText)
         } catch {
             serializationLog.error("Rich note deserialize failed; falling back to plain text. \(error.localizedDescription, privacy: .public)")

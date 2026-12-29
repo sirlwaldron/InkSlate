@@ -117,7 +117,7 @@ struct MindMapListView: View {
     @ViewBuilder
     private var mindMapsEmptyState: some View {
         VStack(spacing: 14) {
-            Image(systemName: "mindmap")
+            Image(systemName: "brain.head.profile")
                 .font(.system(size: 42, weight: .light))
                 .foregroundColor(DesignSystem.Colors.textTertiary)
                 .padding(.bottom, 2)
@@ -322,6 +322,7 @@ struct MindMapDetailView: View {
                 mindMap: mindMap,
                 searchText: $searchText,
                 onSelectNode: { node in
+                    layoutStyle = .orbital
                     navigateToAnyNode(node)
                     showingSearch = false
                 }
@@ -352,12 +353,14 @@ struct MindMapDetailView: View {
         }
         .alert("Delete Node", isPresented: $showingDeleteConfirmation) {
             Button("Cancel", role: .cancel) {
+                nodeToDelete = nil
                 selectedNodeForAction = nil
             }
             Button("Delete", role: .destructive) {
                 if let node = nodeToDelete {
                     deleteNode(node)
                 }
+                nodeToDelete = nil
                 selectedNodeForAction = nil
             }
         } message: {
@@ -366,7 +369,11 @@ struct MindMapDetailView: View {
             }
         }
         .onAppear {
-            if let firstRootNode = (mindMap.rootNodes?.allObjects as? [MindMapNode])?.first {
+            if let existing = currentNode, !existing.isDeleted, existing.managedObjectContext != nil {
+                return
+            }
+            navigationStack = []
+            if let firstRootNode = mindMap.primaryRootNode {
                 currentNode = firstRootNode
             } else {
                 let newRootNode = MindMapNode(context: viewContext)
@@ -382,25 +389,39 @@ struct MindMapDetailView: View {
         }
     }
     
+    private func sortedChildren(of node: MindMapNode?) -> [MindMapNode] {
+        let children = node?.children?.allObjects as? [MindMapNode] ?? []
+        return children.sorted { lhs, rhs in
+            let lhsDate = lhs.createdDate ?? .distantPast
+            let rhsDate = rhs.createdDate ?? .distantPast
+            if lhsDate != rhsDate {
+                return lhsDate < rhsDate
+            }
+            let lhsKey = lhs.id?.uuidString ?? lhs.objectID.uriRepresentation().absoluteString
+            let rhsKey = rhs.id?.uuidString ?? rhs.objectID.uriRepresentation().absoluteString
+            return lhsKey < rhsKey
+        }
+    }
+    
     private func getNodePosition(for node: MindMapNode, in geometry: GeometryProxy) -> CGPoint {
-        if let current = currentNode, node.id == current.id {
+        if let current = currentNode, node.objectID == current.objectID {
             return CGPoint(x: geometry.size.width / 2, y: geometry.size.height / 2)
         }
         
-        let children = currentNode?.children?.allObjects as? [MindMapNode] ?? []
+        let children = sortedChildren(of: currentNode)
         
         let ring0Nodes = children.filter { $0.ring == 0 }
-        let ring1Nodes = children.filter { $0.ring == 1 }
+        let ring1Nodes = children.filter { $0.ring != 0 }
         
         let nodesInRing: Int
         let indexInRing: Int
         
         if node.ring == 0 {
             nodesInRing = ring0Nodes.count
-            indexInRing = ring0Nodes.firstIndex(where: { $0.id == node.id }) ?? 0
+            indexInRing = ring0Nodes.firstIndex(where: { $0.objectID == node.objectID }) ?? 0
         } else {
             nodesInRing = ring1Nodes.count
-            indexInRing = ring1Nodes.firstIndex(where: { $0.id == node.id }) ?? 0
+            indexInRing = ring1Nodes.firstIndex(where: { $0.objectID == node.objectID }) ?? 0
         }
         
         return calculateOrbitalPosition(
@@ -415,7 +436,7 @@ struct MindMapDetailView: View {
     private func calculateOrbitalPosition(node: MindMapNode, nodesInRing: Int, indexInRing: Int, centerX: CGFloat, centerY: CGFloat) -> CGPoint {
         let orbitalRings: [CGFloat] = [120, 210]
         
-        let radius = orbitalRings[min(Int(node.ring), orbitalRings.count - 1)]
+        let radius = orbitalRings[min(max(0, Int(node.ring)), orbitalRings.count - 1)]
         
         let startAngle = -Double.pi / 2
         let angleStep = 2 * Double.pi / Double(max(nodesInRing, 1))
@@ -429,10 +450,12 @@ struct MindMapDetailView: View {
     
     private func getNodeDepth(_ node: MindMapNode) -> Int {
         var depth = 0
+        var visited: Set<NSManagedObjectID> = [node.objectID]
         var current = node.parent
-        while current != nil {
+        while let c = current {
+            if !visited.insert(c.objectID).inserted { break }
             depth += 1
-            current = current?.parent
+            current = c.parent
         }
         return depth
     }
@@ -455,7 +478,7 @@ struct MindMapDetailView: View {
     private func navigateToNodeAtIndex(_ index: Int) {
         if index == -1 {
             navigationStack.removeAll()
-            currentNode = (mindMap.rootNodes?.allObjects as? [MindMapNode])?.first
+            currentNode = mindMap.primaryRootNode
             selectedNodeForAction = nil
         } else if index < navigationStack.count {
             let targetNode = navigationStack[index]
@@ -474,14 +497,11 @@ struct MindMapDetailView: View {
 
     private func pathFromRoot(to node: MindMapNode) -> [MindMapNode] {
         var stack: [MindMapNode] = []
-        var visited = Set<UUID>()
+        var visited = Set<NSManagedObjectID>()
         var current: MindMapNode? = node
 
         while let c = current {
-            if let id = c.id {
-                if visited.contains(id) { break }
-                visited.insert(id)
-            }
+            if !visited.insert(c.objectID).inserted { break }
             stack.append(c)
             current = c.parent
         }
@@ -491,7 +511,7 @@ struct MindMapDetailView: View {
     
     private var breadcrumbView: some View {
         Group {
-            if showingBreadcrumbs && (!navigationStack.isEmpty || currentNode?.id != (mindMap.rootNodes?.allObjects as? [MindMapNode])?.first?.id) {
+            if showingBreadcrumbs && (!navigationStack.isEmpty || currentNode?.objectID != mindMap.primaryRootNode?.objectID) {
                 if let current = currentNode {
                     BreadcrumbNavigationView(
                         mindMap: mindMap,
@@ -534,7 +554,7 @@ struct MindMapDetailView: View {
     private var treeMindMapContentView: some View {
         ZStack {
             backgroundView
-            if let root = (mindMap.rootNodes?.allObjects as? [MindMapNode])?.first {
+            if let root = mindMap.primaryRootNode {
                 TreeMindMapView(
                     rootNode: root,
                     selectedNode: $selectedNodeForAction,
@@ -614,17 +634,17 @@ struct MindMapDetailView: View {
     
     @ViewBuilder
     private func childNodesView(geometry: GeometryProxy) -> some View {
-        let children = currentNode?.children?.allObjects as? [MindMapNode] ?? []
+        let children = sortedChildren(of: currentNode)
         let ring0Nodes = children.filter { $0.ring == 0 }
-        let ring1Nodes = children.filter { $0.ring == 1 }
+        let ring1Nodes = children.filter { $0.ring != 0 }
         
-        ForEach(children, id: \.id) { child in
+        ForEach(children, id: \.objectID) { child in
             let nodesInRing = child.ring == 0 ? ring0Nodes.count : ring1Nodes.count
             let indexInRing: Int = {
                 if child.ring == 0 {
-                    return ring0Nodes.firstIndex(where: { $0.id == child.id }) ?? 0
+                    return ring0Nodes.firstIndex(where: { $0.objectID == child.objectID }) ?? 0
                 } else {
-                    return ring1Nodes.firstIndex(where: { $0.id == child.id }) ?? 0
+                    return ring1Nodes.firstIndex(where: { $0.objectID == child.objectID }) ?? 0
                 }
             }()
             
@@ -654,6 +674,9 @@ struct MindMapDetailView: View {
         Group {
             if let selectedNode = selectedNodeForAction {
                 let nodePosition = getNodePosition(for: selectedNode, in: geometry)
+                let rawY = nodePosition.y < 120 ? (nodePosition.y + 80) : (nodePosition.y - 80)
+                let clampedX = min(max(nodePosition.x, 115), max(115, geometry.size.width - 115))
+                let clampedY = min(max(rawY, 55), max(55, geometry.size.height - 55))
                 
                 HStack(spacing: 15) {
                     ActionBubbleView(title: "View", color: .green) {
@@ -667,7 +690,7 @@ struct MindMapDetailView: View {
                         }
                     }
                     
-                    if selectedNode.id != currentNode?.id {
+                    if selectedNode.objectID != currentNode?.objectID {
                         ActionBubbleView(title: "Delete", color: .red) {
                             if (selectedNode.children?.count ?? 0) == 0 {
                                 deleteNode(selectedNode)
@@ -679,9 +702,14 @@ struct MindMapDetailView: View {
                         }
                     }
                 }
-                .position(x: nodePosition.x, y: nodePosition.y - 80)
+                .position(x: clampedX, y: clampedY)
             }
         }
+    }
+    
+    private var canAddChildToCurrent: Bool {
+        guard let current = currentNode else { return false }
+        return getNodeDepth(current) < 10 && (current.children?.count ?? 0) < 20
     }
     
     private var addButtonView: some View {
@@ -698,6 +726,8 @@ struct MindMapDetailView: View {
                         .clipShape(Circle())
                         .shadow(color: DesignSystem.Shadows.medium, radius: 4, x: 0, y: 2)
                 }
+                .disabled(!canAddChildToCurrent)
+                .opacity(canAddChildToCurrent ? 1.0 : 0.4)
                 .padding(.trailing, 20)
                 .padding(.bottom, 20)
             }
@@ -705,7 +735,9 @@ struct MindMapDetailView: View {
     }
     
     private func addNewNode() {
-        guard let current = currentNode, (current.children?.count ?? 0) < 20 else { return }
+        guard let current = currentNode,
+              getNodeDepth(current) < 10,
+              (current.children?.count ?? 0) < 20 else { return }
         
         let children = current.children?.allObjects as? [MindMapNode] ?? []
         let ring0Count = children.filter { $0.ring == 0 }.count
@@ -817,7 +849,13 @@ private struct TreeMindMapView: View {
     var body: some View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 10) {
-                TreeNodeRow(node: rootNode, depth: 0, selectedNode: $selectedNode, onTapNode: onTapNode)
+                TreeNodeRow(
+                    node: rootNode,
+                    depth: 0,
+                    visited: [rootNode.objectID],
+                    selectedNode: $selectedNode,
+                    onTapNode: onTapNode
+                )
             }
             .padding(16)
         }
@@ -827,11 +865,15 @@ private struct TreeMindMapView: View {
 private struct TreeNodeRow: View {
     @ObservedObject var node: MindMapNode
     let depth: Int
+    let visited: Set<NSManagedObjectID>
     @Binding var selectedNode: MindMapNode?
     let onTapNode: (MindMapNode) -> Void
     
     private var children: [MindMapNode] {
-        (node.children?.allObjects as? [MindMapNode] ?? [])
+        guard depth < 50 else { return [] }
+        let currentVisited = visited.union([node.objectID])
+        return (node.children?.allObjects as? [MindMapNode] ?? [])
+            .filter { !currentVisited.contains($0.objectID) }
             .sorted { ($0.title ?? "") < ($1.title ?? "") }
     }
     
@@ -864,8 +906,8 @@ private struct TreeNodeRow: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 14)
                         .strokeBorder(
-                            (selectedNode?.id == node.id) ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.06),
-                            lineWidth: (selectedNode?.id == node.id) ? 2 : 1
+                            (selectedNode?.objectID == node.objectID) ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.06),
+                            lineWidth: (selectedNode?.objectID == node.objectID) ? 2 : 1
                         )
                 )
             }
@@ -873,9 +915,16 @@ private struct TreeNodeRow: View {
             .padding(.leading, CGFloat(depth) * 18)
             
             if !children.isEmpty {
+                let nextVisited = visited.union([node.objectID])
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(children, id: \.objectID) { child in
-                        TreeNodeRow(node: child, depth: depth + 1, selectedNode: $selectedNode, onTapNode: onTapNode)
+                        TreeNodeRow(
+                            node: child,
+                            depth: depth + 1,
+                            visited: nextVisited,
+                            selectedNode: $selectedNode,
+                            onTapNode: onTapNode
+                        )
                     }
                 }
                 .padding(.top, 2)
@@ -1117,13 +1166,17 @@ struct EditNodeView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        onDismiss()
                         dismiss()
                     }
                 }
 
                 ToolbarItem(placement: .primaryAction) {
                     Button("Save") {
+                        // The node may have been deleted on another device while this sheet was open.
+                        guard node.managedObjectContext != nil, !node.isDeleted else {
+                            dismiss()
+                            return
+                        }
                         node.title = title.isEmpty ? "Untitled" : title
                         node.notes = notes
                         node.modifiedDate = Date()
@@ -1133,7 +1186,6 @@ struct EditNodeView: View {
                         }
 
                         viewContext.inkSlateSave(module: "Mind Maps")
-                        onDismiss()
                         dismiss()
                     }
                 }
@@ -1143,6 +1195,9 @@ struct EditNodeView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                     focusedField = .title
                 }
+            }
+            .onDisappear {
+                onDismiss()
             }
         }
     }
@@ -1214,7 +1269,7 @@ struct BreadcrumbNavigationView: View {
             HStack(spacing: 8) {
                 BreadcrumbItemView(
                     title: mindMap.title ?? "Untitled",
-                    isActive: currentNode.id == (mindMap.rootNodes?.allObjects.first as? MindMapNode)?.id,
+                    isActive: currentNode.objectID == mindMap.primaryRootNode?.objectID,
                     isLast: false
                 ) {
                     onNavigateToNode(-1)
@@ -1237,7 +1292,7 @@ struct BreadcrumbNavigationView: View {
                     }
                 }
                 
-                if let firstRootNode = (mindMap.rootNodes?.allObjects.first as? MindMapNode), currentNode.id != firstRootNode.id {
+                if let firstRootNode = mindMap.primaryRootNode, currentNode.objectID != firstRootNode.objectID {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.right")
                             .font(.caption)

@@ -180,6 +180,11 @@ struct MarkdownEditor: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: EditorTextView, coordinator: Coordinator) {
+        // The coordinator's debounce is cancelled on deinit; don't lose the last keystrokes if the
+        // editor is torn down before they were published.
+        if coordinator.hasUnpublishedTyping {
+            coordinator.flushPendingEditsToParent()
+        }
         uiView.undoManager?.removeAllActions()
     }
 
@@ -217,6 +222,9 @@ struct MarkdownEditor: UIViewRepresentable {
         }
 
         private var saveWorkItem: DispatchWorkItem?
+        /// True while typed text has not yet been published to `parent.text` (debounce/background
+        /// serialization in flight). Used to flush on teardown so the last keystrokes aren't lost.
+        private(set) var hasUnpublishedTyping = false
         /// Monotonic token guarding background serialization
         private var serializeToken = 0
         private var styleCalculationWorkItem: DispatchWorkItem?
@@ -225,6 +233,8 @@ struct MarkdownEditor: UIViewRepresentable {
         private(set) var lastKnownPhotoRecordNames: Set<String> = []
         private var pendingPhotoDeletions: Set<String> = []
         private var notePhotoCachesWarmedObserver: NSObjectProtocol?
+        private var lastSelectionForModeSync: NSRange?
+        private var hasExplicitTypingModeOverride = false
         
         fileprivate var typingModes = Set<MarkdownAction>()
 
@@ -259,6 +269,8 @@ struct MarkdownEditor: UIViewRepresentable {
             let attributed = deserializeContent(text)
             tv.setAttributedStringForBindingSync(attributed)
             refreshKnownPhotoRecordNames(from: tv.attributedText)
+            // Reloaded content may contain photos that were pending removal; they are back in use.
+            pendingPhotoDeletions.subtract(lastKnownPhotoRecordNames)
             scheduleHydrateNotePhotos()
             lastPublishedSerialized = text
             parent.text = text
@@ -277,12 +289,31 @@ struct MarkdownEditor: UIViewRepresentable {
             styleCalculationWorkItem?.cancel()
             renumberListWorkItem?.cancel()
             guard let textView = textView else { return }
+            syncRemovedNotePhotosFromCloud(currentAttributed: textView.attributedText)
             serializeToken &+= 1
             let serialized = serializeContent(from: textView.attributedText)
 
+            hasUnpublishedTyping = false
             lastPublishedSerialized = serialized
             parent.text = serialized
             parent.selectedRange = textView.selectedRange
+        }
+
+        /// Publishes the live text view into the binding after a toolbar action, undo or redo.
+        /// Cancels the typing debounce and bumps the serialize token so a stale in-flight background
+        /// serialization can't overwrite this newer state, keeps `lastPublishedSerialized` in sync
+        /// (otherwise the editor looks like a remote change), and records a pending user edit only
+        /// if the content actually changed.
+        fileprivate func publishAfterToolbarChange(from tv: UITextView) {
+            saveWorkItem?.cancel()
+            serializeToken &+= 1
+            let serialized = serializeContent(from: tv.attributedText)
+            let changed = serialized != parent.text
+            hasUnpublishedTyping = false
+            lastPublishedSerialized = serialized
+            parent.text = serialized
+            parent.selectedRange = tv.selectedRange
+            if changed { hasPendingUserEdit = true }
         }
         
         // MARK: Serialization
@@ -297,7 +328,7 @@ struct MarkdownEditor: UIViewRepresentable {
             if let tv = textView {
                 column = NotePhotoAttachment.textColumnWidth(for: tv)
             } else {
-                column = max(280, UIScreen.main.bounds.width - 48)
+                column = 320 // no text view yet; same fallback width as NotePhotoAttachment.textColumnWidth
             }
             let availableWidth = max(column, 60)
             if let (attr, _) = MarkdownSerialization.deserialize(text, maxWidth: availableWidth) {
@@ -319,20 +350,23 @@ struct MarkdownEditor: UIViewRepresentable {
                 self.syncRemovedNotePhotosFromCloud(currentAttributed: textView.attributedText)
                 self.serializeToken &+= 1
                 let serialized = self.serializeContent(from: textView.attributedText)
+                self.hasUnpublishedTyping = false
                 self.lastPublishedSerialized = serialized
                 self.parent.text = serialized
             } else {
+                hasUnpublishedTyping = true
 // Debounced typing path: snapshot the attributed string on the main thread (cheap,
                 let item = DispatchWorkItem { [weak self] in
                     guard let self = self, let textView = self.textView else { return }
                     self.syncRemovedNotePhotosFromCloud(currentAttributed: textView.attributedText)
-                    let snapshot = NSAttributedString(attributedString: textView.attributedText)
+                    let snapshot = NotePhotoAttachment.stripHeavyImagesForPersistence(textView.attributedText)
                     self.serializeToken &+= 1
                     let token = self.serializeToken
                     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                         let serialized = MarkdownSerialization.serialize(snapshot)
                         DispatchQueue.main.async { [weak self] in
                             guard let self = self, token == self.serializeToken else { return }
+                            self.hasUnpublishedTyping = false
                             self.lastPublishedSerialized = serialized
                             self.parent.text = serialized
                         }
@@ -370,25 +404,36 @@ struct MarkdownEditor: UIViewRepresentable {
         }
         
         func textViewDidChangeSelection(_ textView: UITextView) {
-            parent.selectedRange = textView.selectedRange
+            let sel = textView.selectedRange
+            parent.selectedRange = sel
             (textView as? EditorTextView)?.registerLinkMenuItems()
-            
-            let len = textView.attributedText.length
-            let caret = textView.selectedRange.location
-            let idx: Int
-            if textView.selectedRange.length > 0 {
-                idx = len == 0 ? 0 : max(0, min(caret, len - 1))
-            } else {
-                idx = caret >= len ? max(0, len - 1) : caret
+
+            if hasExplicitTypingModeOverride, sel == lastSelectionForModeSync {
+                NotificationCenter.default.post(name: .editorActiveStylesDidChange, object: self,
+                                                userInfo: ["styles": currentActiveStyles(in: textView)])
+                return
             }
+            hasExplicitTypingModeOverride = false
+            lastSelectionForModeSync = sel
+
+            let len = textView.attributedText.length
+            let caret = sel.location
             let attrs: [NSAttributedString.Key: Any]
-            if len == 0 || caret >= len {
+            if len == 0 || (sel.length == 0 && caret >= len) {
                 attrs = textView.typingAttributes
-            } else {
+            } else if sel.length > 0 {
+                let idx = max(0, min(caret, len - 1))
                 attrs = textView.attributedText.attributes(at: idx, effectiveRange: nil)
+            } else if caret > 0 {
+                // Caret mid-document: inspect the character just before the caret (standard rich-text semantics)
+                // so newly typed formatted characters keep their active style instead of adopting the following run.
+                let idx = min(caret - 1, len - 1)
+                attrs = textView.attributedText.attributes(at: idx, effectiveRange: nil)
+            } else {
+                attrs = textView.attributedText.attributes(at: 0, effectiveRange: nil)
             }
             setTypingModesFromAttributes(attrs, in: textView)
-            
+
             NotificationCenter.default.post(name: .editorActiveStylesDidChange, object: self,
                                             userInfo: ["styles": currentActiveStyles(in: textView)])
         }
@@ -450,26 +495,25 @@ struct MarkdownEditor: UIViewRepresentable {
             }
             
             if string == " ", range.length == 0, let etv = tv as? EditorTextView {
-                let lineR = etv.currentLineRange()
                 let full = tv.attributedText.string as NSString
-                if lineR.location <= full.length {
+                let clampedLoc = min(max(0, range.location), full.length)
+                let lineR = full.lineRange(for: NSRange(location: clampedLoc, length: 0))
+                if range.location >= lineR.location, range.location <= full.length {
                     let textBeforeCursor = full.substring(with: NSRange(location: lineR.location, length: range.location - lineR.location))
+                    let matchedAction: MarkdownAction?
                     if textBeforeCursor.range(of: "^[ \t]*[-*+]$", options: .regularExpression) != nil {
-                        let action: MarkdownAction = .bulletList
-                        Self.withUndoGroup(in: tv) {
-                            let start = tv.position(from: tv.beginningOfDocument, offset: lineR.location)!
-                            let end = tv.position(from: tv.beginningOfDocument, offset: range.location)!
-                            tv.replace(tv.textRange(from: start, to: end)!, withText: "")
-                            WysiwygActionHandler.apply(action, to: etv, coordinator: self)
-                        }
-                        serializeAfterAttributeChange(in: tv)
-                        return false
+                        matchedAction = .bulletList
                     } else if textBeforeCursor.range(of: "^[ \t]*\\d+\\.$", options: .regularExpression) != nil {
-                        let action: MarkdownAction = .numberedList
+                        matchedAction = .numberedList
+                    } else {
+                        matchedAction = nil
+                    }
+                    if let action = matchedAction,
+                       let start = tv.position(from: tv.beginningOfDocument, offset: lineR.location),
+                       let end = tv.position(from: tv.beginningOfDocument, offset: range.location),
+                       let textRange = tv.textRange(from: start, to: end) {
                         Self.withUndoGroup(in: tv) {
-                            let start = tv.position(from: tv.beginningOfDocument, offset: lineR.location)!
-                            let end = tv.position(from: tv.beginningOfDocument, offset: range.location)!
-                            tv.replace(tv.textRange(from: start, to: end)!, withText: "")
+                            tv.replace(textRange, withText: "")
                             WysiwygActionHandler.apply(action, to: etv, coordinator: self)
                         }
                         serializeAfterAttributeChange(in: tv)
@@ -485,19 +529,16 @@ struct MarkdownEditor: UIViewRepresentable {
                 let hadTrailingNewline = raw.hasSuffix("\n")
                 let line = hadTrailingNewline ? String(raw.dropLast()) : raw
                 
-                if let pfx = WysiwygActionHandler.listMarkerPrefixUTF16Length(line) {
+                if let pfx = WysiwygActionHandler.listMarkerPrefixUTF16Length(line), pfx > 0 {
                     let lineStart = lineR.location
                     let contentStart = lineStart + pfx
-                    if range.location == contentStart {
-                        var newLine = WysiwygActionHandler.removeListMarkerForToggle(line, bullet: true)
-                        if newLine == line {
-                            newLine = WysiwygActionHandler.removeListMarkerForToggle(line, bullet: false)
-                        }
-                        let newStored = newLine + (hadTrailingNewline ? "\n" : "")
+                    // Backspace deletes the character *before* the caret, i.e. the marker's trailing space
+                    // when the caret sits at the start of the item text. Comparing range.location with
+                    // contentStart (as before) never matched that, and instead hijacked forward-delete.
+                    if NSMaxRange(range) == contentStart {
+                        let markerRange = NSRange(location: lineStart, length: pfx)
                         Self.withUndoGroup(in: tv) {
-                            etv.textStorage.beginEditing()
-                            etv.textStorage.replaceCharacters(in: lineR, with: newStored)
-                            etv.textStorage.endEditing()
+                            WysiwygActionHandler.replaceRegisteringUndo(in: etv, range: markerRange, with: "")
                             etv.selectedRange = NSRange(location: lineStart, length: 0)
                         }
                         serializeAfterAttributeChange(in: tv)
@@ -552,9 +593,18 @@ struct MarkdownEditor: UIViewRepresentable {
                                     rebuilt += "\n\(lead)\(markerForNewLine())\(parts[i])"
                                 }
                             }
+                            var pasteAttrs = tv.typingAttributes
+                            if pasteAttrs[.font] == nil { pasteAttrs[.font] = EditorTheme.baseFont }
+                            if pasteAttrs[.foregroundColor] == nil { pasteAttrs[.foregroundColor] = EditorTheme.textColor }
+                            pasteAttrs[.attachment] = nil
+                            pasteAttrs[.inkSlateNotePhoto] = nil
+                            pasteAttrs[.link] = nil
+                            let styled = NSAttributedString(string: rebuilt, attributes: pasteAttrs)
                             Self.withUndoGroup(in: tv) {
-                                tv.replace(range: range, with: NSAttributedString(string: rebuilt))
+                                WysiwygActionHandler.replaceRegisteringUndo(in: tv, range: range, with: styled)
                             }
+                            let endLoc = min(range.location + styled.length, tv.textStorage.length)
+                            tv.selectedRange = NSRange(location: endLoc, length: 0)
                             serializeAfterAttributeChange(in: tv)
                             return false
                         }
@@ -651,8 +701,7 @@ struct MarkdownEditor: UIViewRepresentable {
                 let attrs = len == 0 ? tv.typingAttributes : tv.attributedText.attributes(at: idx, effectiveRange: nil)
                 setTypingModesFromAttributes(attrs, in: tv)
                 DispatchQueue.main.async {
-                    self.parent.text = self.serializeContent(from: tv.attributedText)
-                    self.parent.selectedRange = tv.selectedRange
+                    self.publishAfterToolbarChange(from: tv)
                     NotificationCenter.default.post(name: .editorActiveStylesDidChange,
                                                     object: self,
                                                     userInfo: ["styles": self.currentActiveStyles(in: tv)])
@@ -671,8 +720,7 @@ struct MarkdownEditor: UIViewRepresentable {
                 let attrs = len == 0 ? tv.typingAttributes : tv.attributedText.attributes(at: idx, effectiveRange: nil)
                 setTypingModesFromAttributes(attrs, in: tv)
                 DispatchQueue.main.async {
-                    self.parent.text = self.serializeContent(from: tv.attributedText)
-                    self.parent.selectedRange = tv.selectedRange
+                    self.publishAfterToolbarChange(from: tv)
                     NotificationCenter.default.post(name: .editorActiveStylesDidChange,
                                                     object: self,
                                                     userInfo: ["styles": self.currentActiveStyles(in: tv)])
@@ -690,8 +738,7 @@ struct MarkdownEditor: UIViewRepresentable {
             defer { isProgrammaticChange = false }
             Self.withUndoGroup(in: tv) { WysiwygActionHandler.apply(action, to: tv, coordinator: self) }
 
-            parent.text = serializeContent(from: tv.attributedText)
-            parent.selectedRange = tv.selectedRange
+            publishAfterToolbarChange(from: tv)
             NotificationCenter.default.post(name: .editorActiveStylesDidChange, object: self,
                                             userInfo: ["styles": currentActiveStyles(in: tv)])
             
@@ -735,6 +782,7 @@ struct MarkdownEditor: UIViewRepresentable {
                     inBlockByIndent.removeAll()
                 } else {
                     let ind = indentPrefix(line)
+                    inBlockByIndent = inBlockByIndent.filter { $0.count <= ind.count }
                     let nsLine = line as NSString
                     let markerRange = nsLine.range(of: #"^\s*\d+\. "#, options: .regularExpression)
 
@@ -770,18 +818,10 @@ struct MarkdownEditor: UIViewRepresentable {
             isProgrammaticChange = true
             defer { isProgrammaticChange = false }
 
-            if let um = tv.undoManager {
-                um.beginUndoGrouping()
+            Self.withUndoGroup(in: tv) {
                 tv.textStorage.beginEditing()
-                for change in changes.reversed() {
-                    tv.textStorage.replaceCharacters(in: change.range, with: change.newMarker)
-                }
-                tv.textStorage.endEditing()
-                um.endUndoGrouping()
-            } else {
-                tv.textStorage.beginEditing()
-                for change in changes.reversed() {
-                    tv.textStorage.replaceCharacters(in: change.range, with: change.newMarker)
+                for change in changes.reversed() where NSMaxRange(change.range) <= tv.textStorage.length {
+                    WysiwygActionHandler.replaceRegisteringUndo(in: tv, range: change.range, with: change.newMarker)
                 }
                 tv.textStorage.endEditing()
             }
@@ -801,7 +841,12 @@ struct MarkdownEditor: UIViewRepresentable {
             caretLoc = max(0, min(caretLoc, maxLen))
             tv.selectedRange = NSRange(location: caretLoc, length: 0)
 
-            parent.text = serializeContent(from: tv.attributedText)
+            saveWorkItem?.cancel()
+            serializeToken &+= 1
+            let serialized = serializeContent(from: tv.attributedText)
+            hasUnpublishedTyping = false
+            lastPublishedSerialized = serialized
+            parent.text = serialized
             parent.selectedRange = tv.selectedRange
         }
         
@@ -818,34 +863,46 @@ struct MarkdownEditor: UIViewRepresentable {
                 $0.autocapitalizationType = .none
             }
             alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-            alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in
-                guard let strongSelf = self else { return }
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self, weak textView] _ in
+                guard let strongSelf = self, let textView = textView else { return }
                 var urlString = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if !urlString.isEmpty && !urlString.contains("://") { urlString = "https://" + urlString }
                 guard !urlString.isEmpty, let url = URL(string: urlString), url.scheme != nil else { return }
                 
-                let sel = textView.selectedRange
+                let storageLen = textView.textStorage.length
+                let rawSel = textView.selectedRange
+                let clampedLoc = min(max(0, rawSel.location), storageLen)
+                let clampedLen = min(max(0, rawSel.length), storageLen - clampedLoc)
+                let sel = NSRange(location: clampedLoc, length: clampedLen)
+
                 Self.withUndoGroup(in: textView) {
-                if sel.length == 0 {
-                    let linkText = URLComponents(url: url, resolvingAgainstBaseURL: false)?.host ?? urlString
-                    let insertion = NSMutableAttributedString(string: linkText)
-                    insertion.addAttributes([
-                        .link: url,
-                        .foregroundColor: EditorTheme.linkColor,
-                        .underlineStyle: NSUnderlineStyle.single.rawValue
-                    ], range: NSRange(location: 0, length: insertion.length))
-                    textView.replace(range: NSRange(location: sel.location, length: 0), with: insertion)
-                    textView.selectedRange = NSRange(location: sel.location + insertion.length, length: 0)
-                } else {
-                    textView.textStorage.beginEditing()
-                    textView.textStorage.addAttribute(.link, value: url, range: sel)
-                    textView.textStorage.addAttribute(.foregroundColor, value: EditorTheme.linkColor, range: sel)
-                    textView.textStorage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: sel)
-                    textView.textStorage.endEditing()
-                    textView.selectedRange = sel
-                    strongSelf.serializeAfterAttributeChange(in: textView)
+                    if sel.length == 0 {
+                        let linkText = URLComponents(url: url, resolvingAgainstBaseURL: false)?.host ?? urlString
+                        let font = (textView.typingAttributes[.font] as? UIFont) ?? EditorTheme.baseFont
+                        let insertion = NSAttributedString(string: linkText, attributes: [
+                            .font: font,
+                            .link: url,
+                            .foregroundColor: EditorTheme.linkColor,
+                            .underlineStyle: NSUnderlineStyle.single.rawValue
+                        ])
+                        WysiwygActionHandler.replaceRegisteringUndo(
+                            in: textView,
+                            range: NSRange(location: sel.location, length: 0),
+                            with: insertion
+                        )
+                        let newLoc = min(sel.location + insertion.length, textView.textStorage.length)
+                        textView.selectedRange = NSRange(location: newLoc, length: 0)
+                    } else {
+                        WysiwygActionHandler.registerAttributeUndo(in: textView, range: sel)
+                        textView.textStorage.beginEditing()
+                        textView.textStorage.addAttribute(.link, value: url, range: sel)
+                        textView.textStorage.addAttribute(.foregroundColor, value: EditorTheme.linkColor, range: sel)
+                        textView.textStorage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: sel)
+                        textView.textStorage.endEditing()
+                        textView.selectedRange = sel
+                    }
                 }
-                }
+                strongSelf.serializeAfterAttributeChange(in: textView)
             })
             guard let topVC = currentTopVC() else {
                 return
@@ -857,9 +914,11 @@ struct MarkdownEditor: UIViewRepresentable {
         // MARK: Helpers
         
         fileprivate func serializeAfterAttributeChange(in tv: UITextView) {
+            saveWorkItem?.cancel()
             serializeToken &+= 1
             let serialized = serializeContent(from: tv.attributedText)
             hasPendingUserEdit = true
+            hasUnpublishedTyping = false
             lastPublishedSerialized = serialized
             parent.text = serialized
             parent.selectedRange = tv.selectedRange
@@ -906,6 +965,14 @@ struct MarkdownEditor: UIViewRepresentable {
             }
         }
 
+        func allTrackedPhotoRecordNames() -> Set<String> {
+            var names = lastKnownPhotoRecordNames.union(pendingPhotoDeletions)
+            if let tv = textView {
+                names.formUnion(NotePhotoRefCollector.recordNames(in: tv.attributedText))
+            }
+            return names
+        }
+
         func commitPendingPhotoDeletions() {
             let toDelete = pendingPhotoDeletions
             pendingPhotoDeletions.removeAll()
@@ -917,6 +984,14 @@ struct MarkdownEditor: UIViewRepresentable {
                     try? await CloudKitAssetService.shared.deleteNotePhoto(recordName: rk)
                 }
             }
+        }
+
+        func cancelPendingPhotoDeletions() {
+            pendingPhotoDeletions.removeAll()
+        }
+
+        var hasNonEmptyContent: Bool {
+            (textView?.attributedText.length ?? 0) > 0
         }
 
         func presentNotePhotoPicker() {
@@ -961,7 +1036,7 @@ struct MarkdownEditor: UIViewRepresentable {
             let currentW = CGFloat((meta?[NotePhotoAttachment.dictWidthKey] as? NSNumber)?.doubleValue ?? 280)
 
             final class DismissAnchor {
-                var viewController: UIViewController?
+                weak var viewController: UIViewController?
             }
             let dismissBox = DismissAnchor()
 
@@ -996,19 +1071,19 @@ struct MarkdownEditor: UIViewRepresentable {
             guard let tv = textView, let noteID = parent.noteCloudKitID else { return }
             guard !parent.notePhotosDisabled else { return }
 
-            let uploadImage: UIImage
-            if let data = image.inkSlateJPEGDataFitting(maxBytes: 5 * 1024 * 1024),
-               let normalized = UIImage(data: data) {
-                uploadImage = normalized
-            } else {
-                uploadImage = image
-            }
-
             let attachmentID = UUID()
             let recordName = "NotePhoto-\(attachmentID.uuidString)"
 
-            // Keep the photo on-device first so a CloudKit blip never drops it from the note.
-            NotePhotoDiskCache.save(uploadImage, recordName: recordName)
+            // Encode once (off the main thread) and keep the photo on-device first,
+            // so a CloudKit blip never drops it from the note.
+            guard let prepared = await NotePhotoAttachment.prepareAndSave(image, recordName: recordName) else {
+                ErrorHandlingService.shared.reportOperationFailure(
+                    module: "Notes",
+                    detail: "That photo couldn't be prepared. Try a smaller image."
+                )
+                return
+            }
+            let uploadImage = prepared.image
             NotePhotoCloudHydrator.storeInMemoryCache(uploadImage, recordName: recordName)
 
             let column = NotePhotoAttachment.textColumnWidth(for: tv)
@@ -1017,7 +1092,7 @@ struct MarkdownEditor: UIViewRepresentable {
 
             do {
                 _ = try await CloudKitAssetService.shared.uploadNotePhoto(
-                    uploadImage,
+                    jpegData: prepared.jpegData,
                     noteID: noteID,
                     attachmentID: attachmentID
                 )
@@ -1046,22 +1121,22 @@ struct MarkdownEditor: UIViewRepresentable {
             ps.paragraphSpacing = 10
             insert.addAttribute(.paragraphStyle, value: ps, range: NSRange(location: 0, length: insert.length))
 
-            let replaceRange = tv.selectedRange
+            let trailing = NSAttributedString(string: "\n", attributes: [
+                .font: EditorTheme.baseFont,
+                .foregroundColor: EditorTheme.textColor
+            ])
+            insert.append(trailing)
+
+            let rawRange = tv.selectedRange
+            let storageLen = tv.textStorage.length
+            let safeLoc = min(max(0, rawRange.location), storageLen)
+            let safeLen = min(max(0, rawRange.length), storageLen - safeLoc)
+            let replaceRange = NSRange(location: safeLoc, length: safeLen)
             Self.withUndoGroup(in: tv) {
-                tv.textStorage.replaceCharacters(in: replaceRange, with: insert)
-                let newLoc = replaceRange.location + insert.length
-                let trailing = NSAttributedString(string: "\n", attributes: [
-                    .font: EditorTheme.baseFont,
-                    .foregroundColor: EditorTheme.textColor
-                ])
-                tv.textStorage.replaceCharacters(in: NSRange(location: newLoc, length: 0), with: trailing)
+                WysiwygActionHandler.replaceRegisteringUndo(in: tv, range: replaceRange, with: insert)
             }
-            tv.selectedRange = NSRange(location: replaceRange.location + insert.length + 1, length: 0)
+            tv.selectedRange = NSRange(location: min(replaceRange.location + insert.length, tv.textStorage.length), length: 0)
             refreshKnownPhotoRecordNames(from: tv.attributedText)
-            NotePhotoCloudHydrator.storeInMemoryCache(image, recordName: recordName)
-            Task.detached(priority: .userInitiated) {
-                NotePhotoDiskCache.save(image, recordName: recordName)
-            }
             serializeAfterAttributeChange(in: tv)
             parent.onPhotoIndexChanged?(NotePhotoRefCollector.jsonIndex(for: tv.attributedText))
             scheduleHydrateNotePhotos()
@@ -1069,6 +1144,8 @@ struct MarkdownEditor: UIViewRepresentable {
 
         fileprivate func setTypingMode(_ action: MarkdownAction, enabled: Bool, in tv: UITextView) {
             if enabled { typingModes.insert(action) } else { typingModes.remove(action) }
+            hasExplicitTypingModeOverride = true
+            lastSelectionForModeSync = tv.selectedRange
             applyTypingAttributes(in: tv)
         }
 
@@ -1080,9 +1157,28 @@ struct MarkdownEditor: UIViewRepresentable {
             if attrs[.font] == nil { attrs[.font] = EditorTheme.baseFont }
             if attrs[.foregroundColor] == nil { attrs[.foregroundColor] = EditorTheme.textColor }
 
-            let baseFont = (attrs[.font] as? UIFont) ?? EditorTheme.baseFont
-            let sortedModes = typingModes.map { String($0.rawValue) }.sorted().joined(separator: ",")
-            let cacheKey = "\(baseFont.pointSize)_\(sortedModes)"
+            let currentFont = (attrs[.font] as? UIFont) ?? EditorTheme.baseFont
+            let size = currentFont.pointSize
+            let currentTraits = currentFont.fontDescriptor.symbolicTraits
+            let traitsDict = currentFont.fontDescriptor.object(forKey: .traits) as? [UIFontDescriptor.TraitKey: Any]
+            let rawWeight = (traitsDict?[.weight] as? CGFloat) ?? UIFont.Weight.regular.rawValue
+
+            let wantBold = typingModes.contains(.bold)
+            let wantItalic = typingModes.contains(.italic)
+
+            let effectiveWeight: UIFont.Weight
+            if wantBold {
+                effectiveWeight = .bold
+            } else if currentTraits.contains(.traitBold) || rawWeight >= UIFont.Weight.bold.rawValue {
+                effectiveWeight = .regular
+            } else {
+                effectiveWeight = UIFont.Weight(rawValue: rawWeight)
+            }
+
+            let traitMask = (wantBold ? 1 : 0) | (wantItalic ? 2 : 0)
+            let sizeKey = Int((size * 100).rounded())
+            let weightKey = Int((effectiveWeight.rawValue * 1000).rounded())
+            let cacheKey = "\(sizeKey)_\(weightKey)_\(traitMask)"
             
             if let cachedFont = fontCache[cacheKey] {
                 attrs[.font] = cachedFont
@@ -1091,17 +1187,18 @@ struct MarkdownEditor: UIViewRepresentable {
                     fontCacheOrder.append(cacheKey)
                 }
             } else {
+                let cleanBase = UIFont.systemFont(ofSize: size, weight: effectiveWeight)
                 var traits: UIFontDescriptor.SymbolicTraits = []
-                if typingModes.contains(.bold) { traits.insert(.traitBold) }
-                if typingModes.contains(.italic) { traits.insert(.traitItalic) }
+                if wantBold { traits.insert(.traitBold) }
+                if wantItalic { traits.insert(.traitItalic) }
                 
                 let newFont: UIFont
                 if traits.isEmpty {
-                    newFont = baseFont
-                } else if let descriptor = baseFont.fontDescriptor.withSymbolicTraits(traits) {
-                    newFont = UIFont(descriptor: descriptor, size: baseFont.pointSize)
-                    } else {
-                        newFont = baseFont
+                    newFont = cleanBase
+                } else if let descriptor = cleanBase.fontDescriptor.withSymbolicTraits(traits) {
+                    newFont = UIFont(descriptor: descriptor, size: size)
+                } else {
+                    newFont = cleanBase
                 }
                 if fontCache.count >= 50 {
                     let evictCount = max(1, fontCache.count - 49)
@@ -1140,6 +1237,9 @@ struct MarkdownEditor: UIViewRepresentable {
         fileprivate func setTypingModesFromAttributes(_ attrs: [NSAttributedString.Key: Any], in tv: UITextView) {
             var newModes = Set<MarkdownAction>()
             if let f = (attrs[.font] as? UIFont) {
+                var ta = tv.typingAttributes
+                ta[.font] = f
+                tv.typingAttributes = ta
                 let traits = f.fontDescriptor.symbolicTraits
                 if traits.contains(.traitBold) { newModes.insert(.bold) }
                 if traits.contains(.traitItalic) { newModes.insert(.italic) }
@@ -1187,14 +1287,9 @@ enum EditorStyleState {
         var set = typingModes
         
         let attrs: [NSAttributedString.Key: Any] = {
-            if attributedText.length == 0 {
+            if attributedText.length == 0 || selectedRange.length == 0 {
                 return typingAttributes
             }
-            
-            if selectedRange.length == 0, selectedRange.location >= attributedText.length {
-                return typingAttributes
-            }
-            
             let idx = max(0, min(selectedRange.location, attributedText.length - 1))
             return attributedText.attributes(at: idx, effectiveRange: nil)
         }()
@@ -1207,7 +1302,17 @@ enum EditorStyleState {
         if (attrs[.underlineStyle] as? Int) == NSUnderlineStyle.single.rawValue { set.insert(.underline) } else { set.remove(.underline) }
         if (attrs[.strikethroughStyle] as? Int) == NSUnderlineStyle.single.rawValue { set.insert(.strikethrough) } else { set.remove(.strikethrough) }
 
-        if let p = attrs[.paragraphStyle] as? NSParagraphStyle {
+        let paragraphStyle: NSParagraphStyle? = {
+            if let p = attrs[.paragraphStyle] as? NSParagraphStyle { return p }
+            guard attributedText.length > 0 else { return nil }
+            let rawIdx = (selectedRange.length == 0 && selectedRange.location > 0)
+                ? selectedRange.location - 1
+                : selectedRange.location
+            let idx = max(0, min(rawIdx, attributedText.length - 1))
+            return attributedText.attribute(.paragraphStyle, at: idx, effectiveRange: nil) as? NSParagraphStyle
+        }()
+
+        if let p = paragraphStyle {
             switch p.alignment {
             case .center:
                 set.insert(.alignCenter)
@@ -1323,6 +1428,8 @@ final class EditorTextView: UITextView {
             var urlString = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !urlString.isEmpty && !urlString.contains("://") { urlString = "https://" + urlString }
             guard !urlString.isEmpty, let newURL = URL(string: urlString), newURL.scheme != nil else { return }
+            guard r.location >= 0, r.length > 0, NSMaxRange(r) <= strongSelf.textStorage.length else { return }
+            WysiwygActionHandler.registerAttributeUndo(in: strongSelf, range: r)
             strongSelf.textStorage.beginEditing()
             strongSelf.textStorage.addAttribute(.link, value: newURL, range: r)
             strongSelf.textStorage.endEditing()
@@ -1332,7 +1439,8 @@ final class EditorTextView: UITextView {
     }
 
     @objc func removeLink() {
-        guard let r = currentLinkRange() else { return }
+        guard let r = currentLinkRange(), r.location >= 0, r.length > 0, NSMaxRange(r) <= textStorage.length else { return }
+        WysiwygActionHandler.registerAttributeUndo(in: self, range: r)
         textStorage.beginEditing()
         textStorage.removeAttribute(.link, range: r)
         textStorage.removeAttribute(.underlineStyle, range: r)
@@ -1379,77 +1487,6 @@ final class EditorTextView: UITextView {
     func currentLineString() -> String {
         let ns = attributedText.string as NSString
         return ns.substring(with: currentLineRange())
-    }
-}
-
-// MARK: - Word-style multi-level list (•/◦/▪, 1., a), 1) …)
-
-enum WordListLineKind {
-    private static let indentU = 4
-    static func listLevel(leading: String) -> Int { leading.count / indentU }
-    static func leadingPrefix(_ line: String) -> String { String(line.prefix(while: { $0 == " " })) }
-    static func detectBullet(in line: String, _ r: NSRange) -> NSRange? {
-        let m = (line as NSString).range(of: "^\\s*[•◦▪] ", options: .regularExpression, range: r)
-        return m.location != NSNotFound ? m : nil
-    }
-    static func detectNumbered(in line: String, _ r: NSRange) -> NSRange? {
-        let n = line as NSString
-        if n.range(of: "^\\s*\\d+\\. ", options: .regularExpression, range: r).location != NSNotFound { return r }
-        if n.range(of: "^\\s*[a-z]\\) ", options: .regularExpression, range: r).location != NSNotFound { return r }
-        if n.range(of: "^\\s*\\d+\\) ", options: .regularExpression, range: r).location != NSNotFound { return r }
-        return nil
-    }
-    static func bulletMark(forLevel l: Int) -> String {
-        if l <= 0 { return "• " }
-        if l == 1 { return "◦ " }
-        return "▪ "
-    }
-    static func nextTopLevelDecimal(before lineIndex: Int, lines: [String]) -> Int {
-        let upper = min(lineIndex - 1, lines.count - 1)
-        guard upper >= 0 else { return 1 }
-        for i in stride(from: upper, through: 0, by: -1) {
-            let raw = lines[i]
-            if raw.first == " " { continue }
-            if let r = raw.range(of: "^\\d+\\. ", options: .regularExpression) {
-                if let n = Int(String(raw[r].dropLast(2))) { return n + 1 }
-            }
-        }
-        return 1
-    }
-    static func relevelLineAfterIndent(_ line: String) -> String? {
-        let sp = leadingPrefix(line)
-        let L = listLevel(leading: sp)
-        if L == 0 { return nil }
-        let c = String(line.dropFirst(sp.count))
-        if let r = c.range(of: "^\\d+\\. ", options: .regularExpression) {
-            if L == 1, Int(String(c[r].dropLast(2))) != nil { return sp + "a) " + String(c[r.upperBound...]) }
-            if L >= 2, Int(String(c[r].dropLast(2))) != nil { return sp + "1) " + String(c[r.upperBound...]) }
-        }
-        if L >= 2, let r = c.range(of: "^[a-z]\\) ", options: .regularExpression) { return sp + "1) " + String(c[r.upperBound...]) }
-        if L == 1, c.hasPrefix("• ") { return sp + "◦ " + String(c.dropFirst(2)) }
-        if L == 1, c.hasPrefix("◦ ") { return sp + "▪ " + String(c.dropFirst(2)) }
-        if L >= 2, c.hasPrefix("• ") { return sp + "▪ " + String(c.dropFirst(2)) }
-        if L >= 2, c.hasPrefix("◦ ") { return sp + "▪ " + String(c.dropFirst(2)) }
-        return nil
-    }
-    static func relevelLineAfterOutdent(_ line: String, allLines: [String], myIndex: Int) -> String? {
-        let sp = leadingPrefix(line)
-        let c = String(line.dropFirst(sp.count))
-        if sp.isEmpty, let r = c.range(of: "^[a-z]\\) ", options: .regularExpression) {
-            return "\(nextTopLevelDecimal(before: myIndex, lines: allLines)). " + String(c[r.upperBound...]) }
-        if !sp.isEmpty, let r = c.range(of: "^[a-z]\\) ", options: .regularExpression) {
-            let n = nextTopLevelDecimal(before: myIndex, lines: allLines)
-            if sp.isEmpty { return "\(n). " + String(c[r.upperBound...]) }
-            return sp + "\(n). " + String(c[r.upperBound...]) }
-        if !sp.isEmpty, let r = c.range(of: "^\\d+\\) ", options: .regularExpression) {
-            if sp.isEmpty {
-                let n = nextTopLevelDecimal(before: myIndex, lines: allLines)
-                return "\(n). " + String(c[r.upperBound...]) }
-            return sp + "a) " + String(c[r.upperBound...]) }
-        if sp.isEmpty, c.hasPrefix("◦ ") { return "• " + String(c.dropFirst(2)) }
-        if !sp.isEmpty, c.hasPrefix("◦ ") { return sp + "• " + String(c.dropFirst(2)) }
-        if !sp.isEmpty, c.hasPrefix("▪ ") { return sp + "◦ " + String(c.dropFirst(2)) }
-        return nil
     }
 }
 
@@ -1507,6 +1544,69 @@ class WysiwygActionHandler {
         }
     }
     
+    static func registerAttributeUndo(in tv: UITextView, range: NSRange) {
+        let before = snapshotAttributes(in: tv.textStorage, range: range)
+        if let um = tv.undoManager, !before.isEmpty {
+            let sel = tv.selectedRange
+            um.registerUndo(withTarget: tv) { textView in
+                applySnapshot(before, to: textView, restoringSelection: sel)
+            }
+        }
+    }
+
+    // MARK: Undo-aware text replacement
+    // Direct NSTextStorage edits are invisible to UITextView's undo manager, so list toggles, indent,
+    // and Return-on-empty-item/Backspace-at-marker could not be undone (and undo of earlier
+    // typing then applied to shifted text). These helpers perform the same edit and register the inverse.
+
+    static func replaceRegisteringUndo(in tv: UITextView, range: NSRange, with string: String) {
+        let storage = tv.textStorage
+        guard range.location >= 0, NSMaxRange(range) <= storage.length else { return }
+        let old = storage.attributedSubstring(from: range)
+        let selectionBefore = tv.selectedRange
+        storage.beginEditing()
+        storage.replaceCharacters(in: range, with: string)
+        storage.endEditing()
+        let newRange = NSRange(location: range.location, length: (string as NSString).length)
+        tv.undoManager?.registerUndo(withTarget: tv) { tv in
+            restoreRegisteringUndo(in: tv, range: newRange, with: old, selection: selectionBefore)
+        }
+    }
+
+    static func replaceRegisteringUndo(in tv: UITextView, range: NSRange, with attributed: NSAttributedString) {
+        let storage = tv.textStorage
+        guard range.location >= 0, NSMaxRange(range) <= storage.length else { return }
+        let old = storage.attributedSubstring(from: range)
+        let selectionBefore = tv.selectedRange
+        storage.beginEditing()
+        storage.replaceCharacters(in: range, with: attributed)
+        storage.endEditing()
+        let newRange = NSRange(location: range.location, length: attributed.length)
+        tv.undoManager?.registerUndo(withTarget: tv) { tv in
+            restoreRegisteringUndo(in: tv, range: newRange, with: old, selection: selectionBefore)
+        }
+    }
+
+    private static func restoreRegisteringUndo(
+        in tv: UITextView, range: NSRange, with attributed: NSAttributedString, selection: NSRange
+    ) {
+        let storage = tv.textStorage
+        guard range.location >= 0, NSMaxRange(range) <= storage.length else { return }
+        let current = storage.attributedSubstring(from: range)
+        let selectionNow = tv.selectedRange
+        storage.beginEditing()
+        storage.replaceCharacters(in: range, with: attributed)
+        storage.endEditing()
+        let restoredRange = NSRange(location: range.location, length: attributed.length)
+        // Registering while undoing records the redo; while redoing, it records the undo again.
+        tv.undoManager?.registerUndo(withTarget: tv) { tv in
+            restoreRegisteringUndo(in: tv, range: restoredRange, with: current, selection: selectionNow)
+        }
+        let len = storage.length
+        let loc = min(max(0, selection.location), len)
+        tv.selectedRange = NSRange(location: loc, length: min(selection.length, len - loc))
+    }
+
     static func handleReturn(in textView: EditorTextView) -> Bool {
         let lineR = textView.currentLineRange()
         let ns = textView.attributedText.string as NSString
@@ -1515,13 +1615,25 @@ class WysiwygActionHandler {
         let lead = WordListLineKind.leadingPrefix(line)
         let L = WordListLineKind.listLevel(leading: lead)
         let cAfter = String(line.dropFirst(lead.count))
+        // Caret at the line start or inside the list marker: let the normal newline happen. Inserting
+        // "\n" + a fresh marker there produced a doubled marker ("• • item") on the pushed-down line.
+        let caret = textView.selectedRange
+        if caret.length == 0,
+           let markerMatch = (line as NSString).range(
+               of: #"^\s*([•◦▪] |\d+\. |\d+\) |[a-z]\) )"#, options: .regularExpression
+           ) as NSRange?,
+           markerMatch.location != NSNotFound,
+           caret.location - lineR.location < NSMaxRange(markerMatch) {
+            return false
+        }
         let lineIndex = (allText as NSString).substring(to: min(lineR.location, (allText as NSString).length))
             .filter { $0 == "\n" }.count
         let docLines = (allText as NSString).components(separatedBy: "\n")
         func clearEmptyListLine() {
-            textView.textStorage.beginEditing()
-            textView.textStorage.replaceCharacters(in: lineR, with: "")
-            textView.textStorage.endEditing()
+            // Remove only the list marker; keep the line break so the (now plain) empty line stays
+            // and following paragraphs don't move up.
+            let contentLength = line.hasSuffix("\n") ? lineR.length - 1 : lineR.length
+            replaceRegisteringUndo(in: textView, range: NSRange(location: lineR.location, length: contentLength), with: "")
             textView.selectedRange = NSRange(location: lineR.location, length: 0)
         }
         if (line as NSString).range(of: "^\\s*[•◦▪] ", options: .regularExpression).location != NSNotFound,
@@ -1661,21 +1773,24 @@ class WysiwygActionHandler {
     }
     
     private static func applyAlignmentToCurrentLine(_ alignment: NSTextAlignment, tv: UITextView) {
-        let lineR = (tv as? EditorTextView)?.currentLineRange() ?? tv.selectedRange
-        let ns = tv.textStorage.string as NSString
-        let para = ns.paragraphRange(for: lineR)
-        let before = snapshotAttributes(in: tv.textStorage, range: para)
-        if let um = tv.undoManager, !before.isEmpty {
-            let sel = tv.selectedRange
-            um.registerUndo(withTarget: tv) { textView in
-                applySnapshot(before, to: textView, restoringSelection: sel)
-            }
-        }
-        
         let storage = tv.textStorage
-        storage.beginEditing()
-        setTextAlignment(alignment, in: storage, range: para)
-        storage.endEditing()
+        let ns = storage.string as NSString
+        let rawLineR = (tv as? EditorTextView)?.currentLineRange() ?? tv.selectedRange
+        let clampedLoc = min(max(0, rawLineR.location), ns.length)
+        let clampedLen = min(max(0, rawLineR.length), ns.length - clampedLoc)
+        let para = ns.paragraphRange(for: NSRange(location: clampedLoc, length: clampedLen))
+        if para.length > 0, para.location < storage.length {
+            let before = snapshotAttributes(in: storage, range: para)
+            if let um = tv.undoManager, !before.isEmpty {
+                let sel = tv.selectedRange
+                um.registerUndo(withTarget: tv) { textView in
+                    applySnapshot(before, to: textView, restoringSelection: sel)
+                }
+            }
+            storage.beginEditing()
+            setTextAlignment(alignment, in: storage, range: para)
+            storage.endEditing()
+        }
         setCaretAlignment(alignment, in: tv)
     }
     
@@ -1767,6 +1882,7 @@ class WysiwygActionHandler {
     private static func setTextAlignmentForAllLinesCovered(
         m: NSMutableAttributedString, fullSelectedRange: NSRange, alignment: NSTextAlignment
     ) {
+        guard m.length > 0 else { return }
         let ns = m.string as NSString
         let lrs = lineRangesCoveredBySelection(ns, fullSelectedRange)
         var seen = Set<String>()
@@ -1783,6 +1899,7 @@ class WysiwygActionHandler {
     private static func setTextAlignmentForAllLinesCovered(
         storage: NSTextStorage, fullSelectedRange: NSRange, alignment: NSTextAlignment
     ) {
+        guard storage.length > 0 else { return }
         let ns = storage.string as NSString
         let lrs = lineRangesCoveredBySelection(ns, fullSelectedRange)
         var seen = Set<String>()
@@ -1847,86 +1964,14 @@ class WysiwygActionHandler {
         let lrs = lineRangesCoveredBySelection(full, sel)
         guard !lrs.isEmpty else { return }
 
-        if lrs.count > 1, storage.length > 0 {
-            let checkLines = lrs.filter { $0.length > 0 && $0.location < storage.length }
-            let turnToBody = !checkLines.isEmpty && checkLines.allSatisfy { isSameHeadingLine(m: storage, lineR: $0, as: action) }
+        let nonEmptyLines = lrs.filter { $0.length > 0 && $0.location < storage.length }
 
-            storage.beginEditing()
-            for lr in lrs {
-                if lr.length == 0, lr.location >= storage.length { continue }
-                if lr.length == 0 { continue }
-                if turnToBody {
-                    var align: NSTextAlignment = .natural
-                    if storage.length > 0, lr.location < storage.length,
-                       let p = storage.attribute(.paragraphStyle, at: lr.location, effectiveRange: nil) as? NSParagraphStyle {
-                        align = p.alignment
-                    }
-                    storage.addAttributes([
-                        .font: EditorTheme.baseFont,
-                        .foregroundColor: EditorTheme.textColor,
-                        .paragraphStyle: bodyParagraphStyle(preservingAlignment: align)
-                    ], range: lr)
-                } else {
-                    let at = min(lr.location, max(0, storage.length - 1))
-                    let existingAttrs = storage.attributes(at: at, effectiveRange: nil)
-                    var merged = existingAttrs
-                    merged[.font] = UIFont.systemFont(ofSize: spec.size, weight: spec.weight)
-                    merged[.foregroundColor] = (existingAttrs[.foregroundColor] as? UIColor) ?? EditorTheme.textColor
-                    let existingStyle = existingAttrs[.paragraphStyle] as? NSParagraphStyle
-                    let style = (existingStyle?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
-                    style.lineSpacing = headerLineSpacing
-                    style.paragraphSpacingBefore = headerParagraphBefore
-                    style.paragraphSpacing = headerParagraphAfter
-                    merged[.paragraphStyle] = style
-                    storage.addAttributes(merged, range: lr)
-                }
-            }
-            storage.endEditing()
-
-            var ta = tv.typingAttributes
-            if turnToBody {
-                ta[.font] = EditorTheme.baseFont
-                ta[.paragraphStyle] = bodyParagraphStyle(preservingAlignment: (ta[.paragraphStyle] as? NSParagraphStyle)?.alignment ?? .natural)
-            } else {
-                ta[.font] = UIFont.systemFont(ofSize: spec.size, weight: spec.weight)
-            }
-            tv.typingAttributes = ta
-
-            if let br = blockRangeForLineRanges(lrs), br.location + br.length <= storage.length {
-                tv.selectedRange = NSRange(location: br.location, length: br.length)
-            } else {
-                tv.selectedRange = NSRange(location: sel.location, length: sel.length)
-            }
-            return
-        }
-
-        let lineR = lrs[0]
-
-        if storage.length > 0, lineR.length > 0, lineR.location < storage.length, isSameHeadingLine(m: storage, lineR: lineR, as: action) {
-            var align: NSTextAlignment = .natural
-            if let p = storage.attribute(.paragraphStyle, at: lineR.location, effectiveRange: nil) as? NSParagraphStyle {
-                align = p.alignment
-            }
-            storage.beginEditing()
-            storage.addAttributes([
-                .font: EditorTheme.baseFont,
-                .foregroundColor: EditorTheme.textColor,
-                .paragraphStyle: bodyParagraphStyle(preservingAlignment: align)
-            ], range: lineR)
-            storage.endEditing()
-
-            var ta = tv.typingAttributes
-            ta[.font] = EditorTheme.baseFont
-            ta[.paragraphStyle] = bodyParagraphStyle(preservingAlignment: align)
-            tv.typingAttributes = ta
-            tv.selectedRange = NSRange(location: lineR.location, length: 0)
-            return
-        }
-
-        guard storage.length > 0, lineR.length > 0, lineR.location < storage.length else {
+        // Empty document or trailing newline with no characters on the line: update typingAttributes only.
+        guard storage.length > 0, !nonEmptyLines.isEmpty else {
             var attrs = tv.typingAttributes
             attrs[.font] = UIFont.systemFont(ofSize: spec.size, weight: spec.weight)
-            let style = NSMutableParagraphStyle()
+            let existingStyle = attrs[.paragraphStyle] as? NSParagraphStyle
+            let style = (existingStyle?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
             style.lineSpacing = headerLineSpacing
             style.paragraphSpacingBefore = headerParagraphBefore
             style.paragraphSpacing = headerParagraphAfter
@@ -1935,26 +1980,68 @@ class WysiwygActionHandler {
             return
         }
 
-        let existingAttrs = storage.attributes(at: lineR.location, effectiveRange: nil)
-        var merged = existingAttrs
-        merged[.font] = UIFont.systemFont(ofSize: spec.size, weight: spec.weight)
-        merged[.foregroundColor] = (existingAttrs[.foregroundColor] as? UIColor) ?? EditorTheme.textColor
+        if let br = blockRangeForLineRanges(nonEmptyLines), br.length > 0 {
+            registerAttributeUndo(in: tv, range: br)
+        }
 
-        let existingStyle = existingAttrs[.paragraphStyle] as? NSParagraphStyle
-        let style = (existingStyle?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
-        style.lineSpacing = headerLineSpacing
-        style.paragraphSpacingBefore = headerParagraphBefore
-        style.paragraphSpacing = headerParagraphAfter
-        merged[.paragraphStyle] = style
+        let turnToBody = nonEmptyLines.allSatisfy { isSameHeadingLine(m: storage, lineR: $0, as: action) }
+        let headingFont = UIFont.systemFont(ofSize: spec.size, weight: spec.weight)
 
         storage.beginEditing()
-        storage.addAttributes(merged, range: lineR)
+        for lr in nonEmptyLines {
+            guard lr.length > 0, lr.location < storage.length else { continue }
+            let safeRange = NSRange(location: lr.location, length: min(lr.length, storage.length - lr.location))
+            let existingStyle = storage.attribute(.paragraphStyle, at: safeRange.location, effectiveRange: nil) as? NSParagraphStyle
+            if turnToBody {
+                let align = existingStyle?.alignment ?? .natural
+                storage.addAttributes([
+                    .font: EditorTheme.baseFont,
+                    .paragraphStyle: bodyParagraphStyle(preservingAlignment: align)
+                ], range: safeRange)
+            } else {
+                let style = (existingStyle?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                style.lineSpacing = headerLineSpacing
+                style.paragraphSpacingBefore = headerParagraphBefore
+                style.paragraphSpacing = headerParagraphAfter
+                // Only update .font and .paragraphStyle so per-run links, photos, colors, and inline styles survive.
+                storage.addAttributes([
+                    .font: headingFont,
+                    .paragraphStyle: style
+                ], range: safeRange)
+            }
+            storage.enumerateAttributes(in: safeRange, options: []) { attrs, runRange, _ in
+                if attrs[.foregroundColor] == nil, attrs[.link] == nil {
+                    storage.addAttribute(.foregroundColor, value: EditorTheme.textColor, range: runRange)
+                }
+            }
+        }
         storage.endEditing()
 
-        if sel.length > 0, let br = blockRangeForLineRanges(lrs), br.location + br.length <= storage.length {
-            tv.selectedRange = NSRange(location: br.location, length: br.length)
+        var ta = tv.typingAttributes
+        let existingAlign = (ta[.paragraphStyle] as? NSParagraphStyle)?.alignment ?? .natural
+        if turnToBody {
+            ta[.font] = EditorTheme.baseFont
+            ta[.paragraphStyle] = bodyParagraphStyle(preservingAlignment: existingAlign)
         } else {
-            tv.selectedRange = NSRange(location: lineR.location, length: 0)
+            ta[.font] = headingFont
+            let style = (ta[.paragraphStyle] as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
+            style.lineSpacing = headerLineSpacing
+            style.paragraphSpacingBefore = headerParagraphBefore
+            style.paragraphSpacing = headerParagraphAfter
+            ta[.paragraphStyle] = style
+        }
+        tv.typingAttributes = ta
+
+        if lrs.count > 1 || sel.length > 0 {
+            if let br = blockRangeForLineRanges(lrs), br.location + br.length <= storage.length {
+                tv.selectedRange = NSRange(location: br.location, length: br.length)
+            } else {
+                let clampedLoc = min(sel.location, storage.length)
+                let clampedLen = min(sel.length, storage.length - clampedLoc)
+                tv.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+            }
+        } else {
+            tv.selectedRange = NSRange(location: min(lrs[0].location, storage.length), length: 0)
         }
     }
 
@@ -2040,6 +2127,61 @@ class WysiwygActionHandler {
         return cursorInLine + (nLen - oLen)
     }
 
+    /// Computes per-line prefix edits (without touching trailing newlines or line bodies) and applies
+    /// them in reverse order with Undo support so inline formatting and photos are preserved.
+    private static func applyLinePrefixEdits(
+        in tv: UITextView,
+        lineRanges lrs: [NSRange],
+        oldLines: [String],
+        newLines: [String]
+    ) -> (changed: Bool, totalDelta: Int) {
+        let storage = tv.textStorage
+        var edits: [(range: NSRange, text: String)] = []
+        var totalDelta = 0
+        for (lr, pair) in zip(lrs, zip(oldLines, newLines)) {
+            let (oldLine, newLine) = pair
+            if newLine == oldLine { continue }
+            let o = Array(oldLine.utf16)
+            let n = Array(newLine.utf16)
+            var suffix = 0
+            while suffix < min(o.count, n.count), o[o.count - 1 - suffix] == n[n.count - 1 - suffix] {
+                suffix += 1
+            }
+            let oldHeadLen = o.count - suffix
+            let newHead = String(decoding: n[0..<(n.count - suffix)], as: UTF16.self)
+            edits.append((NSRange(location: lr.location, length: oldHeadLen), newHead))
+            totalDelta += n.count - o.count
+        }
+        guard !edits.isEmpty else { return (false, 0) }
+
+        storage.beginEditing()
+        for edit in edits.reversed() where NSMaxRange(edit.range) <= storage.length {
+            if edit.text.isEmpty {
+                replaceRegisteringUndo(in: tv, range: edit.range, with: "")
+            } else {
+                var prefixAttrs: [NSAttributedString.Key: Any] = [
+                    .font: EditorTheme.baseFont,
+                    .foregroundColor: EditorTheme.textColor
+                ]
+                let sampleAttrs: [NSAttributedString.Key: Any]
+                if edit.range.location < storage.length {
+                    sampleAttrs = storage.attributes(at: edit.range.location, effectiveRange: nil)
+                } else {
+                    sampleAttrs = tv.typingAttributes
+                }
+                if let font = sampleAttrs[.font] as? UIFont { prefixAttrs[.font] = font }
+                if let ps = sampleAttrs[.paragraphStyle] as? NSParagraphStyle { prefixAttrs[.paragraphStyle] = ps }
+                if sampleAttrs[.link] == nil, let color = sampleAttrs[.foregroundColor] as? UIColor {
+                    prefixAttrs[.foregroundColor] = color
+                }
+                let attrPrefix = NSAttributedString(string: edit.text, attributes: prefixAttrs)
+                replaceRegisteringUndo(in: tv, range: edit.range, with: attrPrefix)
+            }
+        }
+        storage.endEditing()
+        return (true, totalDelta)
+    }
+
     private static func applyListAction(_ action: MarkdownAction, tv: UITextView) {
         let range = tv.selectedRange
         let storage = tv.textStorage
@@ -2047,68 +2189,61 @@ class WysiwygActionHandler {
         let lrs = lineRangesCoveredBySelection(full, range)
         guard !lrs.isEmpty else { return }
 
-        storage.beginEditing()
-        defer { storage.endEditing() }
-        
-        if lrs.count > 1, let br = blockRangeForLineRanges(lrs) {
-            let oldBlock = full.substring(with: br) as String
-            let raw = stringLinesFromBlock(full, lrs)
-            var newLines = raw.map { transformListLine($0, action: action) }
-            
-            if action == .numberedList {
-                let fullText = storage.string as NSString
-                let docLines = fullText.components(separatedBy: "\n")
-                let startLineIdx = fullText.substring(to: min(br.location, fullText.length)).filter { $0 == "\n" }.count
-                
-                var nextNumberByIndent: [String: Int] = [
-                    "": WordListLineKind.nextTopLevelDecimal(before: startLineIdx, lines: docLines)
-                ]
-                
-                func renumberDecimalLineIfNeeded(_ line: String) -> String {
-                    let indent = leadingSpacePrefix(line)
-                    let afterIndent = String(line.dropFirst(indent.count))
-                    let nsAfter = afterIndent as NSString
-                    let decRange = nsAfter.range(of: #"^\d+\. "#, options: .regularExpression)
-                    guard decRange.location != NSNotFound else { return line }
-                    
-                    let current = nextNumberByIndent[indent] ?? 1
-                    nextNumberByIndent[indent] = current + 1
-                    let rest = nsAfter.substring(from: decRange.location + decRange.length)
-                    return indent + "\(current). " + rest
-                }
-                
-                newLines = newLines.map(renumberDecimalLineIfNeeded)
+        let rawLines = stringLinesFromBlock(full, lrs)
+        var newLines = rawLines.map { transformListLine($0, action: action) }
+
+        if lrs.count > 1, action == .numberedList, let br = blockRangeForLineRanges(lrs) {
+            let docLines = full.components(separatedBy: "\n")
+            let startLineIdx = full.substring(to: min(br.location, full.length)).filter { $0 == "\n" }.count
+            var nextNumberByIndent: [String: Int] = [
+                "": WordListLineKind.nextTopLevelDecimal(before: startLineIdx, lines: docLines)
+            ]
+            func renumberDecimalLineIfNeeded(_ line: String) -> String {
+                let indent = leadingSpacePrefix(line)
+                let afterIndent = String(line.dropFirst(indent.count))
+                let nsAfter = afterIndent as NSString
+                let decRange = nsAfter.range(of: #"^\d+\. "#, options: .regularExpression)
+                guard decRange.location != NSNotFound else { return line }
+                let current = nextNumberByIndent[indent] ?? 1
+                nextNumberByIndent[indent] = current + 1
+                let rest = nsAfter.substring(from: decRange.location + decRange.length)
+                return indent + "\(current). " + rest
             }
-            let newBlock = newLines.joined(separator: "\n")
-            guard newBlock != oldBlock else { return }
-            storage.replaceCharacters(in: br, with: newBlock)
-            let newLen = (newBlock as NSString).length
-            tv.selectedRange = NSRange(location: br.location, length: newLen)
+            newLines = newLines.map(renumberDecimalLineIfNeeded)
+        }
+
+        let result = applyLinePrefixEdits(in: tv, lineRanges: lrs, oldLines: rawLines, newLines: newLines)
+        guard result.changed else { return }
+
+        if lrs.count > 1, let last = lrs.last {
+            let lastRaw = full.substring(with: last)
+            let lastEnd = NSMaxRange(last) - (lastRaw.hasSuffix("\n") ? 1 : 0)
+            let start = lrs[0].location
+            let len = storage.length
+            let selLoc = min(start, len)
+            let selLen = min(max(0, lastEnd + result.totalDelta - start), len - selLoc)
+            tv.selectedRange = NSRange(location: selLoc, length: selLen)
             return
         }
-        
+
         let lineRange = lrs[0]
         let raw = full.substring(with: lineRange) as String
         let hadTrailingNewline = raw.hasSuffix("\n")
-        let line = hadTrailingNewline ? String(raw.dropLast()) : raw
+        let line = rawLines[0]
+        let newCore = newLines[0]
         var cursorInLine = max(0, range.location - lineRange.location)
         cursorInLine = min(cursorInLine, (line as NSString).length)
         if hadTrailingNewline, range.location >= lineRange.location + (line as NSString).length {
             cursorInLine = (line as NSString).length
         }
-        let newCore = transformListLine(line, action: action)
-        guard newCore != line else { return }
-        let newStored = newCore + (hadTrailingNewline ? "\n" : "")
         let pOld = listMarkerPrefixUTF16Length(line) ?? 0
         let pNew = listMarkerPrefixUTF16Length(newCore) ?? 0
-        storage.replaceCharacters(in: lineRange, with: newStored)
         let newCursorInLine = newCursorInLineAfterListEdit(
             oldLine: line, newLine: newCore, cursorInLine: cursorInLine, pOld: pOld, pNew: pNew
         )
         let nCore = (newCore as NSString).length
         let clamped = min(max(0, newCursorInLine), nCore)
-        let off = min(clamped, (newStored as NSString).length)
-        tv.selectedRange = NSRange(location: min(lineRange.location + off, storage.length), length: 0)
+        tv.selectedRange = NSRange(location: min(lineRange.location + clamped, storage.length), length: 0)
     }
 
     // MARK: Indent/Outdent (Word-style: work on any line, not only lists; 4 spaces = one level)
@@ -2120,49 +2255,44 @@ class WysiwygActionHandler {
         let lrs = lineRangesCoveredBySelection(full, range)
         guard !lrs.isEmpty else { return }
         let outdent = (action == .outdent)
-        let str = storage.string
-        let docLines = (str as NSString).components(separatedBy: "\n")
-        
-        storage.beginEditing()
-        defer { storage.endEditing() }
-        
-        if lrs.count > 1, let br = blockRangeForLineRanges(lrs) {
-            let raw = stringLinesFromBlock(full, lrs)
-            let startIdx = (str as NSString).substring(to: br.location).filter { $0 == "\n" }.count
-            let newLines = raw.enumerated().map { (i, line) in
-                indentOrOutdentLineString(
-                    line, outdent: outdent, allDocumentLines: docLines, lineIndex: startIdx + i
-                )
-            }
-            let newBlock = newLines.joined(separator: "\n")
-            if newBlock == full.substring(with: br) { return }
-            storage.replaceCharacters(in: br, with: newBlock)
-            tv.selectedRange = NSRange(location: br.location, length: (newBlock as NSString).length)
+        let docLines = full.components(separatedBy: "\n")
+
+        let rawLines = stringLinesFromBlock(full, lrs)
+        let startIdx = full.substring(to: min(lrs[0].location, full.length)).filter { $0 == "\n" }.count
+        let newLines = rawLines.enumerated().map { (i, line) in
+            indentOrOutdentLineString(
+                line, outdent: outdent, allDocumentLines: docLines, lineIndex: startIdx + i
+            )
+        }
+
+        let result = applyLinePrefixEdits(in: tv, lineRanges: lrs, oldLines: rawLines, newLines: newLines)
+        guard result.changed else { return }
+
+        if lrs.count > 1, let last = lrs.last {
+            let lastRaw = full.substring(with: last)
+            let lastEnd = NSMaxRange(last) - (lastRaw.hasSuffix("\n") ? 1 : 0)
+            let start = lrs[0].location
+            let len = storage.length
+            let selLoc = min(start, len)
+            let selLen = min(max(0, lastEnd + result.totalDelta - start), len - selLoc)
+            tv.selectedRange = NSRange(location: selLoc, length: selLen)
             return
         }
-        
+
         let lineRange = lrs[0]
-        let raw0 = full.substring(with: lineRange) as String
-        let hadTrailing = raw0.hasSuffix("\n")
-        let line = hadTrailing ? String(raw0.dropLast()) : raw0
-        let lineIdx = (str as NSString).substring(to: min(lineRange.location, full.length)).filter { $0 == "\n" }.count
-        let newLine = indentOrOutdentLineString(
-            line, outdent: outdent, allDocumentLines: docLines, lineIndex: lineIdx
-        )
-        if newLine == line { return }
-        let newStored = newLine + (hadTrailing ? "\n" : "")
-        storage.replaceCharacters(in: lineRange, with: newStored)
-        let delta = (newLine as NSString).length - (line as NSString).length
-        tv.selectedRange = NSRange(
-            location: min(max(0, range.location + delta), storage.length), length: 0
-        )
+        let newLoc = min(max(lineRange.location, range.location + result.totalDelta), storage.length)
+        tv.selectedRange = NSRange(location: newLoc, length: 0)
     }
 
     // MARK: Alignment
 
     private static func setTextAlignment(_ alignment: NSTextAlignment, in m: NSMutableAttributedString, range: NSRange) {
+        guard m.length > 0 else { return }
         let ns = m.string as NSString
-        let paraRange = ns.paragraphRange(for: range)
+        let loc = min(max(0, range.location), ns.length)
+        let len = min(max(0, range.length), ns.length - loc)
+        let paraRange = ns.paragraphRange(for: NSRange(location: loc, length: len))
+        guard paraRange.length > 0, paraRange.location < m.length else { return }
         
         let existingStyle = m.attribute(.paragraphStyle, at: paraRange.location, effectiveRange: nil) as? NSParagraphStyle
         let style = (existingStyle?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
@@ -2171,8 +2301,12 @@ class WysiwygActionHandler {
     }
 
     private static func setTextAlignment(_ alignment: NSTextAlignment, in storage: NSTextStorage, range: NSRange) {
+        guard storage.length > 0 else { return }
         let ns = storage.string as NSString
-        let paraRange = ns.paragraphRange(for: range)
+        let loc = min(max(0, range.location), ns.length)
+        let len = min(max(0, range.length), ns.length - loc)
+        let paraRange = ns.paragraphRange(for: NSRange(location: loc, length: len))
+        guard paraRange.length > 0, paraRange.location < storage.length else { return }
         
         let existingStyle = storage.attribute(.paragraphStyle, at: paraRange.location, effectiveRange: nil) as? NSParagraphStyle
         let style = (existingStyle?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
@@ -2282,9 +2416,27 @@ class WysiwygActionHandler {
     }
 
 
+    /// "Clear formatting" must not strip inline photos (attachment + photo ref) or links;
+    /// removing those attributes would silently delete the photo from the note.
+    private static func attributesToPreserveWhenClearing(
+        in text: NSAttributedString, range: NSRange
+    ) -> [(range: NSRange, attrs: [NSAttributedString.Key: Any])] {
+        guard text.length > 0, range.length > 0, range.location < text.length else { return [] }
+        let safe = NSRange(location: range.location, length: min(range.length, text.length - range.location))
+        let keys: [NSAttributedString.Key] = [.attachment, .inkSlateNotePhoto, .link]
+        var runs: [(range: NSRange, attrs: [NSAttributedString.Key: Any])] = []
+        text.enumerateAttributes(in: safe, options: []) { attrs, r, _ in
+            var kept: [NSAttributedString.Key: Any] = [:]
+            for key in keys { if let value = attrs[key] { kept[key] = value } }
+            if !kept.isEmpty { runs.append((r, kept)) }
+        }
+        return runs
+    }
+
     private static func removeAllFormatting(in m: NSMutableAttributedString, range: NSRange) {
         let ns = m.string as NSString
         let paraRange = ns.paragraphRange(for: range)
+        let preserved = attributesToPreserveWhenClearing(in: m, range: paraRange)
         
         m.setAttributes([
             .font: EditorTheme.baseFont,
@@ -2297,11 +2449,13 @@ class WysiwygActionHandler {
         style.paragraphSpacing = 0
         style.alignment = .natural
         m.addAttribute(.paragraphStyle, value: style, range: paraRange)
+        for run in preserved { m.addAttributes(run.attrs, range: run.range) }
     }
     
     private static func removeAllFormatting(in storage: NSTextStorage, range: NSRange) {
         let ns = storage.string as NSString
         let paraRange = ns.paragraphRange(for: range)
+        let preserved = attributesToPreserveWhenClearing(in: storage, range: paraRange)
         
         storage.setAttributes([
             .font: EditorTheme.baseFont,
@@ -2314,6 +2468,7 @@ class WysiwygActionHandler {
         style.paragraphSpacing = 0
         style.alignment = .natural
         storage.addAttribute(.paragraphStyle, value: style, range: paraRange)
+        for run in preserved { storage.addAttributes(run.attrs, range: run.range) }
     }
 
 }

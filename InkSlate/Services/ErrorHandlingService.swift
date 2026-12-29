@@ -128,17 +128,31 @@ class ErrorHandlingService: ObservableObject {
     }
     
     func clearError() {
-        currentError = nil
-        showingError = false
-        pendingRetry = nil
+        let apply = {
+            self.currentError = nil
+            self.showingError = false
+            self.pendingRetry = nil
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
     }
 
     func runPendingRetry() {
-        let work = pendingRetry
-        pendingRetry = nil
-        currentError = nil
-        showingError = false
-        work?()
+        let apply = {
+            let work = self.pendingRetry
+            self.pendingRetry = nil
+            self.currentError = nil
+            self.showingError = false
+            work?()
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
     }
 }
 
@@ -165,6 +179,16 @@ struct ErrorAlertView: View {
                         Text("\(description)\n\n\(suggestion)")
                     } else {
                         Text(description)
+                    }
+                }
+            }
+            .onChange(of: errorService.showingError) { _, isShowing in
+                if !isShowing {
+                    // Defer one runloop turn so a Retry button action runs before external-dismissal cleanup.
+                    DispatchQueue.main.async {
+                        if !errorService.showingError {
+                            errorService.clearError()
+                        }
                     }
                 }
             }

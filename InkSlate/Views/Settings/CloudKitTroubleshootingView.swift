@@ -1,4 +1,5 @@
 import SwiftUI
+import CloudKit
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -241,10 +242,29 @@ struct CloudKitTroubleshootingView: View {
     private func checkCloudKitStatus() {
         isChecking = true
         Task {
-            await PersistenceController.shared.checkCloudKitStatus()
-            await MainActor.run {
-                cloudKitStatus = PersistenceController.shared.syncStatus
-                isChecking = false
+            let hadSyncError = await MainActor.run { PersistenceController.shared.syncStatus == .error }
+            if hadSyncError {
+                let container = CKContainer(identifier: "iCloud.com.lucas.InkSlateNew")
+                let resolvedStatus: CloudKitStatus
+                do {
+                    let accountStatus = try await container.accountStatus()
+                    let mapped = CloudKitStatus.from(accountStatus: accountStatus)
+                    // Preserve an active CloudKit mirroring `.error` instead of masking it as `.available`
+                    // simply because the iCloud account itself is signed in.
+                    resolvedStatus = (mapped == .available) ? .error : mapped
+                } catch {
+                    resolvedStatus = .error
+                }
+                await MainActor.run {
+                    cloudKitStatus = resolvedStatus
+                    isChecking = false
+                }
+            } else {
+                await PersistenceController.shared.checkCloudKitStatus()
+                await MainActor.run {
+                    cloudKitStatus = PersistenceController.shared.syncStatus
+                    isChecking = false
+                }
             }
         }
     }

@@ -175,6 +175,17 @@ struct ProfileCustomizationView: View {
     @State private var tempUserName: String = ""
     @State private var tempUserIcon: String = ""
     @State private var selectedImage: PlatformImage?
+    /// The photo that was already saved when the sheet opened; Save only re-encodes/uploads a photo the user actually picked.
+    @State private var initialPhoto: PlatformImage?
+    @State private var pendingRemoveProfilePhoto = false
+    @State private var stagedHomeBackgroundImage: PlatformImage?
+    @State private var initialHomeBackgroundImage: PlatformImage?
+    @State private var stagedHomeBackgroundScale: Double = 1.0
+    @State private var stagedHomeBackgroundOffsetX: Double = 0
+    @State private var stagedHomeBackgroundOffsetY: Double = 0
+    @State private var pendingRemoveHomeBackground = false
+    @State private var hasEditedHomeBackgroundTransform = false
+    @State private var hasLoadedInitialState = false
     @State private var showingImagePicker = false
     @State private var showingHomeBackgroundPicker = false
     @State private var pendingHomeBackgroundImage: PlatformImage?
@@ -321,7 +332,7 @@ struct ProfileCustomizationView: View {
                             
                             Button(role: .destructive) {
                                 selectedImage = nil
-                                profileService.removeProfileImage()
+                                pendingRemoveProfilePhoto = true
                             } label: {
                                 HStack {
                                     Image(systemName: "trash")
@@ -342,7 +353,7 @@ struct ProfileCustomizationView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .disabled(profileService.userImage == nil && selectedImage == nil)
+                            .disabled(selectedImage == nil)
                         }
 
                         homeBackgroundSection
@@ -371,7 +382,18 @@ struct ProfileCustomizationView: View {
             .inkSlateFormContainer()
         }
         .inkSlateSheet(isPresented: $showingImagePicker) {
-            ProfileImagePicker(selectedImage: $selectedImage, allowsEditing: true)
+            ProfileImagePicker(
+                selectedImage: Binding(
+                    get: { selectedImage },
+                    set: { newValue in
+                        selectedImage = newValue
+                        if newValue != nil {
+                            pendingRemoveProfilePhoto = false
+                        }
+                    }
+                ),
+                allowsEditing: true
+            )
         }
         .inkSlateSheet(isPresented: $showingHomeBackgroundPicker) {
             ProfileImagePicker(
@@ -405,19 +427,27 @@ struct ProfileCustomizationView: View {
                 initialOffset: session.initialOffset
             ) { scale, offset in
                 if session.isNewPick {
-                    profileService.updateHomeBackgroundImage(session.image)
+                    stagedHomeBackgroundImage = session.image
+                    pendingRemoveHomeBackground = false
                 }
-                profileService.updateHomeBackgroundTransform(
-                    scale: scale,
-                    offsetX: offset.width,
-                    offsetY: offset.height
-                )
+                stagedHomeBackgroundScale = scale
+                stagedHomeBackgroundOffsetX = offset.width
+                stagedHomeBackgroundOffsetY = offset.height
+                hasEditedHomeBackgroundTransform = true
             }
         }
         .onAppear {
+            guard !hasLoadedInitialState else { return }
+            hasLoadedInitialState = true
             tempUserName = profileService.userName
             tempUserIcon = profileService.userIcon
             selectedImage = profileService.userImage
+            initialPhoto = profileService.userImage
+            stagedHomeBackgroundImage = profileService.homeBackgroundImage
+            initialHomeBackgroundImage = profileService.homeBackgroundImage
+            stagedHomeBackgroundScale = profileService.homeBackgroundScale
+            stagedHomeBackgroundOffsetX = profileService.homeBackgroundOffsetX
+            stagedHomeBackgroundOffsetY = profileService.homeBackgroundOffsetY
         }
     }
 
@@ -432,12 +462,12 @@ struct ProfileCustomizationView: View {
                 .font(.system(size: 13))
                 .foregroundColor(DesignSystem.Colors.textSecondary)
 
-            if let background = profileService.homeBackgroundImage {
+            if let background = stagedHomeBackgroundImage {
                 HomeBackgroundPreviewCard(
                     image: background,
-                    scale: profileService.homeBackgroundScale,
-                    offsetX: profileService.homeBackgroundOffsetX,
-                    offsetY: profileService.homeBackgroundOffsetY
+                    scale: stagedHomeBackgroundScale,
+                    offsetX: stagedHomeBackgroundOffsetX,
+                    offsetY: stagedHomeBackgroundOffsetY
                 )
             }
 
@@ -449,7 +479,7 @@ struct ProfileCustomizationView: View {
                         .font(.system(size: 16, weight: .medium))
                         .foregroundColor(DesignSystem.Colors.accent)
 
-                    Text(profileService.homeBackgroundImage == nil ? "Choose Background" : "Change Background")
+                    Text(stagedHomeBackgroundImage == nil ? "Choose Background" : "Change Background")
                         .font(DesignSystem.Typography.body)
                         .fontWeight(.medium)
                         .foregroundColor(DesignSystem.Colors.textPrimary)
@@ -468,15 +498,15 @@ struct ProfileCustomizationView: View {
             }
             .buttonStyle(.plain)
 
-            if let background = profileService.homeBackgroundImage {
+            if let background = stagedHomeBackgroundImage {
                 Button {
                     homeBackgroundEditSession = HomeBackgroundEditSession(
                         image: background,
                         isNewPick: false,
-                        initialScale: profileService.homeBackgroundScale,
+                        initialScale: stagedHomeBackgroundScale,
                         initialOffset: CGSize(
-                            width: profileService.homeBackgroundOffsetX,
-                            height: profileService.homeBackgroundOffsetY
+                            width: stagedHomeBackgroundOffsetX,
+                            height: stagedHomeBackgroundOffsetY
                         )
                     )
                 } label: {
@@ -505,7 +535,12 @@ struct ProfileCustomizationView: View {
                 .buttonStyle(.plain)
 
                 Button(role: .destructive) {
-                    profileService.removeHomeBackgroundImage()
+                    stagedHomeBackgroundImage = nil
+                    stagedHomeBackgroundScale = 1.0
+                    stagedHomeBackgroundOffsetX = 0
+                    stagedHomeBackgroundOffsetY = 0
+                    pendingRemoveHomeBackground = true
+                    hasEditedHomeBackgroundTransform = false
                 } label: {
                     HStack {
                         Image(systemName: "trash")
@@ -531,12 +566,31 @@ struct ProfileCustomizationView: View {
     }
     
     private func saveChanges() {
-        if let selectedImage = selectedImage {
+        // Only commit staged photo/background changes on Save so Cancel truly discards edits.
+        if pendingRemoveProfilePhoto && selectedImage == nil {
+            profileService.removeProfileImage()
+        } else if let selectedImage = selectedImage, selectedImage !== initialPhoto {
             profileService.updateProfileImage(selectedImage)
         }
+
+        if pendingRemoveHomeBackground && stagedHomeBackgroundImage == nil {
+            profileService.removeHomeBackgroundImage()
+        } else {
+            if let background = stagedHomeBackgroundImage, background !== initialHomeBackgroundImage {
+                profileService.updateHomeBackgroundImage(background)
+            }
+            if hasEditedHomeBackgroundTransform && stagedHomeBackgroundImage != nil {
+                profileService.updateHomeBackgroundTransform(
+                    scale: stagedHomeBackgroundScale,
+                    offsetX: stagedHomeBackgroundOffsetX,
+                    offsetY: stagedHomeBackgroundOffsetY
+                )
+            }
+        }
         
+        let trimmedName = tempUserName.trimmingCharacters(in: .whitespacesAndNewlines)
         profileService.updateProfile(
-            name: tempUserName.isEmpty ? profileService.userName : tempUserName,
+            name: trimmedName.isEmpty ? profileService.userName : trimmedName,
             icon: tempUserIcon.isEmpty ? profileService.userIcon : tempUserIcon
         )
         dismiss()
@@ -568,7 +622,7 @@ private struct HomeBackgroundPreviewCard: View {
                 .scaledToFill()
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .scaleEffect(scale)
-                .offset(x: offsetX * 0.15, y: offsetY * 0.15)
+                .offset(x: offsetX * proxy.size.width, y: offsetY * proxy.size.height)
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .clipped()
         }
@@ -628,44 +682,50 @@ private struct HomeBackgroundEditorView: View {
                         .padding(.top, DesignSystem.Spacing.md)
                         .padding(.bottom, DesignSystem.Spacing.sm)
 
-                    ZStack {
-                        Color.black.opacity(0.08)
+                    // Offsets are stored as fractions of this frame so the crop looks the same on any screen size.
+                    GeometryReader { geo in
+                        let width = max(geo.size.width, 1)
+                        let height = max(geo.size.height, 1)
+                        ZStack {
+                            Color.black.opacity(0.08)
 
-                        if let displayImage {
-                            Image(platformImage: displayImage)
-                                .resizable()
-                                .scaledToFill()
-                                .scaleEffect(scale)
-                                .offset(offset)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .clipped()
-                        } else {
-                            ProgressView()
+                            if let displayImage {
+                                Image(platformImage: displayImage)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .scaleEffect(scale)
+                                    .offset(x: offset.width * width, y: offset.height * height)
+                                    .frame(width: width, height: height)
+                                    .clipped()
+                            } else {
+                                ProgressView()
+                            }
                         }
+                        .frame(width: width, height: height)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            SimultaneousGesture(
+                                DragGesture()
+                                    .onChanged { value in
+                                        offset = CGSize(
+                                            width: dragStart.width + value.translation.width / width,
+                                            height: dragStart.height + value.translation.height / height
+                                        )
+                                    }
+                                    .onEnded { _ in
+                                        dragStart = offset
+                                    },
+                                MagnificationGesture()
+                                    .onChanged { value in
+                                        scale = min(4, max(1, pinchStart * value))
+                                    }
+                                    .onEnded { _ in
+                                        pinchStart = scale
+                                    }
+                            )
+                        )
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        SimultaneousGesture(
-                            DragGesture()
-                                .onChanged { value in
-                                    offset = CGSize(
-                                        width: dragStart.width + value.translation.width,
-                                        height: dragStart.height + value.translation.height
-                                    )
-                                }
-                                .onEnded { _ in
-                                    dragStart = offset
-                                },
-                            MagnificationGesture()
-                                .onChanged { value in
-                                    scale = min(4, max(1, pinchStart * value))
-                                }
-                                .onEnded { _ in
-                                    pinchStart = scale
-                                }
-                        )
-                    )
                     .clipShape(RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg, style: .continuous))
                     .padding(.horizontal, DesignSystem.Spacing.lg)
 
@@ -731,15 +791,33 @@ private func downsampleHomeBackgroundForEditor(_ image: NSImage) -> NSImage {
     let longest = max(image.size.width, image.size.height)
     guard longest > maxDimension else { return image }
     let scale = maxDimension / longest
-    let target = NSSize(
-        width: max(1, floor(image.size.width * scale)),
-        height: max(1, floor(image.size.height * scale))
-    )
-    let output = NSImage(size: target)
-    output.lockFocus()
-    image.draw(in: NSRect(origin: .zero, size: target), from: .zero, operation: .copy, fraction: 1)
-    output.unlockFocus()
-    return output
+    let targetWidth = max(1, Int(floor(image.size.width * scale)))
+    let targetHeight = max(1, Int(floor(image.size.height * scale)))
+    let targetSize = NSSize(width: targetWidth, height: targetHeight)
+
+    var proposedRect = NSRect(origin: .zero, size: image.size)
+    guard let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
+        return image
+    }
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+    guard let context = CGContext(
+        data: nil,
+        width: targetWidth,
+        height: targetHeight,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        return image
+    }
+    context.interpolationQuality = .high
+    context.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+    guard let resizedCG = context.makeImage() else {
+        return image
+    }
+    return NSImage(cgImage: resizedCG, size: targetSize)
 }
 #endif
 

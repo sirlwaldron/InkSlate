@@ -183,6 +183,9 @@ struct AddSubcategoryView: View {
         if viewContext.inkSlateSave(module: "Budget") {
             dismiss()
         } else {
+            if !subcategory.isDeleted {
+                viewContext.delete(subcategory)
+            }
             errorMessage = "Failed to create subcategory."
             showingError = true
         }
@@ -285,7 +288,9 @@ struct SubcategoryManagementView: View {
         guard let subcategory = subcategoryToDelete else { return }
 
         viewContext.delete(subcategory)
-        _ = viewContext.inkSlateSave(module: "Budget")
+        if !viewContext.inkSlateSave(module: "Budget") {
+            viewContext.rollback()
+        }
 
         subcategoryToDelete = nil
     }

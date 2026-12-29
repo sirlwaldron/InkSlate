@@ -117,6 +117,7 @@ struct OnboardingView: View {
     
     // MARK: - Page Content
     private var pageContent: some View {
+        #if os(iOS)
         TabView(selection: $currentPage) {
             ForEach(Array(pages.enumerated()), id: \.offset) { index, page in
                 pageView(for: page)
@@ -124,12 +125,22 @@ struct OnboardingView: View {
                     .padding(.horizontal, DesignSystem.Spacing.xxl)
             }
         }
-        #if os(iOS)
         .tabViewStyle(.page(indexDisplayMode: .never))
-        #endif
         .opacity(contentOpacity)
         .offset(y: contentOffset)
         .animation(.easeInOut(duration: 0.35), value: currentPage)
+        #else
+        pageView(for: pages[min(max(currentPage, 0), pages.count - 1)])
+            .id(currentPage)
+            .padding(.horizontal, DesignSystem.Spacing.xxl)
+            .transition(.asymmetric(
+                insertion: .move(edge: .trailing).combined(with: .opacity),
+                removal: .move(edge: .leading).combined(with: .opacity)
+            ))
+            .opacity(contentOpacity)
+            .offset(y: contentOffset)
+            .animation(.easeInOut(duration: 0.35), value: currentPage)
+        #endif
     }
     
     private func pageView(for page: OnboardingPage) -> some View {

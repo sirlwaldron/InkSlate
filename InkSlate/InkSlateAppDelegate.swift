@@ -31,12 +31,23 @@ final class InkSlateAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
     }
 
     private static func handleBackgroundCleanup(task: BGProcessingTask) {
+        let lock = NSLock()
+        var completed = false
+        let finishTask: (Bool) -> Void = { success in
+            lock.lock()
+            let shouldComplete = !completed
+            completed = true
+            lock.unlock()
+            guard shouldComplete else { return }
+            task.setTaskCompleted(success: success)
+        }
+
         task.expirationHandler = {
-            task.setTaskCompleted(success: false)
+            finishTask(false)
         }
 
         PersistenceController.shared.performBackgroundMaintenance {
-            task.setTaskCompleted(success: true)
+            finishTask(true)
             DispatchQueue.main.async {
                 InkSlateAppDelegate.scheduleBackgroundCleanup()
             }
@@ -75,11 +86,75 @@ final class InkSlateAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
             return
         }
 
-        let viewContext = PersistenceController.shared.container.viewContext
-        viewContext.performAndWait {
+        // Ensure the persistent container is initialized so NSPersistentCloudKitContainer handles the push.
+        _ = PersistenceController.shared.container
+
+        let lock = NSLock()
+        var completed = false
+        var observer: NSObjectProtocol?
+        var timeoutWorkItem: DispatchWorkItem?
+
+        let finish: (UIBackgroundFetchResult) -> Void = { result in
+            lock.lock()
+            let shouldComplete = !completed
+            completed = true
+            let activeObserver = observer
+            observer = nil
+            let activeTimeout = timeoutWorkItem
+            timeoutWorkItem = nil
+            lock.unlock()
+
+            guard shouldComplete else { return }
+            activeTimeout?.cancel()
+            if let activeObserver {
+                NotificationCenter.default.removeObserver(activeObserver)
+            }
+            DispatchQueue.main.async {
+                completionHandler(result)
+            }
         }
-        DispatchQueue.main.async {
-            completionHandler(.newData)
+
+        let scheduleTimeout: (TimeInterval) -> Void = { delay in
+            lock.lock()
+            guard !completed else {
+                lock.unlock()
+                return
+            }
+            timeoutWorkItem?.cancel()
+            let item = DispatchWorkItem {
+                finish(.newData)
+            }
+            timeoutWorkItem = item
+            lock.unlock()
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+
+        let registeredObserver = NotificationCenter.default.addObserver(
+            forName: NSPersistentCloudKitContainer.eventChangedNotification,
+            object: nil,
+            queue: nil
+        ) { notification in
+            guard let event = notification.userInfo?[NSPersistentCloudKitContainer.eventNotificationUserInfoKey]
+                    as? NSPersistentCloudKitContainer.Event,
+                  event.type == .import else {
+                return
+            }
+            if event.endDate != nil {
+                finish(event.error == nil ? .newData : .failed)
+            } else {
+                // An import just started; extend the grace window so it can finish cleanly.
+                scheduleTimeout(8.0)
+            }
+        }
+
+        lock.lock()
+        if completed {
+            lock.unlock()
+            NotificationCenter.default.removeObserver(registeredObserver)
+        } else {
+            observer = registeredObserver
+            lock.unlock()
+            scheduleTimeout(2.5)
         }
     }
 

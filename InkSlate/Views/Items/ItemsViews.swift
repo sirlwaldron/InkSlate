@@ -38,7 +38,7 @@ private struct HomeScreenBackgroundView: View {
                         .resizable()
                         .scaledToFill()
                         .scaleEffect(scale)
-                        .offset(x: offsetX, y: offsetY)
+                        .offset(x: offsetX * proxy.size.width, y: offsetY * proxy.size.height)
                         .frame(width: proxy.size.width, height: proxy.size.height)
                         .clipped()
 
@@ -85,6 +85,15 @@ struct ModernHomeHeader: View {
             }
         }
         .padding(.top, 40)
+        .onAppear {
+            dailyQuoteService.loadDailyQuote()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PlatformLifecycle.didBecomeActive)) { _ in
+            dailyQuoteService.loadDailyQuote()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            dailyQuoteService.loadDailyQuote()
+        }
         .inkSlateSheet(isPresented: $showingProfileCustomization) {
             ProfileCustomizationView(profileService: profileService)
         }

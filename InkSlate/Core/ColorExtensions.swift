@@ -32,17 +32,36 @@ extension Color {
     }
     
     func toHex() -> String {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+
         #if canImport(UIKit)
-        let components = UIColor(self).cgColor.components
+        let uiColor = UIColor(self)
+        if !uiColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            var white: CGFloat = 0
+            if uiColor.getWhite(&white, alpha: &a) {
+                r = white
+                g = white
+                b = white
+            }
+        }
         #elseif canImport(AppKit)
-        let components = NSColor(self).usingColorSpace(.sRGB)?.cgColor.components
-        #else
-        let components: [CGFloat]? = nil
+        if let srgb = NSColor(self).usingColorSpace(.sRGB) {
+            srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
+        }
         #endif
-        let r = components?[0] ?? 0
-        let g = components?[1] ?? 0
-        let b = components?[2] ?? 0
-        return String(format: "#%02lX%02lX%02lX", lroundf(Float(r * 255)), lroundf(Float(g * 255)), lroundf(Float(b * 255)))
+
+        let clampedR = min(max(r, 0), 1)
+        let clampedG = min(max(g, 0), 1)
+        let clampedB = min(max(b, 0), 1)
+        return String(
+            format: "#%02lX%02lX%02lX",
+            lroundf(Float(clampedR * 255)),
+            lroundf(Float(clampedG * 255)),
+            lroundf(Float(clampedB * 255))
+        )
     }
     
     static var adaptiveSystemBackground: Color {

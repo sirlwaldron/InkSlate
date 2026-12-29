@@ -103,3 +103,7 @@ extension EnvironmentValues {
     }
 }
 
+extension Notification.Name {
+    static let inkSlateMenuConfigurationChanged = Notification.Name("inkSlateMenuConfigurationChanged")
+}
+

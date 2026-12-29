@@ -21,14 +21,25 @@ class ProfileService: ObservableObject {
     private let userNameKey = "profileUserName"
     private let userIconKey = "profileUserIcon"
     private let userImageKey = "profileUserImage"
+    /// Timestamp of the last profile-photo change/removal, kept in both stores so a removal on one
+    /// device wins over a stale copy on another instead of being "restored" from the local cache.
+    private let userImageModifiedKey = "profileUserImageModified"
     private let homeBackgroundScaleKey = "homeBackgroundScale"
-    private let homeBackgroundOffsetXKey = "homeBackgroundOffsetX"
-    private let homeBackgroundOffsetYKey = "homeBackgroundOffsetY"
+    /// Offsets are stored as FRACTIONS of the displayed frame (new keys). The old keys held absolute
+    /// points from the editor's frame, which looked different on every screen size.
+    private let homeBackgroundOffsetXKey = "homeBackgroundRelativeOffsetX"
+    private let homeBackgroundOffsetYKey = "homeBackgroundRelativeOffsetY"
+    private let legacyHomeBackgroundOffsetXKey = "homeBackgroundOffsetX"
+    private let legacyHomeBackgroundOffsetYKey = "homeBackgroundOffsetY"
+    /// Rough editor frame the legacy point offsets were measured in (used once to convert them).
+    private let legacyOffsetReferenceSize = CGSize(width: 360, height: 520)
     private let imageFileName = "profile-user-image.jpg"
     private let homeBackgroundFileName = "home-background.jpg"
     /// Keep profile JPEG well under NSUbiquitousKeyValueStore per-key limits.
     private let maxCloudProfileImageBytes = 700_000
     private var cloudStoreObserver: NSObjectProtocol?
+    private var profileImageGeneration: UInt64 = 0
+    private var homeBgGeneration: UInt64 = 0
 
     let availableIcons = [
         "person.circle.fill",
@@ -72,11 +83,15 @@ class ProfileService: ObservableObject {
     }
 
     func loadProfile() {
+        cloudStore.synchronize()
+        var wroteToCloud = false
+
         if let cloudName = cloudStore.string(forKey: userNameKey), !cloudName.isEmpty {
             userName = cloudName
         } else if let localName = userDefaults.string(forKey: userNameKey), !localName.isEmpty {
             userName = localName
             cloudStore.set(localName, forKey: userNameKey)
+            wroteToCloud = true
         } else {
             userName = "User"
         }
@@ -86,6 +101,7 @@ class ProfileService: ObservableObject {
         } else if let localIcon = userDefaults.string(forKey: userIconKey), !localIcon.isEmpty {
             userIcon = localIcon
             cloudStore.set(localIcon, forKey: userIconKey)
+            wroteToCloud = true
         } else {
             userIcon = "person.circle.fill"
         }
@@ -98,11 +114,15 @@ class ProfileService: ObservableObject {
         loadProfileImageSync()
 
         // Defer the larger home background load to avoid blocking the main thread.
+        homeBgGeneration &+= 1
+        let bgGeneration = homeBgGeneration
         Task {
-            await loadHomeBackgroundImage()
+            await loadHomeBackgroundImage(generation: bgGeneration)
         }
 
-        cloudStore.synchronize()
+        if wroteToCloud {
+            cloudStore.synchronize()
+        }
     }
 
     func updateProfile(name: String, icon: String) {
@@ -118,24 +138,33 @@ class ProfileService: ObservableObject {
     }
 
     func updateProfileImage(_ image: PlatformImage) {
+        profileImageGeneration &+= 1
         let processed = processProfileImageForStorage(image)
         userImage = processed
         guard let imageData = jpegDataFittingCloudLimit(for: processed) else { return }
+        let modified = Date().timeIntervalSince1970
         saveImageToDisk(imageData, fileName: imageFileName)
         cloudStore.set(imageData, forKey: userImageKey)
+        cloudStore.set(modified, forKey: userImageModifiedKey)
         cloudStore.synchronize()
         userDefaults.set(imageData, forKey: userImageKey)
+        userDefaults.set(modified, forKey: userImageModifiedKey)
     }
 
     func removeProfileImage() {
+        profileImageGeneration &+= 1
         userImage = nil
+        let modified = Date().timeIntervalSince1970
         removeStoredImage(fileName: imageFileName)
         cloudStore.removeObject(forKey: userImageKey)
+        cloudStore.set(modified, forKey: userImageModifiedKey)
         cloudStore.synchronize()
         userDefaults.removeObject(forKey: userImageKey)
+        userDefaults.set(modified, forKey: userImageModifiedKey)
     }
 
     func updateHomeBackgroundImage(_ image: PlatformImage) {
+        homeBgGeneration &+= 1
         let processed = processHomeBackgroundImageForStorage(image)
         homeBackgroundImage = processed
         homeBackgroundScale = 1.0
@@ -157,6 +186,7 @@ class ProfileService: ObservableObject {
     }
 
     func removeHomeBackgroundImage() {
+        homeBgGeneration &+= 1
         homeBackgroundImage = nil
         homeBackgroundScale = 1.0
         homeBackgroundOffsetX = 0
@@ -180,6 +210,44 @@ class ProfileService: ObservableObject {
     /// These are fast since the data is already cached in memory by the OS.
     /// Falls back to an async disk load if neither in-memory source has the image.
     private func loadProfileImageSync() {
+        profileImageGeneration &+= 1
+        let generation = profileImageGeneration
+
+        // Newer timestamp wins. Without this, removing the photo on one device made the other device
+        // treat its local copy as "missing from iCloud" and upload it again, bringing the photo back.
+        let cloudModified = cloudStore.double(forKey: userImageModifiedKey)
+        let localModified = userDefaults.double(forKey: userImageModifiedKey)
+        if cloudModified > localModified {
+            if let cloudData = cloudStore.data(forKey: userImageKey),
+               let image = platformImage(from: cloudData) {
+                userImage = image
+                saveImageToDisk(cloudData, fileName: imageFileName)
+                userDefaults.set(cloudData, forKey: userImageKey)
+            } else if cloudStore.data(forKey: userImageKey) == nil {
+                // Removed on another device.
+                userImage = nil
+                removeStoredImage(fileName: imageFileName)
+                userDefaults.removeObject(forKey: userImageKey)
+            } else {
+                return  // undecodable cloud data: keep what we have, retry on next change
+            }
+            userDefaults.set(cloudModified, forKey: userImageModifiedKey)
+            return
+        }
+        if localModified > cloudModified {
+            if let localData = userDefaults.data(forKey: userImageKey),
+               let image = platformImage(from: localData) {
+                userImage = image
+                cloudStore.set(localData, forKey: userImageKey)
+            } else {
+                userImage = nil
+                cloudStore.removeObject(forKey: userImageKey)
+            }
+            cloudStore.set(localModified, forKey: userImageModifiedKey)
+            cloudStore.synchronize()
+            return
+        }
+
         if let cloudData = cloudStore.data(forKey: userImageKey),
            let image = platformImage(from: cloudData) {
             userImage = image
@@ -198,55 +266,49 @@ class ProfileService: ObservableObject {
         }
 
         // Neither in-memory store had the image; try disk asynchronously as a fallback.
-        Task {
-            if let storedImage = await loadImageFromDiskAsync(fileName: imageFileName) {
-                userImage = storedImage
-                if let imageData = jpegDataFittingCloudLimit(for: storedImage) {
-                    cloudStore.set(imageData, forKey: userImageKey)
-                    cloudStore.synchronize()
-                    userDefaults.set(imageData, forKey: userImageKey)
+        Task { [weak self] in
+            guard let self else { return }
+            let storedImage = await self.loadImageFromDiskAsync(fileName: self.imageFileName)
+            guard self.profileImageGeneration == generation else { return }
+            if let storedImage {
+                self.userImage = storedImage
+                if let imageData = self.jpegDataFittingCloudLimit(for: storedImage) {
+                    self.cloudStore.set(imageData, forKey: self.userImageKey)
+                    self.cloudStore.synchronize()
+                    self.userDefaults.set(imageData, forKey: self.userImageKey)
                 }
             } else {
-                userImage = nil
+                self.userImage = nil
             }
         }
     }
 
-    private func loadHomeBackgroundImage() async {
-        if let storedImage = await loadImageFromDiskAsync(fileName: homeBackgroundFileName) {
-            homeBackgroundImage = storedImage
-        } else {
-            homeBackgroundImage = nil
-        }
+    private func loadHomeBackgroundImage(generation: UInt64) async {
+        let storedImage = await loadImageFromDiskAsync(fileName: homeBackgroundFileName)
+        guard homeBgGeneration == generation else { return }
+        homeBackgroundImage = storedImage
     }
 
     private func loadHomeBackgroundTransform() {
-        let scale = cloudStore.object(forKey: homeBackgroundScaleKey) as? Double
-            ?? userDefaults.object(forKey: homeBackgroundScaleKey) as? Double
-            ?? 1.0
-        let offsetX = cloudStore.object(forKey: homeBackgroundOffsetXKey) as? Double
-            ?? userDefaults.object(forKey: homeBackgroundOffsetXKey) as? Double
+        // Home background image is local-only, so its transform stays local to UserDefaults.
+        let scale = userDefaults.object(forKey: homeBackgroundScaleKey) as? Double ?? 1.0
+        func legacy(_ key: String, reference: CGFloat) -> Double? {
+            guard let points = userDefaults.object(forKey: key) as? Double else { return nil }
+            return max(-1, min(1, points / Double(reference)))
+        }
+        let offsetX = userDefaults.object(forKey: homeBackgroundOffsetXKey) as? Double
+            ?? legacy(legacyHomeBackgroundOffsetXKey, reference: legacyOffsetReferenceSize.width)
             ?? 0
-        let offsetY = cloudStore.object(forKey: homeBackgroundOffsetYKey) as? Double
-            ?? userDefaults.object(forKey: homeBackgroundOffsetYKey) as? Double
+        let offsetY = userDefaults.object(forKey: homeBackgroundOffsetYKey) as? Double
+            ?? legacy(legacyHomeBackgroundOffsetYKey, reference: legacyOffsetReferenceSize.height)
             ?? 0
 
         homeBackgroundScale = max(1.0, min(scale, 4.0))
         homeBackgroundOffsetX = offsetX
         homeBackgroundOffsetY = offsetY
-
-        // Seed cloud from local when needed so transforms stay in sync.
-        if cloudStore.object(forKey: homeBackgroundScaleKey) == nil {
-            persistHomeBackgroundTransform()
-        }
     }
 
     private func persistHomeBackgroundTransform() {
-        cloudStore.set(homeBackgroundScale, forKey: homeBackgroundScaleKey)
-        cloudStore.set(homeBackgroundOffsetX, forKey: homeBackgroundOffsetXKey)
-        cloudStore.set(homeBackgroundOffsetY, forKey: homeBackgroundOffsetYKey)
-        cloudStore.synchronize()
-
         userDefaults.set(homeBackgroundScale, forKey: homeBackgroundScaleKey)
         userDefaults.set(homeBackgroundOffsetX, forKey: homeBackgroundOffsetXKey)
         userDefaults.set(homeBackgroundOffsetY, forKey: homeBackgroundOffsetYKey)
