@@ -10,6 +10,7 @@ import AppKit
 struct NotificationSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @EnvironmentObject private var subscription: SubscriptionService
 
     @AppStorage(InkSlateNotificationPreferenceKeys.journalEnabled) private var journalEnabled = false
     @AppStorage(InkSlateNotificationPreferenceKeys.journalHour) private var journalHour = 20
@@ -20,6 +21,13 @@ struct NotificationSettingsView: View {
     @AppStorage(InkSlateNotificationPreferenceKeys.cookTimerEnabled) private var cookTimerNotify = true
 
     @State private var authorizationStatus: UNAuthorizationStatus = .notDetermined
+    @State private var showingDeniedAlert = false
+    @State private var paywallHighlightFeature: MenuViewType?
+    @State private var rescheduleTask: Task<Void, Never>?
+
+    private var journalTimeMinutes: Int {
+        journalHour * 60 + journalMinute
+    }
 
     var body: some View {
         notificationList
@@ -41,22 +49,31 @@ struct NotificationSettingsView: View {
                 await refreshAuthorizationStatus()
                 await InkSlateNotificationService.shared.refreshRepeatingNotificationsFromDefaultsIfAuthorized()
             }
+            .onDisappear {
+                rescheduleTask?.cancel()
+                rescheduleTask = nil
+            }
             .onReceive(NotificationCenter.default.publisher(for: PlatformLifecycle.willEnterForeground)) { _ in
                 Task {
                     await refreshAuthorizationStatus()
                     await InkSlateNotificationService.shared.refreshRepeatingNotificationsFromDefaultsIfAuthorized()
                 }
             }
-            .onChange(of: journalEnabled) { _, on in
-                Task { await handleJournalToggle(on) }
+            .onChange(of: journalTimeMinutes) { _, _ in
+                scheduleCoalescedRepeatingRefresh()
             }
-            .onChange(of: nudgeEnabled) { _, on in
-                Task { await handleNudgeToggle(on) }
+            .alert("Notifications Disabled", isPresented: $showingDeniedAlert) {
+                Button("Open Settings") {
+                    openSystemNotificationSettings()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Notifications for InkSlate are turned off in system settings. Enable them to receive reminders and cook timer alerts.")
             }
-            .onChange(of: journalHour) { _, _ in Task { await rescheduleRepeatingIfAllowed() } }
-            .onChange(of: journalMinute) { _, _ in Task { await rescheduleRepeatingIfAllowed() } }
-            .onChange(of: cookTimerNotify) { _, on in
-                Task { await handleCookTimerToggle(on) }
+            .fullScreenCoverIfAvailable(item: $paywallHighlightFeature) { feature in
+                PaywallView(highlightFeature: feature)
+                    .environmentObject(subscription)
+                    .environmentObject(ThemeService.shared)
             }
     }
 
@@ -75,7 +92,7 @@ struct NotificationSettingsView: View {
                 Text("Permission")
                 Spacer()
                 Text(statusLabel)
-                    .foregroundStyle(DesignSystem.Colors.textSecondary)
+                    .foregroundStyle(authorizationStatus == .denied ? DesignSystem.Colors.error : DesignSystem.Colors.textSecondary)
                     .font(DesignSystem.Typography.subheadline)
             }
             if authorizationStatus == .notDetermined {
@@ -87,18 +104,18 @@ struct NotificationSettingsView: View {
                     }
                 }
             } else if authorizationStatus == .denied {
-                Button("Open Settings") {
+                Button("Open Notification Settings") {
                     openSystemNotificationSettings()
                 }
             }
         } footer: {
-            Text("Journal uses a daily time you pick. Capture nudge is once per day at a random time while InkSlate is installed; the next day is scheduled when you open the app. Cook timers can alert when the app is in the background.")
+            Text("Journal uses a daily time you pick. Capture nudge schedules a rolling 7-day window between 9:00 AM and 8:30 PM. Cook timers alert as time-sensitive notifications when a timer finishes.")
         }
     }
 
     private func openSystemNotificationSettings() {
         #if canImport(UIKit)
-        if let url = URL(string: UIApplication.openSettingsURLString) {
+        if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
             openURL(url)
         }
         #elseif canImport(AppKit)
@@ -109,35 +126,132 @@ struct NotificationSettingsView: View {
     }
 
     private var cookTimersSection: some View {
-        Section("Cook timers") {
-            Toggle("Notify when a timer finishes", isOn: $cookTimerNotify)
-                .tint(DesignSystem.Colors.accent)
+        Section {
+            if subscription.isPro {
+                Toggle("Notify when a timer finishes", isOn: cookTimerToggleBinding)
+                    .tint(DesignSystem.Colors.accent)
+            } else {
+                proLockedNotificationRow(
+                    title: "Notify when a timer finishes",
+                    subtitle: "Available with InkSlate Pro Recipes",
+                    feature: .recipes
+                )
+            }
+        } header: {
+            HStack(spacing: 6) {
+                Text("Cook timers")
+                if !subscription.isPro {
+                    ProFeatureBadge(compact: true)
+                }
+            }
         }
     }
 
     private var journalSection: some View {
         Section {
-            Toggle("Daily journal reminder", isOn: $journalEnabled)
-                .tint(DesignSystem.Colors.accent)
-            if journalEnabled {
-                DatePicker(
-                    "Reminder time",
-                    selection: journalTimeBinding,
-                    displayedComponents: .hourAndMinute
+            if subscription.isPro {
+                Toggle("Daily journal reminder", isOn: journalToggleBinding)
+                    .tint(DesignSystem.Colors.accent)
+                if journalEnabled && authorizationStatus != .denied {
+                    DatePicker(
+                        "Reminder time",
+                        selection: journalTimeBinding,
+                        displayedComponents: .hourAndMinute
+                    )
+                }
+            } else {
+                proLockedNotificationRow(
+                    title: "Daily journal reminder",
+                    subtitle: "Available with InkSlate Pro Journal",
+                    feature: .journal
                 )
             }
         } header: {
-            Text("Journal")
+            HStack(spacing: 6) {
+                Text("Journal")
+                if !subscription.isPro {
+                    ProFeatureBadge(compact: true)
+                }
+            }
         }
     }
 
     private var nudgeSection: some View {
         Section {
-            Toggle("Capture nudge", isOn: $nudgeEnabled)
+            Toggle("Capture nudge", isOn: nudgeToggleBinding)
                 .tint(DesignSystem.Colors.accent)
+        } header: {
+            Text("Notes")
         } footer: {
-            Text("A gentle once-per-day reminder to capture a thought in Notes.")
+            Text("A gentle once-per-day reminder between 9:00 AM and 8:30 PM to capture a thought in Notes.")
         }
+    }
+
+    private func proLockedNotificationRow(title: String, subtitle: String, feature: MenuViewType) -> some View {
+        Button {
+            paywallHighlightFeature = feature
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .foregroundStyle(DesignSystem.Colors.textPrimary)
+                        .font(DesignSystem.Typography.body)
+                    Text(subtitle)
+                        .foregroundStyle(DesignSystem.Colors.textSecondary)
+                        .font(DesignSystem.Typography.footnote)
+                }
+                Spacer()
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(DesignSystem.Colors.accent)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Effective Toggle Bindings (never show ON when system permission is denied)
+
+    private var cookTimerToggleBinding: Binding<Bool> {
+        Binding(
+            get: { authorizationStatus != .denied && cookTimerNotify },
+            set: { newValue in
+                if newValue && authorizationStatus == .denied {
+                    showingDeniedAlert = true
+                    return
+                }
+                cookTimerNotify = newValue
+                Task { await handleCookTimerToggle(newValue) }
+            }
+        )
+    }
+
+    private var journalToggleBinding: Binding<Bool> {
+        Binding(
+            get: { authorizationStatus != .denied && journalEnabled },
+            set: { newValue in
+                if newValue && authorizationStatus == .denied {
+                    showingDeniedAlert = true
+                    return
+                }
+                journalEnabled = newValue
+                Task { await handleJournalToggle(newValue) }
+            }
+        )
+    }
+
+    private var nudgeToggleBinding: Binding<Bool> {
+        Binding(
+            get: { authorizationStatus != .denied && nudgeEnabled },
+            set: { newValue in
+                if newValue && authorizationStatus == .denied {
+                    showingDeniedAlert = true
+                    return
+                }
+                nudgeEnabled = newValue
+                Task { await handleNudgeToggle(newValue) }
+            }
+        )
     }
 
     private var journalTimeBinding: Binding<Date> {
@@ -177,7 +291,12 @@ struct NotificationSettingsView: View {
             let granted = await InkSlateNotificationService.shared.requestAuthorization()
             await refreshAuthorizationStatus()
             guard granted else {
-                await MainActor.run { journalEnabled = false }
+                await MainActor.run {
+                    journalEnabled = false
+                    if authorizationStatus == .denied {
+                        showingDeniedAlert = true
+                    }
+                }
                 return
             }
         }
@@ -189,7 +308,12 @@ struct NotificationSettingsView: View {
             let granted = await InkSlateNotificationService.shared.requestAuthorization()
             await refreshAuthorizationStatus()
             guard granted else {
-                await MainActor.run { nudgeEnabled = false }
+                await MainActor.run {
+                    nudgeEnabled = false
+                    if authorizationStatus == .denied {
+                        showingDeniedAlert = true
+                    }
+                }
                 return
             }
         }
@@ -198,10 +322,27 @@ struct NotificationSettingsView: View {
 
     private func handleCookTimerToggle(_ enabled: Bool) async {
         if enabled {
-            _ = await InkSlateNotificationService.shared.requestAuthorization()
+            let granted = await InkSlateNotificationService.shared.requestAuthorization()
             await refreshAuthorizationStatus()
+            if !granted {
+                await MainActor.run {
+                    cookTimerNotify = false
+                    if authorizationStatus == .denied {
+                        showingDeniedAlert = true
+                    }
+                }
+            }
         } else {
             await InkSlateNotificationService.shared.cancelAllCookTimerNotifications()
+        }
+    }
+
+    private func scheduleCoalescedRepeatingRefresh() {
+        rescheduleTask?.cancel()
+        rescheduleTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            await rescheduleRepeatingIfAllowed()
         }
     }
 

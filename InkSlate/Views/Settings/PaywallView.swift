@@ -1,7 +1,7 @@
 import SwiftUI
 import StoreKit
 
-// MARK: - Full-screen upgrade (shown when tapping a Pro module)
+// MARK: - Full-screen upgrade (shown when tapping a Pro module or upgrading plan)
 
 struct PaywallView: View {
     @Environment(\.dismiss) private var dismiss
@@ -12,6 +12,9 @@ struct PaywallView: View {
     var highlightFeature: MenuViewType?
 
     @State private var selectedPlan: PaywallPlan = .yearly
+    @State private var autoDismissTask: Task<Void, Never>?
+    @State private var showingManageSubscriptions = false
+    @State private var didCompleteUpgradeInSession = false
 
     var body: some View {
         NavigationStack {
@@ -30,19 +33,42 @@ struct PaywallView: View {
             .inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(subscription.isPro ? "Done" : "Not Now") { dismiss() }
-                        .foregroundStyle(subscription.isPro ? DesignSystem.Colors.success : DesignSystem.Colors.textSecondary)
-                        .fontWeight(subscription.isPro ? .semibold : .regular)
+                    Button(subscription.isPro ? "Done" : "Not Now") {
+                        autoDismissTask?.cancel()
+                        autoDismissTask = nil
+                        dismiss()
+                    }
+                    .foregroundStyle(subscription.isPro ? DesignSystem.Colors.success : DesignSystem.Colors.textSecondary)
+                    .fontWeight(subscription.isPro ? .semibold : .regular)
                 }
             }
         }
         .interactiveDismissDisabled(subscription.isPurchasing)
-        .onChange(of: subscription.isPro) { _, isPro in
-            if isPro {
-                Task {
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    dismiss()
-                }
+        .onAppear {
+            subscription.clearError()
+            if subscription.activeProductID == InkSlateProducts.yearly {
+                selectedPlan = .lifetime
+            } else if subscription.activeProductID == InkSlateProducts.monthly {
+                selectedPlan = .yearly
+            }
+        }
+        .onDisappear {
+            autoDismissTask?.cancel()
+            autoDismissTask = nil
+        }
+        .onChange(of: selectedPlan) { _, _ in
+            subscription.clearError()
+        }
+        .onChange(of: subscription.isPro) { oldValue, isPro in
+            if !oldValue && isPro {
+                didCompleteUpgradeInSession = true
+                scheduleAutoDismiss()
+            }
+        }
+        .onChange(of: subscription.activeProductID) { oldValue, newValue in
+            if let newValue, oldValue != nil, newValue != oldValue {
+                didCompleteUpgradeInSession = true
+                scheduleAutoDismiss()
             }
         }
         .task {
@@ -50,7 +76,21 @@ struct PaywallView: View {
                 await subscription.loadProducts()
             }
         }
+        #if os(iOS)
+        .manageSubscriptionsSheet(isPresented: $showingManageSubscriptions)
+        #endif
         .inkSlateFormContainer()
+    }
+
+    private func scheduleAutoDismiss() {
+        autoDismissTask?.cancel()
+        autoDismissTask = Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                dismiss()
+            }
+        }
     }
 
     // MARK: - Sections
@@ -85,6 +125,11 @@ struct PaywallView: View {
                     .font(DesignSystem.Typography.body)
                     .foregroundStyle(DesignSystem.Colors.textSecondary)
                     .multilineTextAlignment(.center)
+            } else if subscription.isPro && !subscription.isLifetime {
+                Text("Switch your plan or unlock Lifetime Pro with a one-time purchase.")
+                    .font(DesignSystem.Typography.body)
+                    .foregroundStyle(DesignSystem.Colors.textSecondary)
+                    .multilineTextAlignment(.center)
             } else {
                 Text("Notes, Budget, and Calendar stay free. Pro unlocks everything else.")
                     .font(DesignSystem.Typography.body)
@@ -92,10 +137,12 @@ struct PaywallView: View {
                     .multilineTextAlignment(.center)
             }
 
-            Text(selectedPlanTrialHeader)
-                .font(DesignSystem.Typography.callout)
-                .foregroundStyle(themeService.accentColor)
-                .multilineTextAlignment(.center)
+            if let headerSubtitle = selectedPlanTrialHeader {
+                Text(headerSubtitle)
+                    .font(DesignSystem.Typography.callout)
+                    .foregroundStyle(themeService.accentColor)
+                    .multilineTextAlignment(.center)
+            }
         }
     }
 
@@ -128,63 +175,126 @@ struct PaywallView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    @ViewBuilder
     private var planPicker: some View {
-        VStack(spacing: DesignSystem.Spacing.sm) {
-            PaywallPlanCard(
-                plan: .yearly,
-                product: subscription.yearlyProduct,
-                isSelected: selectedPlan == .yearly,
-                badge: "Best value",
-                showsFreeTrial: subscription.hasFreeTrial(for: subscription.yearlyProduct)
-            ) { selectedPlan = .yearly }
+        if subscription.isLoadingProducts && subscription.products.isEmpty {
+            VStack(spacing: DesignSystem.Spacing.md) {
+                ProgressView()
+                Text("Loading pricing from the App Store…")
+                    .font(DesignSystem.Typography.callout)
+                    .foregroundStyle(DesignSystem.Colors.textSecondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, DesignSystem.Spacing.xxl)
+            .background(DesignSystem.Colors.surface)
+            .clipShape(RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md, style: .continuous)
+                    .strokeBorder(DesignSystem.Colors.border, lineWidth: 1)
+            )
+        } else if subscription.products.isEmpty {
+            VStack(spacing: DesignSystem.Spacing.md) {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 28))
+                    .foregroundStyle(DesignSystem.Colors.textSecondary)
+                Text("Unable to load pricing from the App Store")
+                    .font(DesignSystem.Typography.headline)
+                    .foregroundStyle(DesignSystem.Colors.textPrimary)
+                    .multilineTextAlignment(.center)
+                Text("Check your internet connection and try again.")
+                    .font(DesignSystem.Typography.footnote)
+                    .foregroundStyle(DesignSystem.Colors.textSecondary)
+                    .multilineTextAlignment(.center)
+                Button {
+                    Task { await subscription.loadProducts() }
+                } label: {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                        .font(DesignSystem.Typography.button)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .background(themeService.accentColor)
+                        .foregroundStyle(DesignSystem.Colors.textInverse)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(DesignSystem.Spacing.xl)
+            .background(DesignSystem.Colors.surface)
+            .clipShape(RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md, style: .continuous)
+                    .strokeBorder(DesignSystem.Colors.border, lineWidth: 1)
+            )
+        } else {
+            VStack(spacing: DesignSystem.Spacing.sm) {
+                if let yearly = subscription.yearlyProduct {
+                    PaywallPlanCard(
+                        plan: .yearly,
+                        product: yearly,
+                        isSelected: selectedPlan == .yearly,
+                        isCurrentPlan: subscription.activeProductID == InkSlateProducts.yearly,
+                        badge: subscription.activeProductID == InkSlateProducts.yearly ? "Current plan" : "Best value",
+                        showsFreeTrial: subscription.hasFreeTrial(for: yearly)
+                    ) { selectedPlan = .yearly }
+                }
 
-            PaywallPlanCard(
-                plan: .monthly,
-                product: subscription.monthlyProduct,
-                isSelected: selectedPlan == .monthly,
-                badge: nil,
-                showsFreeTrial: subscription.hasFreeTrial(for: subscription.monthlyProduct)
-            ) { selectedPlan = .monthly }
+                if let monthly = subscription.monthlyProduct {
+                    PaywallPlanCard(
+                        plan: .monthly,
+                        product: monthly,
+                        isSelected: selectedPlan == .monthly,
+                        isCurrentPlan: subscription.activeProductID == InkSlateProducts.monthly,
+                        badge: subscription.activeProductID == InkSlateProducts.monthly ? "Current plan" : nil,
+                        showsFreeTrial: subscription.hasFreeTrial(for: monthly)
+                    ) { selectedPlan = .monthly }
+                }
 
-            PaywallPlanCard(
-                plan: .lifetime,
-                product: subscription.lifetimeProduct,
-                isSelected: selectedPlan == .lifetime,
-                badge: "Pay once",
-                showsFreeTrial: false
-            ) { selectedPlan = .lifetime }
+                if let lifetime = subscription.lifetimeProduct {
+                    PaywallPlanCard(
+                        plan: .lifetime,
+                        product: lifetime,
+                        isSelected: selectedPlan == .lifetime,
+                        isCurrentPlan: subscription.activeProductID == InkSlateProducts.lifetime,
+                        badge: subscription.activeProductID == InkSlateProducts.lifetime ? "Current plan" : "Pay once",
+                        showsFreeTrial: false
+                    ) { selectedPlan = .lifetime }
+                }
+            }
         }
     }
 
     private var purchaseSection: some View {
         VStack(spacing: DesignSystem.Spacing.md) {
-            if selectedPlanShowsFreeTrial {
-                billingDisclosure
+            if selectedPlanShowsFreeTrial, let disclosure = billingDisclosureText {
+                billingDisclosure(disclosure)
             }
 
-            Button {
-                Task { await purchaseSelectedPlan() }
-            } label: {
-                Group {
-                    if subscription.isPurchasing || subscription.isLoadingProducts {
-                        ProgressView()
-                            .tint(.white)
-                    } else {
-                        Text(primaryButtonTitle)
-                            .font(DesignSystem.Typography.button)
+            if !subscription.products.isEmpty {
+                Button {
+                    Task { await purchaseSelectedPlan() }
+                } label: {
+                    Group {
+                        if subscription.isPurchasing || subscription.isLoadingProducts {
+                            ProgressView()
+                                .tint(DesignSystem.Colors.textInverse)
+                        } else {
+                            Text(primaryButtonTitle)
+                                .font(DesignSystem.Typography.button)
+                        }
                     }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
+                .buttonStyle(.plain)
+                .background(isSelectedPlanAlreadyOwned ? DesignSystem.Colors.backgroundTertiary : themeService.accentColor)
+                .foregroundStyle(isSelectedPlanAlreadyOwned ? DesignSystem.Colors.textSecondary : DesignSystem.Colors.textInverse)
+                .clipShape(RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md, style: .continuous))
+                .disabled(subscription.isPurchasing || subscription.isLoadingProducts || productForSelectedPlan == nil || isSelectedPlanAlreadyOwned)
             }
-            .buttonStyle(.plain)
-            .background(themeService.accentColor)
-            .foregroundStyle(Color.white)
-            .clipShape(RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md, style: .continuous))
-            .disabled(subscription.isPurchasing || subscription.isLoadingProducts)
 
             if selectedPlanShowsFreeTrial {
-                Text("Cancel anytime in Settings › Apple ID › Subscriptions.")
+                Text("Cancel anytime in \(manageSubscriptionsInstructions).")
                     .font(DesignSystem.Typography.footnote)
                     .foregroundStyle(DesignSystem.Colors.textSecondary)
                     .multilineTextAlignment(.center)
@@ -205,25 +315,36 @@ struct PaywallView: View {
             .disabled(subscription.isPurchasing)
 
             if subscription.isPro {
-                Label("You have InkSlate Pro", systemImage: "checkmark.seal.fill")
-                    .font(DesignSystem.Typography.callout)
-                    .foregroundStyle(DesignSystem.Colors.success)
+                Label(
+                    didCompleteUpgradeInSession ? "InkSlate Pro unlocked!" : "You have InkSlate Pro",
+                    systemImage: "checkmark.seal.fill"
+                )
+                .font(DesignSystem.Typography.callout)
+                .foregroundStyle(DesignSystem.Colors.success)
             }
         }
     }
 
     private var legalFooter: some View {
         VStack(spacing: DesignSystem.Spacing.sm) {
-            Text(subscriptionLegalBlurb)
-                .font(DesignSystem.Typography.footnote)
-                .foregroundStyle(DesignSystem.Colors.textTertiary)
-                .multilineTextAlignment(.center)
+            if let blurb = subscriptionLegalBlurb {
+                Text(blurb)
+                    .font(DesignSystem.Typography.footnote)
+                    .foregroundStyle(DesignSystem.Colors.textTertiary)
+                    .multilineTextAlignment(.center)
+            }
 
             HStack(spacing: DesignSystem.Spacing.lg) {
                 Button("Terms") { openURL(InkSlateLegal.termsOfUse) }
                 Button("Privacy") { openURL(InkSlateLegal.privacyPolicy) }
-                if subscription.isPro {
-                    Button("Manage") { openURL(InkSlateLegal.manageSubscriptions) }
+                if subscription.isPro && !subscription.isLifetime {
+                    Button("Manage") {
+                        #if os(iOS)
+                        showingManageSubscriptions = true
+                        #else
+                        openURL(InkSlateLegal.manageSubscriptions)
+                        #endif
+                    }
                 }
             }
             .font(DesignSystem.Typography.footnote)
@@ -234,6 +355,14 @@ struct PaywallView: View {
 
     // MARK: - Helpers
 
+    private var manageSubscriptionsInstructions: String {
+        #if os(macOS)
+        return "System Settings › Apple Account › Media & Purchases › Subscriptions"
+        #else
+        return "Settings › Apple Account › Subscriptions"
+        #endif
+    }
+
     private var productForSelectedPlan: Product? {
         switch selectedPlan {
         case .monthly: return subscription.monthlyProduct
@@ -242,34 +371,32 @@ struct PaywallView: View {
         }
     }
 
+    private var isSelectedPlanAlreadyOwned: Bool {
+        guard let product = productForSelectedPlan else { return false }
+        if subscription.isLifetime { return true }
+        return subscription.activeProductID == product.id
+    }
+
     private var selectedPlanShowsFreeTrial: Bool {
         guard let product = productForSelectedPlan else { return false }
         return subscription.hasFreeTrial(for: product)
     }
 
-    private var selectedPlanTrialHeader: String {
+    private var selectedPlanTrialHeader: String? {
         switch selectedPlan {
         case .monthly:
-            let product = subscription.monthlyProduct
-            let price = product?.displayPrice ?? "$1.99"
-            if let product {
-                return subscription.subscriptionTrialSubtitle(for: product, fallbackPrice: "\(price)/month")
-            }
-            return "\(price)/month"
+            guard let product = subscription.monthlyProduct else { return nil }
+            return subscription.subscriptionTrialSubtitle(for: product, fallbackPrice: "\(product.displayPrice)/month")
         case .yearly:
-            let product = subscription.yearlyProduct
-            let price = product?.displayPrice ?? "$14.99"
-            if let product {
-                return subscription.subscriptionTrialSubtitle(for: product, fallbackPrice: "\(price)/year")
-            }
-            return "\(price)/year"
+            guard let product = subscription.yearlyProduct else { return nil }
+            return subscription.subscriptionTrialSubtitle(for: product, fallbackPrice: "\(product.displayPrice)/year")
         case .lifetime:
             return "One-time purchase — no subscription"
         }
     }
 
-    private var billingDisclosure: some View {
-        Text(billingDisclosureText)
+    private func billingDisclosure(_ text: String) -> some View {
+        Text(text)
             .font(DesignSystem.Typography.callout)
             .foregroundStyle(DesignSystem.Colors.textPrimary)
             .multilineTextAlignment(.center)
@@ -283,73 +410,76 @@ struct PaywallView: View {
             )
     }
 
-    private var billingDisclosureText: String {
+    private var billingDisclosureText: String? {
         switch selectedPlan {
         case .monthly:
-            let product = subscription.monthlyProduct
-            let price = product?.displayPrice ?? "$1.99"
-            let trial = product.flatMap { subscription.freeTrialPeriodDescription(for: $0) } ?? "7 days"
+            guard let product = subscription.monthlyProduct,
+                  let trial = subscription.freeTrialPeriodDescription(for: product) else { return nil }
+            let price = product.displayPrice
             return """
-            Your \(trial) free trial starts today. When the trial ends, your Apple ID will be automatically charged \(price) for the first month. After that, \(price)/month renews automatically unless you cancel at least 24 hours before each renewal date.
+            Your \(trial) free trial starts today. When the trial ends, your Apple Account will be automatically charged \(price) for the first month. After that, \(price)/month renews automatically unless you cancel at least 24 hours before each renewal date.
             """
         case .yearly:
-            let product = subscription.yearlyProduct
-            let price = product?.displayPrice ?? "$14.99"
-            let trial = product.flatMap { subscription.freeTrialPeriodDescription(for: $0) } ?? "7 days"
+            guard let product = subscription.yearlyProduct,
+                  let trial = subscription.freeTrialPeriodDescription(for: product) else { return nil }
+            let price = product.displayPrice
             return """
-            Your \(trial) free trial starts today. When the trial ends, your Apple ID will be automatically charged \(price) for the first year. After that, \(price)/year renews automatically unless you cancel at least 24 hours before each renewal date.
+            Your \(trial) free trial starts today. When the trial ends, your Apple Account will be automatically charged \(price) for the first year. After that, \(price)/year renews automatically unless you cancel at least 24 hours before each renewal date.
             """
         case .lifetime:
-            return ""
+            return nil
         }
     }
 
     private var primaryButtonTitle: String {
-        if productForSelectedPlan == nil {
-            return "Retry Loading Plans"
+        if isSelectedPlanAlreadyOwned {
+            return subscription.isLifetime ? "Lifetime Pro Active" : "Current Plan"
+        }
+        guard let product = productForSelectedPlan else {
+            return "Unavailable"
         }
         switch selectedPlan {
         case .monthly, .yearly:
             if selectedPlanShowsFreeTrial,
-               let trial = productForSelectedPlan.flatMap({ subscription.freeTrialPeriodDescription(for: $0) }) {
+               let trial = subscription.freeTrialPeriodDescription(for: product) {
                 return "Start \(trial.capitalized) Free Trial"
             }
-            return "Subscribe to InkSlate Pro"
+            return subscription.isPro ? "Switch to \(selectedPlan.title)" : "Subscribe to InkSlate Pro"
         case .lifetime:
-            return "Unlock Lifetime Pro"
+            return "Unlock Lifetime Pro · \(product.displayPrice)"
         }
     }
 
-    private var subscriptionLegalBlurb: String {
+    private var subscriptionLegalBlurb: String? {
         switch selectedPlan {
         case .monthly:
-            let product = subscription.monthlyProduct
-            let price = product?.displayPrice ?? "$1.99"
-            let trial = product.flatMap { subscription.freeTrialPeriodDescription(for: $0) } ?? "7-day"
-            if selectedPlanShowsFreeTrial {
+            guard let product = subscription.monthlyProduct else { return nil }
+            let price = product.displayPrice
+            if selectedPlanShowsFreeTrial,
+               let trial = subscription.freeTrialPeriodDescription(for: product) {
                 return """
-                InkSlate Pro Monthly includes a \(trial) free trial. After the trial, \(price)/month is automatically charged to your Apple ID and the subscription renews each month unless canceled at least 24 hours before the end of the current period. Manage or cancel in Settings › Apple ID › Subscriptions.
+                InkSlate Pro Monthly includes a \(trial) free trial. After the trial, \(price)/month is automatically charged to your Apple Account and the subscription renews each month unless canceled at least 24 hours before the end of the current period. Manage or cancel in \(manageSubscriptionsInstructions).
                 """
             }
             return """
-            InkSlate Pro Monthly: \(price)/month automatically charged to your Apple ID. The subscription renews each month unless canceled at least 24 hours before the end of the current period. Manage or cancel in Settings › Apple ID › Subscriptions.
+            InkSlate Pro Monthly: \(price)/month automatically charged to your Apple Account. The subscription renews each month unless canceled at least 24 hours before the end of the current period. Manage or cancel in \(manageSubscriptionsInstructions).
             """
         case .yearly:
-            let product = subscription.yearlyProduct
-            let price = product?.displayPrice ?? "$14.99"
-            let trial = product.flatMap { subscription.freeTrialPeriodDescription(for: $0) } ?? "7-day"
-            if selectedPlanShowsFreeTrial {
+            guard let product = subscription.yearlyProduct else { return nil }
+            let price = product.displayPrice
+            if selectedPlanShowsFreeTrial,
+               let trial = subscription.freeTrialPeriodDescription(for: product) {
                 return """
-                InkSlate Pro Yearly includes a \(trial) free trial. After the trial, \(price)/year is automatically charged to your Apple ID and the subscription renews each year unless canceled at least 24 hours before the end of the current period. Manage or cancel in Settings › Apple ID › Subscriptions.
+                InkSlate Pro Yearly includes a \(trial) free trial. After the trial, \(price)/year is automatically charged to your Apple Account and the subscription renews each year unless canceled at least 24 hours before the end of the current period. Manage or cancel in \(manageSubscriptionsInstructions).
                 """
             }
             return """
-            InkSlate Pro Yearly: \(price)/year automatically charged to your Apple ID. The subscription renews each year unless canceled at least 24 hours before the end of the current period. Manage or cancel in Settings › Apple ID › Subscriptions.
+            InkSlate Pro Yearly: \(price)/year automatically charged to your Apple Account. The subscription renews each year unless canceled at least 24 hours before the end of the current period. Manage or cancel in \(manageSubscriptionsInstructions).
             """
         case .lifetime:
-            let price = subscription.lifetimeProduct?.displayPrice ?? "$49.99"
+            guard let product = subscription.lifetimeProduct else { return nil }
             return """
-            InkSlate Pro Lifetime: one-time \(price) purchase. Permanent Pro access on devices using the same Apple ID. No subscription. Restore anytime via Restore Purchases.
+            InkSlate Pro Lifetime: one-time \(product.displayPrice) purchase. Permanent Pro access on devices using the same Apple Account. No subscription. Restore anytime via Restore Purchases.
             """
         }
     }
@@ -357,13 +487,9 @@ struct PaywallView: View {
     private func purchaseSelectedPlan() async {
         guard let product = productForSelectedPlan else {
             await subscription.loadProducts()
-            if productForSelectedPlan == nil && subscription.purchaseErrorMessage == nil {
-                subscription.purchaseErrorMessage = "Plans aren’t available yet. Try again in a moment."
-            }
             return
         }
         await subscription.purchase(product)
-        // Dismissal is handled by the .onChange observer with a delay
     }
 }
 
@@ -382,41 +508,31 @@ private enum PaywallPlan: String, CaseIterable {
         }
     }
 
-    func subtitle(displayPrice: String?, trialDescription: String?) -> String {
+    func subtitle(displayPrice: String, trialDescription: String?) -> String {
         switch self {
         case .monthly:
-            let price = displayPrice ?? "$1.99"
             if let trialDescription {
-                return "\(trialDescription) free, then \(price)/month"
+                return "\(trialDescription) free, then \(displayPrice)/month"
             }
-            return "\(price)/month"
+            return "\(displayPrice)/month"
         case .yearly:
-            let price = displayPrice ?? "$14.99"
             if let trialDescription {
-                return "\(trialDescription) free, then \(price)/year"
+                return "\(trialDescription) free, then \(displayPrice)/year"
             }
-            return "\(price)/year"
+            return "\(displayPrice)/year"
         case .lifetime:
             return "One-time · Keep forever"
         }
     }
 
-    func priceLabel(displayPrice: String?) -> String {
+    func priceLabel(displayPrice: String) -> String {
         switch self {
         case .monthly:
-            return "\(displayPrice ?? "$1.99")/mo"
+            return "\(displayPrice)/mo"
         case .yearly:
-            return "\(displayPrice ?? "$14.99")/yr"
+            return "\(displayPrice)/yr"
         case .lifetime:
-            return displayPrice ?? "$49.99"
-        }
-    }
-
-    var fallbackPrice: String {
-        switch self {
-        case .monthly: return "$1.99/mo"
-        case .yearly: return "$14.99/yr"
-        case .lifetime: return "$49.99"
+            return displayPrice
         }
     }
 }
@@ -425,8 +541,9 @@ private enum PaywallPlan: String, CaseIterable {
 
 private struct PaywallPlanCard: View {
     let plan: PaywallPlan
-    let product: Product?
+    let product: Product
     let isSelected: Bool
+    let isCurrentPlan: Bool
     let badge: String?
     let showsFreeTrial: Bool
     let onSelect: () -> Void
@@ -445,30 +562,30 @@ private struct PaywallPlanCard: View {
                         if let badge {
                             Text(badge)
                                 .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(isCurrentPlan ? Color.white : DesignSystem.Colors.textInverse)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(themeService.accentColor)
+                                .background(isCurrentPlan ? DesignSystem.Colors.success : themeService.accentColor)
                                 .clipShape(Capsule())
                         }
                     }
                     Text(plan.subtitle(
-                        displayPrice: product?.displayPrice,
-                        trialDescription: showsFreeTrial ? product.flatMap { subscription.freeTrialPeriodDescription(for: $0) } : nil
+                        displayPrice: product.displayPrice,
+                        trialDescription: showsFreeTrial ? subscription.freeTrialPeriodDescription(for: product) : nil
                     ))
-                        .font(DesignSystem.Typography.footnote)
-                        .foregroundStyle(DesignSystem.Colors.textSecondary)
-                        .multilineTextAlignment(.leading)
+                    .font(DesignSystem.Typography.footnote)
+                    .foregroundStyle(DesignSystem.Colors.textSecondary)
+                    .multilineTextAlignment(.leading)
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
                     if showsFreeTrial,
-                       let trial = product.flatMap({ subscription.freeTrialPeriodDescription(for: $0) }) {
+                       let trial = subscription.freeTrialPeriodDescription(for: product) {
                         Text("Free for \(trial)")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(themeService.accentColor)
                     }
-                    Text(plan.priceLabel(displayPrice: product?.displayPrice))
+                    Text(plan.priceLabel(displayPrice: product.displayPrice))
                         .font(DesignSystem.Typography.headline)
                         .foregroundStyle(DesignSystem.Colors.textPrimary)
                 }
@@ -490,8 +607,6 @@ private struct PaywallPlanCard: View {
     }
 }
 
-// MARK: - Inline lock placeholder
-
 // MARK: - Pro badge (menu reorder, radial launcher)
 
 struct ProFeatureBadge: View {
@@ -500,7 +615,7 @@ struct ProFeatureBadge: View {
     var body: some View {
         Text("PRO")
             .font(.system(size: compact ? 9 : 10, weight: .bold, design: .rounded))
-            .foregroundStyle(.white)
+            .foregroundStyle(DesignSystem.Colors.textInverse)
             .padding(.horizontal, compact ? 5 : 6)
             .padding(.vertical, compact ? 2 : 3)
             .background(
@@ -545,7 +660,7 @@ struct ProLockedFeatureView: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 12)
                 .background(DesignSystem.Colors.accent)
-                .foregroundStyle(.white)
+                .foregroundStyle(DesignSystem.Colors.textInverse)
                 .clipShape(Capsule())
             Spacer()
         }

@@ -5,8 +5,17 @@ import CoreData
 import UserNotifications
 import BackgroundTasks
 
-/// Handles silent remote notifications so `NSPersistentCloudKitContainer` can finish CloudKit work before `UIBackgroundFetchResult` is repor...
+/// Handles silent remote notifications so `NSPersistentCloudKitContainer` can finish CloudKit work before `UIBackgroundFetchResult` is reported.
 final class InkSlateAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(
+        _ application: UIApplication,
+        willFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Register the notification delegate before finishLaunching so cold-launch taps are never missed.
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
@@ -91,6 +100,7 @@ final class InkSlateAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
 
         let lock = NSLock()
         var completed = false
+        var sawImportEvent = false
         var observer: NSObjectProtocol?
         var timeoutWorkItem: DispatchWorkItem?
 
@@ -122,7 +132,10 @@ final class InkSlateAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
             }
             timeoutWorkItem?.cancel()
             let item = DispatchWorkItem {
-                finish(.newData)
+                lock.lock()
+                let hadImport = sawImportEvent
+                lock.unlock()
+                finish(hadImport ? .newData : .noData)
             }
             timeoutWorkItem = item
             lock.unlock()
@@ -139,6 +152,10 @@ final class InkSlateAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
                   event.type == .import else {
                 return
             }
+            lock.lock()
+            sawImportEvent = true
+            lock.unlock()
+
             if event.endDate != nil {
                 finish(event.error == nil ? .newData : .failed)
             } else {

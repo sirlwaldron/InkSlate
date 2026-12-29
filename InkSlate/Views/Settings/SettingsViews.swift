@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreData
+import StoreKit
 import Security
 import os
 
@@ -17,15 +18,16 @@ struct SettingsView: View {
     @State private var showingNotificationSettings = false
     @State private var showingCloudKitTroubleshooting = false
     @State private var showingPaywall = false
-    @EnvironmentObject private var subscription: SubscriptionService
+    @State private var showingManageSubscriptions = false
     @State private var showingFactoryResetWarning = false
     @State private var showingFactoryResetConfirmation = false
-    @State private var factoryResetError: String?
-    @State private var factoryResetSuccessMessage: String?
-    @State private var isPerformingFactoryReset = false
+    @State private var restoreFeedbackMessage: String?
+
+    @EnvironmentObject private var subscription: SubscriptionService
     @EnvironmentObject var shared: SharedStateManager
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.openURL) private var openURL
+
     var body: some View {
         List {
             SettingsHeaderCard()
@@ -34,6 +36,17 @@ struct SettingsView: View {
                 .listRowSeparator(.hidden)
 
             Section {
+                if subscription.hasBillingRetryIssue {
+                    SettingsRowButton(
+                        title: "Billing Issue",
+                        subtitle: "Update your payment method to keep InkSlate Pro active",
+                        systemImage: "exclamationmark.triangle.fill",
+                        tint: DesignSystem.Colors.warning
+                    ) {
+                        openManageSubscriptions()
+                    }
+                }
+
                 if subscription.isPro {
                     HStack(spacing: 12) {
                         Image(systemName: "checkmark.seal.fill")
@@ -47,6 +60,26 @@ struct SettingsView: View {
                         }
                     }
                     .padding(.vertical, 4)
+
+                    if !subscription.isLifetime {
+                        SettingsRowButton(
+                            title: "Manage Subscription",
+                            subtitle: "Billing, renewal, or cancellation",
+                            systemImage: "creditcard",
+                            tint: DesignSystem.Colors.accent
+                        ) {
+                            openManageSubscriptions()
+                        }
+
+                        SettingsRowButton(
+                            title: "Upgrade / Change Plan",
+                            subtitle: "Switch plan or unlock Lifetime Pro",
+                            systemImage: "arrow.up.circle",
+                            tint: DesignSystem.Colors.accent
+                        ) {
+                            showingPaywall = true
+                        }
+                    }
                 } else {
                     SettingsRowButton(
                         title: "Upgrade to InkSlate Pro",
@@ -57,6 +90,38 @@ struct SettingsView: View {
                         showingPaywall = true
                     }
                 }
+
+                Button {
+                    Task { await restorePurchasesFromSettings() }
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIcon(
+                            systemImage: "arrow.clockwise",
+                            tint: DesignSystem.Colors.accent,
+                            isDestructive: false
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Restore Purchases")
+                                .foregroundStyle(DesignSystem.Colors.textPrimary)
+                                .font(DesignSystem.Typography.body.weight(.medium))
+                            if let feedback = restoreFeedbackMessage {
+                                Text(feedback)
+                                    .foregroundStyle(DesignSystem.Colors.textSecondary)
+                                    .font(DesignSystem.Typography.footnote)
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer(minLength: 8)
+                        if subscription.isPurchasing {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+                .disabled(subscription.isPurchasing)
             } header: {
                 Text("InkSlate Pro")
             } footer: {
@@ -64,7 +129,7 @@ struct SettingsView: View {
                     Text("Notes, Budget, and Calendar are free forever.")
                 }
             }
-            
+
             Section("Appearance") {
                 SettingsRowButton(
                     title: "Profile",
@@ -73,7 +138,7 @@ struct SettingsView: View {
                 ) {
                     showingProfileCustomization = true
                 }
-                
+
                 SettingsRowButton(
                     title: "Theme & Display",
                     systemImage: "paintbrush",
@@ -82,7 +147,7 @@ struct SettingsView: View {
                     showingThemeSettings = true
                 }
             }
-            
+
             Section("Notifications") {
                 SettingsRowButton(
                     title: "Reminders",
@@ -135,8 +200,11 @@ struct SettingsView: View {
                     showingMenuReorder = true
                 }
             }
-            
+
             Section("Sync") {
+                CloudKitSyncStatusView(persistence: PersistenceController.shared)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+
                 SettingsRowButton(
                     title: "iCloud Sync",
                     subtitle: "Status, errors, and troubleshooting",
@@ -146,7 +214,7 @@ struct SettingsView: View {
                     showingCloudKitTroubleshooting = true
                 }
             }
-            
+
             Section("Support") {
                 SettingsRowButton(
                     title: "Report a bug",
@@ -157,11 +225,11 @@ struct SettingsView: View {
                     openURL(InkSlateSupport.githubIssuesURL)
                 }
             }
-            
+
             Section {
                 SettingsRowButton(
                     title: "Factory Reset",
-                    subtitle: isPerformingFactoryReset
+                    subtitle: shared.isResettingData
                         ? "Erasing data and CloudKit photos…"
                         : "Delete all data on this device (iCloud deletions may take time)",
                     systemImage: "trash",
@@ -170,7 +238,7 @@ struct SettingsView: View {
                 ) {
                     showingFactoryResetWarning = true
                 }
-                .disabled(isPerformingFactoryReset)
+                .disabled(shared.isResettingData)
             } header: {
                 Text("Danger Zone")
             } footer: {
@@ -191,6 +259,7 @@ struct SettingsView: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(DesignSystem.Colors.background.ignoresSafeArea())
+        .manageSubscriptionsSheet(isPresented: $showingManageSubscriptions)
         #else
         .inkSlateMacListLayout()
         #endif
@@ -211,6 +280,7 @@ struct SettingsView: View {
         .inkSlateSheet(isPresented: $showingNotificationSettings) {
             NavigationStack {
                 NotificationSettingsView()
+                    .environmentObject(subscription)
             }
             .inkSlateFormContainer()
         }
@@ -238,30 +308,6 @@ struct SettingsView: View {
         } message: {
             Text("This is your last chance to cancel. Clicking 'DELETE EVERYTHING' removes all InkSlate data from this device immediately. If iCloud is enabled, CloudKit will propagate those deletes to your account over time (not always instant while offline).")
         }
-        .alert("Factory reset", isPresented: Binding(
-            get: { factoryResetError != nil },
-            set: { if !$0 { factoryResetError = nil } }
-        )) {
-            Button("OK", role: .cancel) { factoryResetError = nil }
-        } message: {
-            Text(factoryResetError ?? "")
-        }
-        .alert("Factory reset complete", isPresented: Binding(
-            get: { factoryResetSuccessMessage != nil },
-            set: {
-                if !$0 && factoryResetSuccessMessage != nil {
-                    factoryResetSuccessMessage = nil
-                    shared.resetToDefaults()
-                }
-            }
-        )) {
-            Button("OK", role: .cancel) {
-                factoryResetSuccessMessage = nil
-                shared.resetToDefaults()
-            }
-        } message: {
-            Text(factoryResetSuccessMessage ?? "")
-        }
     }
 
     private var proStatusSubtitle: String {
@@ -275,49 +321,28 @@ struct SettingsView: View {
         default: return "Active subscription"
         }
     }
-    
-    private func performFactoryReset() {
-        guard !isPerformingFactoryReset else { return }
-        isPerformingFactoryReset = true
-        factoryResetError = nil
-        factoryResetSuccessMessage = nil
 
-        Task { @MainActor in
-            var cloudKitPhotoWarning: String?
-            defer { isPerformingFactoryReset = false }
+    private func openManageSubscriptions() {
+        #if os(iOS)
+        showingManageSubscriptions = true
+        #else
+        openURL(InkSlateLegal.manageSubscriptions)
+        #endif
+    }
 
-            do {
-                try FactoryResetService.shared.performLocalReset(
-                    viewContext: viewContext,
-                    shared: shared,
-                    preserveResetToken: false,
-                    resetSharedState: false
-                )
-            } catch {
-                factoryResetError = error.localizedDescription
-                settingsLog.error("Factory reset failed: \(error.localizedDescription)")
-                return
-            }
-
-            // Only ask the other devices to reset once this device's reset actually succeeded
-            // (previously the request went out first, so a failed local reset still prompted them).
-            _ = FactoryResetService.shared.requestRemoteReset()
-
-            do {
-                try await CloudKitAssetService.shared.deleteAllCloudAssetsForFactoryReset()
-            } catch {
-                cloudKitPhotoWarning = error.localizedDescription
-                settingsLog.error("Factory reset CloudKit photos: \(error.localizedDescription)")
-            }
-
-            if let cloudKitPhotoWarning {
-                factoryResetSuccessMessage =
-                    "All data on this device was erased. Some iCloud photos may still be deleting: \(cloudKitPhotoWarning). Open Settings → iCloud Sync if items reappear after you go online."
-            } else {
-                factoryResetSuccessMessage =
-                    "All InkSlate data on this device was erased. If iCloud is enabled, deletions will propagate to your other devices when online."
-            }
+    private func restorePurchasesFromSettings() async {
+        restoreFeedbackMessage = nil
+        await subscription.restorePurchases()
+        if let error = subscription.purchaseErrorMessage {
+            restoreFeedbackMessage = error
+        } else if subscription.isPro {
+            restoreFeedbackMessage = "InkSlate Pro restored."
         }
+    }
+
+    private func performFactoryReset() {
+        settingsLog.info("User initiated Factory Reset from Settings")
+        shared.startFactoryReset(viewContext: viewContext)
     }
 }
 
@@ -330,17 +355,17 @@ private struct SettingsRowButton: View {
     let tint: Color
     var isDestructive: Bool = false
     let action: () -> Void
-    
+
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
                 SettingsIcon(systemImage: systemImage, tint: tint, isDestructive: isDestructive)
-                
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .foregroundStyle(isDestructive ? tint : DesignSystem.Colors.textPrimary)
                         .font(DesignSystem.Typography.body.weight(.medium))
-                    
+
                     if let subtitle {
                         Text(subtitle)
                             .foregroundStyle(DesignSystem.Colors.textSecondary)
@@ -348,9 +373,9 @@ private struct SettingsRowButton: View {
                             .lineLimit(2)
                     }
                 }
-                
+
                 Spacer(minLength: 8)
-                
+
                 Image(systemName: "chevron.right")
                     .font(DesignSystem.Typography.callout.weight(.semibold))
                     .foregroundStyle(DesignSystem.Colors.textTertiary)
@@ -367,7 +392,7 @@ private struct SettingsIcon: View {
     let systemImage: String
     let tint: Color
     let isDestructive: Bool
-    
+
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -377,7 +402,7 @@ private struct SettingsIcon: View {
                         .strokeBorder(DesignSystem.Colors.border, lineWidth: 0.5)
                 )
                 .frame(width: 32, height: 32)
-            
+
             Image(systemName: systemImage)
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(tint)
@@ -397,22 +422,22 @@ private struct SettingsHeaderCard: View {
                             .strokeBorder(DesignSystem.Colors.border, lineWidth: 0.5)
                     )
                     .frame(width: 52, height: 52)
-                
+
                 Image(systemName: "pencil.and.scribble")
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(DesignSystem.Colors.accent)
             }
-            
+
             VStack(alignment: .leading, spacing: 4) {
                 Text("InkSlate")
                     .font(DesignSystem.Typography.title3.weight(.medium))
                     .foregroundStyle(DesignSystem.Colors.textPrimary)
-                
+
                 Text("Personalize your workspace")
                     .font(DesignSystem.Typography.callout)
                     .foregroundStyle(DesignSystem.Colors.textSecondary)
             }
-            
+
             Spacer()
         }
         .padding(14)
@@ -425,11 +450,12 @@ enum InkSlateUserDefaultsKeys {
     static let all: [String] = [
         "MenuOrder",
         "HiddenMenuItems",
-        
+
         "lastSelectedFolderID",
-        
+
         "selectedCalendarIdentifiers",
-        
+        "hasCustomizedCalendarSelection",
+
         "profileUserName",
         "profileUserIcon",
         "profileUserImage",
@@ -446,11 +472,12 @@ enum InkSlateUserDefaultsKeys {
         "homeBackgroundRelativeOffsetX",
         "homeBackgroundRelativeOffsetY",
         "homeBackgroundOffsetY",
-        
+
         "lastQuoteDate",
         "currentQuoteId",
         "currentQuoteKey",
-        
+
+        "theme.appearanceMode",
         "theme.isDarkMode",
         "theme.accentTheme",
         "theme.dynamicFonts",
@@ -470,6 +497,9 @@ enum InkSlateUserDefaultsKeys {
         "inkslate.encryption.lockoutUntil",
 
         "lastSyncDate",
+        "proLastVerifiedAt",
+        "isPro",
+        "activeProductID",
 
         JournalDailyDefaults.bookIDUserDefaultsKey,
 
@@ -490,12 +520,10 @@ struct MenuReorderView: View {
     @EnvironmentObject private var subscription: SubscriptionService
     @State private var menuItems: [MenuViewType] = MenuViewType.allCases
     @State private var hiddenItems: Set<MenuViewType> = []
-    
-    private let userDefaults = UserDefaults.standard
+    @State private var hasUnsavedChanges = false
+
     private let cloudStore = NSUbiquitousKeyValueStore.default
-    private let menuOrderKey = "MenuOrder"
-    private let hiddenMenuItemsKey = "HiddenMenuItems"
-    
+
     var body: some View {
         NavigationStack {
             List {
@@ -504,65 +532,60 @@ struct MenuReorderView: View {
                         let hideAllowed = canHide(item)
                         HStack(spacing: DesignSystem.Spacing.md) {
                             Image(systemName: item.icon)
-                                .foregroundColor(item.requiresPro && !subscription.isPro ? .gray : .blue)
+                                .foregroundColor(
+                                    item.requiresPro && !subscription.isPro
+                                        ? DesignSystem.Colors.textTertiary
+                                        : DesignSystem.Colors.accent
+                                )
                                 .frame(width: 24)
                             Text(item.menuTitle)
                             if item.requiresPro {
                                 ProFeatureBadge(compact: true)
                             }
                             Spacer()
-                            HStack(spacing: DesignSystem.Spacing.md) {
-                                Button(action: {
-                                    toggleVisibility(for: item)
-                                }) {
-                                    Image(systemName: "eye.slash")
-                                        .foregroundColor(hideAllowed ? .red : Color.gray.opacity(0.35))
-                                        .frame(width: 24, height: 24)
-                                }
-                                .disabled(!hideAllowed)
-                                .accessibilityLabel(item == .settings ? "Settings cannot be hidden" : "Hide \(item.menuTitle)")
-                                Image(systemName: "arrow.up.arrow.down")
-                                    .foregroundColor(.gray)
-                                    .frame(width: 24, height: 24)
+                            Button(action: {
+                                toggleVisibility(for: item)
+                            }) {
+                                Image(systemName: "eye.slash")
+                                    .foregroundColor(hideAllowed ? DesignSystem.Colors.error : DesignSystem.Colors.textTertiary.opacity(0.4))
+                                    .frame(width: 28, height: 28)
                             }
-                            .frame(width: (24 * 2) + DesignSystem.Spacing.md)
+                            .buttonStyle(.plain)
+                            .disabled(!hideAllowed)
+                            .accessibilityLabel(item == .settings ? "Settings cannot be hidden" : "Hide \(item.menuTitle)")
                         }
                         .padding(.vertical, 4)
                     }
                     .onMove(perform: moveVisibleItems)
+                    .deleteDisabled(true)
                 } header: {
                     Text("Visible Menu Items")
                 } footer: {
-                    Text("Modules marked PRO require InkSlate Pro to open.")
+                    Text("Drag rows to reorder. Modules marked PRO require InkSlate Pro to open.")
                 }
-                
+
                 if !hiddenItems.isEmpty {
                     Section {
                         ForEach(Array(hiddenItems).sorted(by: { $0.menuTitle < $1.menuTitle }), id: \.self) { item in
                             HStack(spacing: DesignSystem.Spacing.md) {
                                 Image(systemName: item.icon)
-                                    .foregroundColor(.gray)
+                                    .foregroundColor(DesignSystem.Colors.textTertiary)
                                     .frame(width: 24)
                                 Text(item.menuTitle)
-                                    .foregroundColor(.gray)
+                                    .foregroundColor(DesignSystem.Colors.textSecondary)
                                 if item.requiresPro {
                                     ProFeatureBadge(compact: true)
                                 }
                                 Spacer()
-                                HStack(spacing: DesignSystem.Spacing.md) {
-                                    Button(action: {
-                                        toggleVisibility(for: item)
-                                    }) {
-                                        Image(systemName: "eye")
-                                            .foregroundColor(.green)
-                                            .frame(width: 24, height: 24)
-                                    }
-                                    Image(systemName: "arrow.up.arrow.down")
-                                        .foregroundColor(.gray)
-                                        .frame(width: 24, height: 24)
-                                        .hidden()
+                                Button(action: {
+                                    toggleVisibility(for: item)
+                                }) {
+                                    Image(systemName: "eye")
+                                        .foregroundColor(DesignSystem.Colors.success)
+                                        .frame(width: 28, height: 28)
                                 }
-                                .frame(width: (24 * 2) + DesignSystem.Spacing.md)
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Show \(item.menuTitle)")
                             }
                             .padding(.vertical, 4)
                         }
@@ -571,6 +594,9 @@ struct MenuReorderView: View {
                     }
                 }
             }
+            #if os(iOS)
+            .environment(\.editMode, .constant(.active))
+            #endif
             .navigationTitle("Customize Menu")
             .inlineNavigationTitle()
             .toolbar {
@@ -597,10 +623,11 @@ struct MenuReorderView: View {
                 .filter { ($0.object as? NSUbiquitousKeyValueStore) === cloudStore }
                 .receive(on: DispatchQueue.main)
         ) { _ in
+            guard !hasUnsavedChanges else { return }
             loadMenuConfiguration()
         }
     }
-    
+
     private var visibleItems: [MenuViewType] {
         menuItems.filter { !hiddenItems.contains($0) }
     }
@@ -614,7 +641,7 @@ struct MenuReorderView: View {
     private func moveVisibleItems(from source: IndexSet, to destination: Int) {
         var newOrder = visibleItems
         newOrder.move(fromOffsets: source, toOffset: destination)
-        
+
         var updatedMenuItems: [MenuViewType] = []
         for item in newOrder {
             if menuItems.contains(item) {
@@ -627,8 +654,9 @@ struct MenuReorderView: View {
             }
         }
         menuItems = updatedMenuItems
+        hasUnsavedChanges = true
     }
-    
+
     private func toggleVisibility(for item: MenuViewType) {
         if hiddenItems.contains(item) {
             hiddenItems.remove(item)
@@ -637,70 +665,17 @@ struct MenuReorderView: View {
             hiddenItems.insert(item)
         }
         hiddenItems.remove(.settings)
+        hasUnsavedChanges = true
     }
-    
-    private func loadMenuConfiguration() {
-        let menuOrder: [String]?
-        if let cloudOrder = cloudStore.array(forKey: menuOrderKey) as? [String], !cloudOrder.isEmpty {
-            menuOrder = cloudOrder
-        } else if let localOrder = userDefaults.array(forKey: menuOrderKey) as? [String], !localOrder.isEmpty {
-            menuOrder = localOrder
-            cloudStore.set(localOrder, forKey: menuOrderKey)
-            cloudStore.synchronize()
-        } else {
-            menuOrder = nil
-        }
-        
-        if let savedOrder = menuOrder {
-            var orderedItems: [MenuViewType] = []
-            var seen = Set<MenuViewType>()
-            for raw in savedOrder {
-                if let item = MenuViewType(rawValue: raw), seen.insert(item).inserted {
-                    orderedItems.append(item)
-                }
-            }
-            for item in MenuViewType.allCases where seen.insert(item).inserted {
-                orderedItems.append(item)
-            }
-            menuItems = orderedItems
-        } else {
-            menuItems = MenuViewType.allCases
-        }
-        
-        let hiddenItemsData: [String]?
-        if let cloudHidden = cloudStore.array(forKey: hiddenMenuItemsKey) as? [String] {
-            hiddenItemsData = cloudHidden
-        } else if cloudStore.object(forKey: hiddenMenuItemsKey) == nil,
-                  let localHidden = userDefaults.array(forKey: hiddenMenuItemsKey) as? [String] {
-            hiddenItemsData = localHidden
-            cloudStore.set(localHidden, forKey: hiddenMenuItemsKey)
-            cloudStore.synchronize()
-        } else {
-            hiddenItemsData = nil
-        }
-        
-        if let hiddenData = hiddenItemsData {
-            var parsed = Set(hiddenData.compactMap { MenuViewType(rawValue: $0) })
-            parsed.remove(.settings)
-            hiddenItems = parsed
-        } else {
-            hiddenItems = []
-        }
-    }
-    
-    private func saveMenuConfiguration() {
-        hiddenItems.remove(.settings)
-        let menuOrderArray = menuItems.map { $0.rawValue }
-        let hiddenItemsArray = Array(hiddenItems).map { $0.rawValue }
-        
-        cloudStore.set(menuOrderArray, forKey: menuOrderKey)
-        cloudStore.set(hiddenItemsArray, forKey: hiddenMenuItemsKey)
-        cloudStore.synchronize()
-        
-        userDefaults.set(menuOrderArray, forKey: menuOrderKey)
-        userDefaults.set(hiddenItemsArray, forKey: hiddenMenuItemsKey)
 
-        NotificationCenter.default.post(name: .inkSlateMenuConfigurationChanged, object: nil)
+    private func loadMenuConfiguration() {
+        let config = MenuViewType.loadMenuConfiguration()
+        menuItems = config.orderedItems
+        hiddenItems = config.hiddenItems
+    }
+
+    private func saveMenuConfiguration() {
+        MenuViewType.saveMenuConfiguration(orderedItems: menuItems, hiddenItems: hiddenItems)
+        hasUnsavedChanges = false
     }
 }
-

@@ -5,17 +5,50 @@ import os.log
 
 // MARK: - Video / media links (TikTok, YouTube, etc.)
 enum MediaLink {
-    /// Trims and adds `https://` when the scheme is missing. Returns nil for empty input.
+    /// Trims and adds `https://` when the scheme is missing. Only accepts `http` and `https`
+    /// URLs with a non-empty host; rejects other schemes such as `file:`, `tel:`, `javascript:`.
     static func storedString(from raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if trimmed.contains("://") { return trimmed }
-        return "https://\(trimmed)"
+
+        let candidate: String
+        if let schemeRange = trimmed.range(of: ":") {
+            let prefix = String(trimmed[..<schemeRange.lowerBound])
+            let rest = trimmed[schemeRange.upperBound...]
+            let isValidSchemePrefix = !prefix.isEmpty
+                && prefix.first?.isLetter == true
+                && prefix.allSatisfy { $0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == "." }
+            if rest.hasPrefix("//") {
+                let lower = prefix.lowercased()
+                guard lower == "http" || lower == "https" else { return nil }
+                candidate = trimmed
+            } else if isValidSchemePrefix && !prefix.contains(".") {
+                return nil
+            } else {
+                candidate = "https://\(trimmed)"
+            }
+        } else {
+            candidate = "https://\(trimmed)"
+        }
+
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return components.url?.absoluteString ?? candidate
     }
     
     static func url(from raw: String?) -> URL? {
-        guard let stored = storedString(from: raw ?? "") else { return nil }
-        return URL(string: stored)
+        guard let stored = storedString(from: raw ?? ""),
+              let url = URL(string: stored),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return url
     }
     
     static func displayHost(from raw: String?) -> String? {
@@ -41,23 +74,22 @@ extension Notes {
         guard let content = content, !content.isEmpty else {
             return "No content"
         }
-        return String(content.prefix(100)) + (content.count > 100 ? "..." : "")
+        let plain = MarkdownSerialization.plainText(from: content)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !plain.isEmpty else {
+            return "No content"
+        }
+        return plain.count > 100 ? String(plain.prefix(100)) + "..." : plain
     }
     
     var formattedCreatedDate: String {
         guard let date = createdDate else { return "Unknown" }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+        return date.formatted(date: .abbreviated, time: .shortened)
     }
     
     var formattedModifiedDate: String {
         guard let date = modifiedDate else { return "Unknown" }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+        return date.formatted(date: .abbreviated, time: .shortened)
     }
 }
 
@@ -119,16 +151,12 @@ extension WantToWatchItem {
     
     var formattedReleaseDate: String {
         guard let date = releaseDate else { return "TBA" }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        return formatter.string(from: date)
+        return date.formatted(date: .abbreviated, time: .omitted)
     }
     
     var formattedWatchedDate: String {
         guard let date = watchedDate else { return "Not watched" }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        return formatter.string(from: date)
+        return date.formatted(date: .abbreviated, time: .omitted)
     }
 }
 
@@ -187,7 +215,9 @@ extension Place {
     }
     
     var ratingDisplay: String {
-        return "\(rating)/5"
+        let effectiveRating = overallRating > 0 ? overallRating : rating
+        guard effectiveRating > 0 else { return "" }
+        return "\(effectiveRating)/10"
     }
     
     var visitStatus: String {
@@ -202,17 +232,23 @@ extension JournalEntry {
     }
     
     var wordCount: Int {
-        guard let content = content else { return 0 }
-        return content.components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .count
+        guard let content = content, !content.isEmpty else { return 0 }
+        var count = 0
+        var inWord = false
+        for scalar in content.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                inWord = false
+            } else if !inWord {
+                inWord = true
+                count += 1
+            }
+        }
+        return count
     }
     
     var formattedDate: String {
         guard let date = createdDate else { return "Unknown" }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .full
-        return formatter.string(from: date)
+        return date.formatted(date: .complete, time: .omitted)
     }
 }
 
@@ -239,16 +275,12 @@ extension TodoTask {
     
     var formattedDueDate: String {
         guard let date = dueDate else { return "No due date" }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        return formatter.string(from: date)
+        return date.formatted(date: .abbreviated, time: .omitted)
     }
     
     var formattedCompletedDate: String {
         guard let date = completedDate else { return "Not completed" }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        return formatter.string(from: date)
+        return date.formatted(date: .abbreviated, time: .omitted)
     }
 }
 
@@ -275,17 +307,12 @@ extension BudgetItem {
     
     var formattedAmount: String {
         let safeAmount = amount.isFinite ? amount : 0
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .currency
-        formatter.currencyCode = "USD"
-        return formatter.string(from: NSNumber(value: safeAmount)) ?? "$0.00"
+        return Decimal(safeAmount).formatted(.currency(code: Locale.current.currency?.identifier ?? "USD"))
     }
     
     var formattedDate: String {
         guard let date = date else { return "No date" }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        return formatter.string(from: date)
+        return date.formatted(date: .abbreviated, time: .omitted)
     }
 }
 
@@ -297,10 +324,7 @@ extension BudgetSubcategory {
     
     var formattedBudgetAmount: String {
         let safeAmount = budgetAmount.isFinite ? budgetAmount : 0
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .currency
-        formatter.currencyCode = "USD"
-        return formatter.string(from: NSNumber(value: safeAmount)) ?? "$0.00"
+        return Decimal(safeAmount).formatted(.currency(code: Locale.current.currency?.identifier ?? "USD"))
     }
     
     var itemCount: Int {
@@ -376,19 +400,32 @@ protocol CloudKitSyncable {
 
 extension NSManagedObject {
     func ensureCloudKitMetadata() {
-        if responds(to: Selector(("id"))) {
-            if value(forKey: "id") == nil {
-                setValue(UUID(), forKey: "id")
-            }
+        if entity.attributesByName["id"] != nil, value(forKey: "id") == nil {
+            setValue(UUID(), forKey: "id")
         }
-        
-        if responds(to: Selector(("createdDate"))) {
-            if value(forKey: "createdDate") == nil {
-                setValue(Date(), forKey: "createdDate")
-            }
+
+        if entity.attributesByName["createdDate"] != nil, value(forKey: "createdDate") == nil {
+            setValue(Date(), forKey: "createdDate")
         }
-        
-        if responds(to: Selector(("modifiedDate"))) {
+
+        if entity.attributesByName["modifiedDate"] != nil, value(forKey: "modifiedDate") == nil {
+            setValue(Date(), forKey: "modifiedDate")
+        }
+    }
+
+    /// Updates `modifiedDate` only when at least one non-relationship, non-metadata attribute
+    /// actually changed, avoiding spurious timestamps on inverse-relationship maintenance.
+    func stampModifiedDateIfContentChanged() {
+        guard entity.attributesByName["modifiedDate"] != nil else { return }
+        let changed = changedValues()
+        guard !changed.isEmpty else { return }
+        let hasContentAttributeChange = changed.keys.contains { key in
+            entity.attributesByName[key] != nil
+                && key != "modifiedDate"
+                && key != "createdDate"
+                && key != "id"
+        }
+        if hasContentAttributeChange {
             setValue(Date(), forKey: "modifiedDate")
         }
     }
@@ -417,19 +454,23 @@ extension NSManagedObjectContext {
         for object in insertedObjects {
             object.ensureCloudKitMetadata()
         }
-        
+
         for object in updatedObjects {
-            if object.responds(to: Selector(("modifiedDate"))) {
-                object.setValue(Date(), forKey: "modifiedDate")
-            }
+            object.stampModifiedDateIfContentChanged()
         }
-        
+
         guard hasChanges else { return }
         try save()
     }
-    
+
     func saveQuietly(module: String = "InkSlate") {
         guard hasChanges else { return }
+        for object in insertedObjects {
+            object.ensureCloudKitMetadata()
+        }
+        for object in updatedObjects {
+            object.stampModifiedDateIfContentChanged()
+        }
         do {
             try save()
         } catch {

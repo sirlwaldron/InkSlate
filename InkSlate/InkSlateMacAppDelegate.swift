@@ -5,6 +5,11 @@ import CoreData
 import UserNotifications
 
 final class InkSlateMacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Register the notification delegate before finishLaunching so cold-launch clicks are never missed.
+        UNUserNotificationCenter.current().delegate = self
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         NSApplication.shared.registerForRemoteNotifications()

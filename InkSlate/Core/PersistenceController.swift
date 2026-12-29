@@ -18,21 +18,38 @@ final class PersistenceController: ObservableObject {
     let container: NSPersistentCloudKitContainer
     private let logger = Logger(subsystem: "com.lucas.InkSlateNew", category: "CloudKit")
     private var cancellables = Set<AnyCancellable>()
+    private var activeCloudKitEventIDs: Set<UUID> = []
     private var dailyJournalEnsureWorkItem: DispatchWorkItem?
+    private let dailyJournalEnsureLock = NSLock()
     private var isRunningDailyJournalEnsure = false
     private var lastRemoteDailyEnsureDay: Date?
     private var isRunningSchemaFixups = false
-    
+    private var lastSchemaFixupsRun: Date = .distantPast
+    private var didRunPostStoreLoadSetup = false
+
     @Published private(set) var syncStatus: CloudKitStatus = .unknown
+    @Published var lastSyncErrorMessage: String?
     @Published private(set) var isSyncing = false
     /// When true, the SQLite store failed to load; the app should show a blocking error instead of normal UI
     @Published private(set) var persistentStoreLoadFailed = false
+    @Published private(set) var isReloadingPersistentStores = false
+    @Published private(set) var lastStoreLoadErrorMessage: String?
     @Published private(set) var lastSyncDate: Date? {
         didSet {
             if let date = lastSyncDate {
                 UserDefaults.standard.set(date, forKey: "lastSyncDate")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "lastSyncDate")
             }
         }
+    }
+
+    @MainActor
+    func clearSyncMetadataForReset() {
+        lastSyncDate = nil
+        lastSyncErrorMessage = nil
+        activeCloudKitEventIDs.removeAll()
+        isSyncing = false
     }
 
     init(inMemory: Bool = false) {
@@ -48,9 +65,6 @@ final class PersistenceController: ObservableObject {
                 .appendingPathComponent("InkSlate.sqlite", isDirectory: false)
             description = NSPersistentStoreDescription(url: storeURL)
             container.persistentStoreDescriptions = [description]
-            DispatchQueue.main.async {
-                self.persistentStoreLoadFailed = true
-            }
         }
 
         if inMemory {
@@ -58,7 +72,7 @@ final class PersistenceController: ObservableObject {
         } else {
             description.setOption(true as NSNumber, forKey: NSPersistentHistoryTrackingKey)
             description.setOption(true as NSNumber, forKey: NSPersistentStoreRemoteChangeNotificationPostOptionKey)
-            
+
             #if os(iOS)
             description.setOption(FileProtectionType.completeUntilFirstUserAuthentication as NSObject, forKey: NSPersistentStoreFileProtectionKey)
             #endif
@@ -66,13 +80,41 @@ final class PersistenceController: ObservableObject {
             description.cloudKitContainerOptions = NSPersistentCloudKitContainerOptions(
                 containerIdentifier: "iCloud.com.lucas.InkSlateNew"
             )
-            
+
             description.shouldMigrateStoreAutomatically = true
             description.shouldInferMappingModelAutomatically = true
-            
         }
 
-        container.loadPersistentStores { storeDescription, error in
+        container.viewContext.automaticallyMergesChangesFromParent = true
+        // Property-level merge: local edits win; notes editor adds explicit save-time conflict handling.
+        container.viewContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+        // Keep viewContext unpinned so CloudKit imports remain visible and WAL checkpoints are never stalled.
+
+        lastSyncDate = UserDefaults.standard.object(forKey: "lastSyncDate") as? Date
+
+        performLoadPersistentStores()
+        setupCloudKitMonitoring()
+        checkInitialCloudKitStatus()
+    }
+
+    /// Safely retries loading persistent stores after an earlier failure (e.g., pre-first-unlock on iOS).
+    @MainActor
+    func reloadPersistentStores() {
+        guard persistentStoreLoadFailed, !isReloadingPersistentStores else { return }
+        if !container.persistentStoreCoordinator.persistentStores.isEmpty {
+            persistentStoreLoadFailed = false
+            lastStoreLoadErrorMessage = nil
+            runPostStoreLoadSetupIfNeeded()
+            return
+        }
+        isReloadingPersistentStores = true
+        lastStoreLoadErrorMessage = nil
+        performLoadPersistentStores()
+    }
+
+    private func performLoadPersistentStores() {
+        container.loadPersistentStores { [weak self] _, error in
+            guard let self = self else { return }
             if let error = error as NSError? {
                 self.logger.error("Failed to load store: \(error.localizedDescription)")
                 if error.domain == CKErrorDomain {
@@ -80,38 +122,39 @@ final class PersistenceController: ObservableObject {
                 }
                 DispatchQueue.main.async {
                     self.persistentStoreLoadFailed = true
+                    self.isReloadingPersistentStores = false
+                    self.lastStoreLoadErrorMessage = error.localizedDescription
                 }
                 return
             }
             DispatchQueue.main.async {
                 self.persistentStoreLoadFailed = false
+                self.isReloadingPersistentStores = false
+                self.lastStoreLoadErrorMessage = nil
+                self.runPostStoreLoadSetupIfNeeded()
             }
+        }
+    }
 
-            DispatchQueue.main.async {
-                self.ensureDailyJournalBooksConfiguredAfterPersistentStoreLoad()
-            }
-            
-            // Defer migrations ~2s so CloudKit schema init is not blocked.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                self.migrateWantToWatchItemsIfNeeded()
-                self.migrateInkSlateSchemaFixupsIfNeeded()
-            }
+    private func runPostStoreLoadSetupIfNeeded() {
+        guard !didRunPostStoreLoadSetup else { return }
+        didRunPostStoreLoadSetup = true
 
-            // Geocode coordinates for places saved before the map feature (rate-limited, background).
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) {
+        ensureDailyJournalBooksConfiguredAfterPersistentStoreLoad()
+
+        // Defer migrations ~2s so CloudKit schema init is not blocked.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.migrateWantToWatchItemsIfNeeded()
+            self?.migrateInkSlateSchemaFixupsIfNeeded()
+        }
+
+        // Geocode coordinates for places saved before the map feature (rate-limited, background).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+            guard let self = self else { return }
+            Task { @MainActor in
                 PlaceGeocodingBackfill.run(container: self.container)
             }
         }
-
-        container.viewContext.automaticallyMergesChangesFromParent = true
-        // Property-level merge: local edits win; notes editor adds explicit save-time conflict handling.
-        container.viewContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-        // Unpinned viewContext so CloudKit imports appear in fetches (pinning hides remote rows).
-        
-        lastSyncDate = UserDefaults.standard.object(forKey: "lastSyncDate") as? Date
-
-        setupCloudKitMonitoring()
-        checkInitialCloudKitStatus()
     }
 
     // MARK: - CloudKit Monitoring
@@ -131,7 +174,7 @@ final class PersistenceController: ObservableObject {
                 self?.handleRemoteChange()
             }
             .store(in: &cancellables)
-        
+
         NotificationCenter.default.publisher(for: Notification.Name.CKAccountChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -141,62 +184,109 @@ final class PersistenceController: ObservableObject {
                 }
             }
             .store(in: &cancellables)
-        
     }
 
     private func handleCloudKitEvent(_ event: NSPersistentCloudKitContainer.Event) {
-        switch event.type {
-        case .import, .export:
-            isSyncing = event.endDate == nil
-        case .setup:
-            break
-        @unknown default:
-            break
+        if event.endDate == nil && event.error == nil {
+            activeCloudKitEventIDs.insert(event.identifier)
+        } else {
+            activeCloudKitEventIDs.remove(event.identifier)
         }
+        isSyncing = !activeCloudKitEventIDs.isEmpty
 
         if let error = event.error {
             logger.error("CloudKit \(String(describing: event.type)) error: \(error.localizedDescription)")
             if let nsError = error as NSError?, nsError.domain == CKErrorDomain {
                 logger.error("CloudKit error details: \(nsError.userInfo)")
             }
-            // Ignore transient CloudKit errors (offline, throttling, token refresh) for sync banner state.
+            // Ignore transient CloudKit errors (offline, throttling, token refresh) for sync banner state,
+            // while recursively inspecting partial failures for persistent issues.
             if Self.isPersistentCloudKitError(error) {
                 syncStatus = .error
+                lastSyncErrorMessage = Self.persistentCloudKitErrorMessage(for: error) ?? error.localizedDescription
             }
-            isSyncing = false
         } else if event.endDate != nil {
-            lastSyncDate = event.endDate
-            isSyncing = false
-            if syncStatus == .error {
-                syncStatus = .available
-            }
-            if event.type == .import {
-                migrateInkSlateSchemaFixupsIfNeeded()
+            // Do not set lastSyncDate or clear `.error` on `.setup` events; only actual `.import`/`.export` completions count.
+            switch event.type {
+            case .import, .export:
+                lastSyncDate = event.endDate
+                if syncStatus == .error {
+                    syncStatus = .available
+                }
+                lastSyncErrorMessage = nil
+                if event.type == .import {
+                    migrateWantToWatchItemsIfNeeded()
+                    migrateInkSlateSchemaFixupsIfNeeded()
+                    scheduleDailyJournalEnsureAfterImport()
+                }
+            case .setup:
+                break
+            @unknown default:
+                break
             }
         }
     }
 
-    /// True for CloudKit errors that indicate a real, persistent sync problem worth surfacing to the user as `.error`
+    /// True for CloudKit errors that indicate a real, persistent sync problem worth surfacing to the user as `.error`.
     private static func isPersistentCloudKitError(_ error: Error) -> Bool {
+        persistentCloudKitErrorMessage(for: error) != nil
+    }
+
+    /// Recursively unwraps `CKError.partialFailure` and underlying errors, returning a human-readable message
+    /// when a persistent CloudKit error is found, or `nil` for transient/ignorable errors.
+    private static func persistentCloudKitErrorMessage(for error: Error, depth: Int = 0) -> String? {
+        guard depth < 6 else { return nil }
         let nsError = error as NSError
-        guard nsError.domain == CKErrorDomain, let code = CKError.Code(rawValue: nsError.code) else {
-            return true
+        if nsError.domain == CKErrorDomain, let code = CKError.Code(rawValue: nsError.code) {
+            switch code {
+            case .partialFailure:
+                if let partialErrors = nsError.userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: Error] {
+                    for childError in partialErrors.values {
+                        if let message = persistentCloudKitErrorMessage(for: childError, depth: depth + 1) {
+                            return message
+                        }
+                    }
+                }
+                return nil
+            case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited,
+                 .zoneBusy, .batchRequestFailed, .changeTokenExpired,
+                 .serverRecordChanged, .unknownItem, .operationCancelled:
+                return nil
+            case .quotaExceeded:
+                return "Your iCloud storage is full. Free up space or upgrade your iCloud storage plan to resume syncing."
+            case .limitExceeded:
+                return "A record exceeded iCloud's size limit and could not be synced."
+            case .invalidArguments:
+                return "iCloud rejected a sync request due to an invalid record field or schema mismatch."
+            case .permissionFailure:
+                return "iCloud denied permission to sync InkSlate data. Try signing out of iCloud and signing back in."
+            case .notAuthenticated:
+                return "You are not signed in to iCloud. Sign in with your Apple Account to enable sync."
+            case .accountTemporarilyUnavailable:
+                return "Your iCloud account is temporarily unavailable. Check your Apple Account settings."
+            case .badContainer, .missingEntitlement:
+                return "The iCloud container is unavailable for this build."
+            case .incompatibleVersion:
+                return "Please update InkSlate to the latest version to continue syncing with iCloud."
+            default:
+                return nsError.localizedDescription
+            }
         }
-        switch code {
-        case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited,
-             .zoneBusy, .partialFailure, .batchRequestFailed, .changeTokenExpired,
-             .serverRecordChanged, .unknownItem, .operationCancelled:
-            return false
-        default:
-            return true
+
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return persistentCloudKitErrorMessage(for: underlying, depth: depth + 1)
         }
+
+        if nsError.domain == NSURLErrorDomain {
+            return nil
+        }
+
+        return nsError.localizedDescription
     }
 
     private func handleRemoteChange() {
-        // Advance query generation so newly imported CloudKit rows are visible in fetches.
-        try? container.viewContext.setQueryGenerationFrom(.current)
         NotificationCenter.default.post(name: .cloudKitDataRefreshed, object: nil)
-        // Throttle daily-journal ensure to once per day on this path (launch/bookshelf still run it).
+        // Throttle daily-journal ensure to once per day on this path (launch/bookshelf/import still run it).
         let now = Date()
         if let last = lastRemoteDailyEnsureDay, Calendar.current.isDate(last, inSameDayAs: now) {
             return
@@ -213,16 +303,42 @@ final class PersistenceController: ObservableObject {
 
     @MainActor
     func checkCloudKitStatus() async {
-        let container = CKContainer(identifier: "iCloud.com.lucas.InkSlateNew")
+        let ckContainer = CKContainer(identifier: "iCloud.com.lucas.InkSlateNew")
         do {
-            let status = try await container.accountStatus()
+            let status = try await ckContainer.accountStatus()
             let newStatus = CloudKitStatus.from(accountStatus: status)
+            // Do not overwrite an active mirroring `.error` just because the account itself is `.available`.
+            if newStatus == .available && self.syncStatus == .error {
+                return
+            }
             if self.syncStatus != newStatus {
                 self.syncStatus = newStatus
+            }
+            if newStatus == .available {
+                self.lastSyncErrorMessage = nil
             }
         } catch {
             logger.error("Failed to check status: \(error.localizedDescription)")
             self.syncStatus = .error
+            self.lastSyncErrorMessage = Self.persistentCloudKitErrorMessage(for: error) ?? error.localizedDescription
+        }
+    }
+
+    /// Resets any displayed sync error, re-verifies iCloud account status, and refreshes contexts.
+    @MainActor
+    func retryCloudKitSync() {
+        lastSyncErrorMessage = nil
+        if syncStatus == .error {
+            syncStatus = .unknown
+        }
+        Task { @MainActor in
+            await checkCloudKitStatus()
+            refreshFromCloud()
+            if container.viewContext.hasChanges {
+                save()
+            }
+            retryPendingCloudAssetCleanups()
+            NotificationCenter.default.post(name: .cloudKitDataRefreshed, object: nil)
         }
     }
 
@@ -273,8 +389,9 @@ final class PersistenceController: ObservableObject {
         let notes = try context.fetch(fetch)
         guard !notes.isEmpty else { return [] }
         let ids = notes.compactMap { $0.id }
-        // Remember inline photo record names now; the notes are gone after the save.
+        // Remember inline photo & attachment references now; the notes are gone after the save.
         let photoRecordNames = notes.flatMap { NotePhotoRefCollector.allRecordNames(content: $0.content, imageUrlsJSON: $0.imageUrls) }
+        let attachmentRefs = Self.extractNoteAttachmentLocalRefs(from: notes)
         notes.forEach(context.delete)
         do {
             try context.save()
@@ -283,7 +400,53 @@ final class PersistenceController: ObservableObject {
             throw error
         }
         NotePhotoCloudHydrator.discardLocalCopies(recordNames: photoRecordNames)
+        CloudKitAssetService.discardCachedNoteAttachments(recordNames: attachmentRefs.recordNames)
+        Self.discardPendingShareImportFiles(relativePaths: attachmentRefs.relativePaths)
         return ids
+    }
+
+    private static func extractNoteAttachmentLocalRefs(from notes: [Notes]) -> (recordNames: [String], relativePaths: [String]) {
+        var recordNames: [String] = []
+        var relativePaths: [String] = []
+        for note in notes {
+            guard let json = note.attachments,
+                  let data = json.data(using: .utf8),
+                  let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: String]] else {
+                continue
+            }
+            for entry in entries {
+                if let recordName = entry["recordName"], !recordName.isEmpty {
+                    recordNames.append(recordName)
+                }
+                if let relativePath = entry["relativePath"], !relativePath.isEmpty {
+                    relativePaths.append(relativePath)
+                }
+            }
+        }
+        return (recordNames, relativePaths)
+    }
+
+    private static func discardPendingShareImportFiles(relativePaths: [String]) {
+        guard !relativePaths.isEmpty,
+              let groupURL = FileManager.default.containerURL(
+                  forSecurityApplicationGroupIdentifier: SharedImportManager.appGroupID
+              ) else {
+            return
+        }
+        let shareAttachmentsDir = groupURL
+            .appendingPathComponent("share-import-attachments", isDirectory: true)
+            .standardizedFileURL
+        let allowedPrefix = shareAttachmentsDir.path.hasSuffix("/")
+            ? shareAttachmentsDir.path
+            : shareAttachmentsDir.path + "/"
+        let fm = FileManager.default
+        for relativePath in Set(relativePaths) {
+            let candidate = groupURL.appendingPathComponent(relativePath, isDirectory: false).standardizedFileURL
+            guard candidate.path.hasPrefix(allowedPrefix) else { continue }
+            if fm.fileExists(atPath: candidate.path) {
+                try? fm.removeItem(at: candidate)
+            }
+        }
     }
 
     /// Removes CloudKit photos/attachments belonging to notes that were permanently deleted.
@@ -320,26 +483,72 @@ final class PersistenceController: ObservableObject {
         for uid in ids {
             guard PendingAssetCleanupQueue.beginRun(uid) else { continue }
             var succeeded = true
+            var hadNonTransientError = false
             do {
                 try await CloudKitAssetService.shared.deleteNotePhotosForNote(noteID: uid)
             } catch {
                 succeeded = false
+                if !Self.isTransientCleanupError(error) {
+                    hadNonTransientError = true
+                }
                 logger.error("Photo cleanup failed for deleted note \(uid.uuidString): \(error.localizedDescription)")
             }
             do {
                 try await CloudKitAssetService.shared.deleteNoteAttachmentsForNote(noteID: uid)
             } catch {
                 succeeded = false
+                if !Self.isTransientCleanupError(error) {
+                    hadNonTransientError = true
+                }
                 logger.error("Attachment cleanup failed for deleted note \(uid.uuidString): \(error.localizedDescription)")
             }
-            PendingAssetCleanupQueue.endRun(uid, succeeded: succeeded)
+            PendingAssetCleanupQueue.endRun(
+                uid,
+                succeeded: succeeded,
+                isTransientFailure: !succeeded && !hadNonTransientError
+            )
         }
+    }
+
+    private static func isTransientCleanupError(_ error: Error, depth: Int = 0) -> Bool {
+        guard depth < 6 else { return false }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            return true
+        }
+        if nsError.domain == CKErrorDomain, let code = CKError.Code(rawValue: nsError.code) {
+            switch code {
+            case .networkUnavailable, .networkFailure, .serviceUnavailable,
+                 .requestRateLimited, .zoneBusy, .notAuthenticated,
+                 .accountTemporarilyUnavailable, .operationCancelled:
+                return true
+            case .partialFailure:
+                if let partial = nsError.userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: Error],
+                   !partial.isEmpty {
+                    return partial.values.allSatisfy { isTransientCleanupError($0, depth: depth + 1) }
+                }
+                return true
+            default:
+                return false
+            }
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isTransientCleanupError(underlying, depth: depth + 1)
+        }
+        return false
     }
 
     func save() {
         let context = container.viewContext
         guard context.hasChanges else { return }
-        
+
+        for object in context.insertedObjects {
+            object.ensureCloudKitMetadata()
+        }
+        for object in context.updatedObjects {
+            object.stampModifiedDateIfContentChanged()
+        }
+
         do {
             try context.save()
             pingSyncToPeers()
@@ -348,23 +557,21 @@ final class PersistenceController: ObservableObject {
             ErrorHandlingService.shared.handleError(error, context: "Could not save your changes")
         }
     }
-    
+
     /// Enhanced save that ensures CloudKit metadata is set and triggers sync
     func saveWithSync() {
         let context = container.viewContext
-        
+
         for object in context.insertedObjects {
             object.ensureCloudKitMetadata()
         }
-        
+
         for object in context.updatedObjects {
-            if object.responds(to: Selector(("modifiedDate"))) {
-                object.setValue(Date(), forKey: "modifiedDate")
-            }
+            object.stampModifiedDateIfContentChanged()
         }
-        
+
         guard context.hasChanges else { return }
-        
+
         do {
             try context.save()
             pingSyncToPeers()
@@ -380,8 +587,9 @@ final class PersistenceController: ObservableObject {
 
     func refreshFromCloud() {
         let context = container.viewContext
-        context.refreshAllObjects()
-        try? context.setQueryGenerationFrom(.current)
+        context.perform {
+            context.refreshAllObjects()
+        }
     }
 
     /// Forces an immediate CloudKit sync cycle (e.g. when the app becomes active).
@@ -404,14 +612,14 @@ final class PersistenceController: ObservableObject {
         SyncPing.send()
     }
 
-    /// Refreshes the view context query generation so changes imported by
-    /// `NSPersistentCloudKitContainer` are immediately visible, without mutating
-    /// user records or causing KVS ping-pong loops.
+    /// Refreshes viewContext objects so changes imported by `NSPersistentCloudKitContainer`
+    /// are immediately reflected without pinning a query generation or causing KVS ping-pong loops.
     private func performForceCloudKitSync() {
         let context = container.viewContext
         context.perform {
-            try? context.setQueryGenerationFrom(.current)
+            context.refreshAllObjects()
         }
+        NotificationCenter.default.post(name: .cloudKitDataRefreshed, object: nil)
     }
 
     func backgroundContext() -> NSManagedObjectContext {
@@ -420,18 +628,18 @@ final class PersistenceController: ObservableObject {
         context.automaticallyMergesChangesFromParent = true
         return context
     }
-    
-    /// After the store loads: sync daily flags when data is already present; if the store is empty, defer creation briefly so CloudKit can impor...
+
+    /// After the store loads: sync daily flags when data is already present; if the store is empty, defer creation briefly so CloudKit can import first.
     func ensureDailyJournalBooksConfiguredAfterPersistentStoreLoad() {
         scheduleDailyJournalEnsure(deferEmptyStoreCreate: true)
     }
-    
+
     func ensureDailyJournalBooksConfiguredFromBookshelf() {
         // Same defer-when-empty behavior as store-load so we don't create a local
         // Daily Journal before CloudKit has a chance to import the real one.
         scheduleDailyJournalEnsure(deferEmptyStoreCreate: true)
     }
-    
+
     private func scheduleDailyJournalEnsure(deferEmptyStoreCreate: Bool) {
         let context = container.viewContext
         var bookCount = 0
@@ -440,24 +648,45 @@ final class PersistenceController: ObservableObject {
         }
         dailyJournalEnsureWorkItem?.cancel()
 
-        let delay: TimeInterval = (deferEmptyStoreCreate && bookCount == 0) ? 1.5 : 0.0
+        // Wait longer on an empty store so CloudKit initial import has time to deliver existing books.
+        let delay: TimeInterval = (deferEmptyStoreCreate && bookCount == 0) ? 4.0 : 0.0
         let item = DispatchWorkItem { [weak self] in
             self?.runDailyJournalEnsure()
         }
         dailyJournalEnsureWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
-    
-    private func runDailyJournalEnsure() {
-// Prevent concurrent ensures from racing and creating duplicates.
-        guard !isRunningDailyJournalEnsure else { return }
-        isRunningDailyJournalEnsure = true
-        defer { isRunningDailyJournalEnsure = false }
 
-        let context = container.viewContext
+    private func scheduleDailyJournalEnsureAfterImport() {
+        dailyJournalEnsureWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.runDailyJournalEnsure()
+        }
+        dailyJournalEnsureWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: item)
+    }
+
+    private func runDailyJournalEnsure() {
+        // Prevent concurrent ensures from racing and creating duplicates.
+        dailyJournalEnsureLock.lock()
+        guard !isRunningDailyJournalEnsure else {
+            dailyJournalEnsureLock.unlock()
+            return
+        }
+        isRunningDailyJournalEnsure = true
+        dailyJournalEnsureLock.unlock()
+
+        let context = backgroundContext()
         let key = JournalDailyDefaults.bookIDUserDefaultsKey
-        
-        context.performAndWait {
+
+        context.perform { [weak self] in
+            guard let self = self else { return }
+            defer {
+                self.dailyJournalEnsureLock.lock()
+                self.isRunningDailyJournalEnsure = false
+                self.dailyJournalEnsureLock.unlock()
+            }
+
             let fetchRequest: NSFetchRequest<JournalBook> = JournalBook.fetchRequest()
             fetchRequest.sortDescriptors = [NSSortDescriptor(keyPath: \JournalBook.createdDate, ascending: true)]
             let books = (try? context.fetch(fetchRequest)) ?? []
@@ -466,113 +695,142 @@ final class PersistenceController: ObservableObject {
                 book.title?.localizedCaseInsensitiveCompare("Daily Journal") == .orderedSame
             }
 
-            var candidates = books.filter { $0.isDailyJournal || isTitledDaily($0) }
-            // Include the locally remembered book (covers a renamed daily book whose flag
-            // was clobbered by a sync from another device).
-            if let stored = UserDefaults.standard.string(forKey: key),
-               let uuid = UUID(uuidString: stored),
-               let storedBook = books.first(where: { $0.id == uuid }),
-               !candidates.contains(where: { $0.objectID == storedBook.objectID }) {
-                candidates.append(storedBook)
+            // Actual system daily journals explicitly flagged with `isDailyJournal == true`.
+            let flaggedDailyBooks = books.filter { $0.isDailyJournal }
+
+            // Locally remembered daily book (covers a renamed daily book whose flag was clobbered by sync).
+            let storedDailyBook: JournalBook? = {
+                guard let stored = UserDefaults.standard.string(forKey: key),
+                      let uuid = UUID(uuidString: stored) else { return nil }
+                return books.first(where: { $0.id == uuid })
+            }()
+
+            var systemCandidates = flaggedDailyBooks
+            if let storedDailyBook,
+               !systemCandidates.contains(where: { $0.objectID == storedDailyBook.objectID }) {
+                systemCandidates.append(storedDailyBook)
             }
 
-            if candidates.isEmpty {
-                let j = JournalBook(context: context)
-                j.title = "Daily Journal"
-                j.color = "#2E7D32"
-                j.id = UUID()
-                j.createdDate = Date()
-                j.modifiedDate = Date()
-                j.isDailyJournal = true
-                for b in books {
-                    b.isDailyJournal = false
+            if !systemCandidates.isEmpty {
+                // Deterministic winner (prefer flagged books, oldest createdDate, tie-broken by UUID)
+                // so every synced device converges on the same book.
+                let winnerPool = flaggedDailyBooks.isEmpty ? systemCandidates : flaggedDailyBooks
+                let chosen = winnerPool.min { a, b in
+                    let da = a.createdDate ?? .distantFuture
+                    let db = b.createdDate ?? .distantFuture
+                    if da != db { return da < db }
+                    return (a.id?.uuidString ?? "") < (b.id?.uuidString ?? "")
+                }!
+
+                // Only deduplicate actual system daily journals (`isDailyJournal == true`).
+                // Never delete user-created custom books that merely share the title "Daily Journal".
+                var mergedEntries = false
+                for dupe in flaggedDailyBooks where dupe.objectID != chosen.objectID {
+                    if let entries = dupe.entries as? Set<JournalEntry> {
+                        for entry in entries {
+                            entry.book = chosen
+                        }
+                        mergedEntries = mergedEntries || !entries.isEmpty
+                    }
+                    context.delete(dupe)
                 }
+
+                for b in books where !b.isDeleted {
+                    let shouldBeDaily = (b.objectID == chosen.objectID)
+                    if b.isDailyJournal != shouldBeDaily {
+                        b.isDailyJournal = shouldBeDaily
+                        b.modifiedDate = Date()
+                    }
+                }
+
                 if context.hasChanges {
                     do {
                         try context.save()
-                        if let id = j.id?.uuidString {
-                            UserDefaults.standard.set(id, forKey: key)
-                        }
                     } catch {
-                        self.logger.error("runDailyJournalEnsure: save failed for new daily journal: \(error.localizedDescription)")
-                        context.rollback()
+                        self.logger.error("runDailyJournalEnsure: save failed: \(error.localizedDescription)")
+                        return
                     }
+                }
+                if mergedEntries {
+                    chosen.recomputeStreaks(in: context)
+                }
+                if let chosenID = chosen.id?.uuidString {
+                    UserDefaults.standard.set(chosenID, forKey: key)
                 }
                 return
             }
 
-            // Pick the winner deterministically (oldest createdDate, tie-broken by UUID)
-            // so every synced device converges on the same book instead of each device
-            // flagging its own copy via its local UserDefaults.
-            let chosen = candidates.min { a, b in
+            // Legacy migration: no book has `isDailyJournal == true` yet; if an unmarked book is titled
+            // "Daily Journal", adopt the oldest one without deleting any user-created books.
+            if let legacyChosen = books.filter({ isTitledDaily($0) }).min(by: { a, b in
                 let da = a.createdDate ?? .distantFuture
                 let db = b.createdDate ?? .distantFuture
                 if da != db { return da < db }
                 return (a.id?.uuidString ?? "") < (b.id?.uuidString ?? "")
-            }!
-
-            // Merge duplicate "Daily Journal" books (created by sync races on other
-            // devices or fresh installs) into the winner, then delete the duplicates.
-            var mergedEntries = false
-            for dupe in candidates where dupe.objectID != chosen.objectID && isTitledDaily(dupe) {
-                if let entries = dupe.entries as? Set<JournalEntry> {
-                    for entry in entries {
-                        entry.book = chosen
+            }) {
+                legacyChosen.isDailyJournal = true
+                legacyChosen.modifiedDate = Date()
+                if context.hasChanges {
+                    do {
+                        try context.save()
+                    } catch {
+                        self.logger.error("runDailyJournalEnsure: legacy migration save failed: \(error.localizedDescription)")
+                        return
                     }
-                    mergedEntries = mergedEntries || !entries.isEmpty
                 }
-                context.delete(dupe)
+                if let chosenID = legacyChosen.id?.uuidString {
+                    UserDefaults.standard.set(chosenID, forKey: key)
+                }
+                return
             }
 
-            for b in books where !b.isDeleted {
-                let isDaily = (b.objectID == chosen.objectID)
-                if b.isDailyJournal != isDaily {
-                    b.isDailyJournal = isDaily
-                    b.modifiedDate = Date()
+            // No daily journal exists yet — create one.
+            let j = JournalBook(context: context)
+            j.title = "Daily Journal"
+            j.color = "#2E7D32"
+            j.id = UUID()
+            j.createdDate = Date()
+            j.modifiedDate = Date()
+            j.isDailyJournal = true
+            do {
+                try context.save()
+                if let id = j.id?.uuidString {
+                    UserDefaults.standard.set(id, forKey: key)
                 }
-            }
-
-            if context.hasChanges {
-                do {
-                    try context.save()
-                } catch {
-                    self.logger.error("runDailyJournalEnsure: save failed: \(error.localizedDescription)")
-                    context.rollback()
-                    return
-                }
-            }
-            // Recompute only after the merge is saved: the streak query reads saved rows,
-            // so before the save it still saw the moved entries under the deleted duplicate book.
-            if mergedEntries {
-                chosen.recomputeStreaks(in: context)
-            }
-            if let chosenID = chosen.id?.uuidString {
-                UserDefaults.standard.set(chosenID, forKey: key)
+            } catch {
+                self.logger.error("runDailyJournalEnsure: save failed for new daily journal: \(error.localizedDescription)")
             }
         }
     }
-    
-    /// Migrate existing WantToWatchItem records to set mediaCategory based on isMovie Runs on background context to avoid interfering with Cloud...
+
+    private static let wantToWatchMigrationKey = "migration.wantToWatch.mediaCategory.v1"
+
+    /// Migrate existing WantToWatchItem records to set mediaCategory based on isMovie.
+    /// Runs once on a background context once items exist so subsequent launches skip scanning.
     private func migrateWantToWatchItemsIfNeeded() {
+        if UserDefaults.standard.bool(forKey: Self.wantToWatchMigrationKey) {
+            return
+        }
         let context = backgroundContext()
         context.perform {
+            let totalCount = (try? context.count(for: WantToWatchItem.fetchRequest())) ?? 0
+            guard totalCount > 0 else { return }
+
             let fetchRequest: NSFetchRequest<WantToWatchItem> = WantToWatchItem.fetchRequest()
-            
             fetchRequest.predicate = NSPredicate(format: "mediaCategory == nil OR mediaCategory == ''")
-            
+
             do {
                 let itemsToMigrate = try context.fetch(fetchRequest)
-                
                 if !itemsToMigrate.isEmpty {
                     for item in itemsToMigrate {
                         item.mediaCategory = item.isMovie ? "movie" : "tv"
                         item.modifiedDate = Date()
                     }
-                    
                     if context.hasChanges {
                         try context.save()
                     }
                 }
+                UserDefaults.standard.set(true, forKey: Self.wantToWatchMigrationKey)
             } catch {
                 self.logger.error("Failed to migrate WantToWatchItem records: \(error.localizedDescription)")
             }
@@ -580,51 +838,58 @@ final class PersistenceController: ObservableObject {
     }
 
     private static let schemaFixupsVersion = 1
+    private static let recipeFavoritesMigrationKey = "migration.schemaFixups.recipeFavorites.v1"
 
     private func migrateInkSlateSchemaFixupsIfNeeded() {
-        let guardKey = "migration.schemaFixups.version"
-        let currentVersion = Self.schemaFixupsVersion
-        if UserDefaults.standard.integer(forKey: guardKey) == currentVersion {
-            return
-        }
-        guard !isRunningSchemaFixups else { return }
+        let now = Date()
+        guard !isRunningSchemaFixups, now.timeIntervalSince(lastSchemaFixupsRun) >= 5.0 else { return }
         isRunningSchemaFixups = true
+        lastSchemaFixupsRun = now
+
+        let legacyGuardKey = "migration.schemaFixups.version"
+        let alreadyRanRecipeFavoriteBackfill =
+            UserDefaults.standard.bool(forKey: Self.recipeFavoritesMigrationKey)
+            || UserDefaults.standard.integer(forKey: legacyGuardKey) >= Self.schemaFixupsVersion
 
         let context = backgroundContext()
-        context.perform {
+        context.perform { [weak self] in
+            guard let self = self else { return }
             defer {
                 DispatchQueue.main.async {
                     self.isRunningSchemaFixups = false
                 }
             }
             do {
-                let totalRecords =
-                    ((try? context.count(for: Recipe.fetchRequest())) ?? 0) +
-                    ((try? context.count(for: BudgetItem.fetchRequest())) ?? 0) +
-                    ((try? context.count(for: MindMapNode.fetchRequest())) ?? 0) +
-                    ((try? context.count(for: Notes.fetchRequest())) ?? 0)
-                // Don't mark migration complete on an empty fresh-install store before CloudKit imports.
-                guard totalRecords > 0 else { return }
-
-// Recipe: set isFavorite for legacy high ratings (threshold matches this migration).
-                let favoriteThreshold: Int16 = 4
-                let recipes: [Recipe] = try context.fetch(Recipe.fetchRequest())
-                for recipe in recipes where recipe.isFavorite == false && recipe.rating >= favoriteThreshold {
-                    recipe.isFavorite = true
+                // One-time Recipe favorite backfill (run only once recipes exist so a user's manual
+                // unfavoriting is never overwritten by later imports, and fetch with a tight predicate).
+                if !alreadyRanRecipeFavoriteBackfill {
+                    let recipeCount = (try? context.count(for: Recipe.fetchRequest())) ?? 0
+                    if recipeCount > 0 {
+                        let favoriteThreshold: Int16 = 4
+                        let recipeFetch: NSFetchRequest<Recipe> = Recipe.fetchRequest()
+                        recipeFetch.predicate = NSPredicate(format: "isFavorite == NO AND rating >= %d", favoriteThreshold)
+                        for recipe in try context.fetch(recipeFetch) {
+                            recipe.isFavorite = true
+                        }
+                        UserDefaults.standard.set(true, forKey: Self.recipeFavoritesMigrationKey)
+                    }
                 }
 
+                // Idempotent structural fixups with tight predicates so multi-batch CloudKit imports
+                // are never locked out after an initial partial batch.
                 let incomeName = "Monthly Income"
                 let incomeFetch: NSFetchRequest<BudgetItem> = BudgetItem.fetchRequest()
-                incomeFetch.predicate = NSPredicate(format: "name == %@ AND subcategory == nil", incomeName)
+                incomeFetch.predicate = NSPredicate(format: "name == %@ AND subcategory == nil AND isIncome == NO", incomeName)
                 for item in try context.fetch(incomeFetch) {
                     item.isIncome = true
                 }
 
-// Mind map: attach orphan nodes to their owning map for search.
+                // Mind map: attach orphan nodes to their owning map for search (cycle-guarded).
                 let orphanRequest: NSFetchRequest<MindMapNode> = MindMapNode.fetchRequest()
                 orphanRequest.predicate = NSPredicate(format: "mindMap == nil")
                 let orphanNodes = try context.fetch(orphanRequest)
                 for node in orphanNodes {
+                    var visited = Set<NSManagedObjectID>([node.objectID])
                     var walk: MindMapNode? = node.parent
                     var owning: MindMap?
                     while let cur = walk {
@@ -632,6 +897,7 @@ final class PersistenceController: ObservableObject {
                             owning = m
                             break
                         }
+                        guard visited.insert(cur.objectID).inserted else { break }
                         walk = cur.parent
                     }
                     if let owning {
@@ -645,7 +911,7 @@ final class PersistenceController: ObservableObject {
                     note.deletedDate = note.modifiedDate ?? note.createdDate ?? Date()
                 }
 
-// Notes: stable IDs for CloudKit NotePhoto and hydrator metadata.
+                // Notes: stable IDs for CloudKit NotePhoto and hydrator metadata.
                 let notesMissingID: NSFetchRequest<Notes> = Notes.fetchRequest()
                 notesMissingID.predicate = NSPredicate(format: "id == nil")
                 for note in try context.fetch(notesMissingID) {
@@ -656,7 +922,6 @@ final class PersistenceController: ObservableObject {
                 if context.hasChanges {
                     try context.save()
                 }
-                UserDefaults.standard.set(currentVersion, forKey: guardKey)
             } catch {
                 self.logger.error("migrateInkSlateSchemaFixupsIfNeeded failed: \(error.localizedDescription)")
             }
@@ -667,6 +932,12 @@ final class PersistenceController: ObservableObject {
         let context = container.viewContext
         context.perform {
             guard context.hasChanges else { return }
+            for object in context.insertedObjects {
+                object.ensureCloudKitMetadata()
+            }
+            for object in context.updatedObjects {
+                object.stampModifiedDateIfContentChanged()
+            }
             do {
                 try context.save()
                 self.pingSyncToPeers()
@@ -675,19 +946,19 @@ final class PersistenceController: ObservableObject {
             }
         }
     }
-    
+
     func batchSave(debounceTime: TimeInterval = 2.0) {
         batchSaveWorkItem?.cancel()
-        
+
         let workItem = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.saveInBackground()
         }
         batchSaveWorkItem = workItem
-        
+
         DispatchQueue.main.asyncAfter(deadline: .now() + debounceTime, execute: workItem)
     }
-    
+
     private var batchSaveWorkItem: DispatchWorkItem?
     private var forceCloudKitSyncWorkItem: DispatchWorkItem?
     private let forceCloudKitSyncDebounce: TimeInterval = 1.5
@@ -722,6 +993,18 @@ enum CloudKitStatus: Equatable {
         }
     }
 
+    var accessibilityDescription: String {
+        switch self {
+        case .available: return "Synced with iCloud"
+        case .noAccount: return "No iCloud account"
+        case .temporarilyUnavailable: return "iCloud temporarily unavailable"
+        case .restricted: return "iCloud account restricted"
+        case .couldNotDetermine: return "Cannot determine iCloud status"
+        case .unknown: return "Checking iCloud status"
+        case .error: return "iCloud sync error"
+        }
+    }
+
     var isAvailable: Bool { self == .available }
 
     /// True only when iCloud backup is *known* to be unavailable
@@ -733,7 +1016,7 @@ enum CloudKitStatus: Equatable {
             return false
         }
     }
-    
+
     var systemImage: String {
         switch self {
         case .available: return "icloud.fill"
@@ -767,7 +1050,8 @@ extension Notification.Name {
 // MARK: - Pending CloudKit asset cleanup
 
 /// Note IDs whose CloudKit photo/attachment cleanup has not succeeded yet.
-/// Stored as `[noteUUID: failedAttempts]` in UserDefaults; entries are dropped after `maxAttempts` failures.
+/// Stored as `[noteUUID: failedAttempts]` in UserDefaults; entries are dropped only after
+/// `maxAttempts` non-transient failures (offline / unauthenticated / throttling errors do not burn attempts).
 private enum PendingAssetCleanupQueue {
     private static let key = "InkSlate.PendingNoteAssetCleanups"
     private static let maxAttempts = 5
@@ -804,12 +1088,17 @@ private enum PendingAssetCleanupQueue {
         return running.insert(id).inserted
     }
 
-    static func endRun(_ id: UUID, succeeded: Bool) {
+    static func endRun(_ id: UUID, succeeded: Bool, isTransientFailure: Bool = false) {
         lock.lock(); defer { lock.unlock() }
         running.remove(id)
         var items = load()
         if succeeded {
             items.removeValue(forKey: id.uuidString)
+        } else if isTransientFailure {
+            // Preserve the job without incrementing the failure counter when offline/throttled/signed out.
+            if items[id.uuidString] == nil {
+                items[id.uuidString] = 0
+            }
         } else if let attempts = items[id.uuidString] {
             if attempts + 1 >= maxAttempts {
                 items.removeValue(forKey: id.uuidString)

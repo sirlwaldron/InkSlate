@@ -47,94 +47,238 @@ extension EnvironmentValues {
 
 // MARK: - Minimalist Design System
 struct DesignSystem {
-    
+
     // MARK: - Colors
     struct Colors {
         static var accent: Color {
             #if canImport(UIKit)
             return Color(UIColor { traitCollection in
-                UIColor(ThemeService.shared.accentColor).resolvedColor(with: traitCollection)
+                UIColor(ThemeService.currentAccentTheme.adaptiveAccentColor)
+                    .resolvedColor(with: traitCollection)
             })
             #elseif canImport(AppKit)
             return Color(nsColor: NSColor(name: nil) { appearance in
                 var resolved: NSColor = .controlAccentColor
                 appearance.performAsCurrentDrawingAppearance {
-                    let base = NSColor(ThemeService.shared.accentColor)
+                    let base = NSColor(ThemeService.currentAccentTheme.adaptiveAccentColor)
                     resolved = base.usingColorSpace(.sRGB) ?? base
                 }
                 return resolved
             })
             #else
-            return ThemeService.shared.accentColor
+            return ThemeService.currentAccentTheme.adaptiveAccentColor
             #endif
         }
         static var accentLight: Color { accent.opacity(0.75) }
         static var accentDark: Color { accent.opacity(0.95) }
-        
-        
+
         static let background = Color(light: Color(red: 0.98, green: 0.98, blue: 0.98),
-                                     dark: Color(red: 0.1, green: 0.1, blue: 0.1))
-        static let backgroundSecondary = Color(light: Color(red: 0.96, green: 0.96, blue: 0.96),
-                                              dark: Color(red: 0.15, green: 0.15, blue: 0.15))
-        static let backgroundTertiary = Color(light: Color(red: 0.94, green: 0.94, blue: 0.94),
-                                             dark: Color(red: 0.2, green: 0.2, blue: 0.2))
-        static let surface = Color(light: .white,
-                                  dark: Color(red: 0.12, green: 0.12, blue: 0.12))
-        
-        static let textPrimary = Color(light: Color(red: 0.15, green: 0.15, blue: 0.15),
-                                      dark: Color(red: 0.95, green: 0.95, blue: 0.95))
-        static let textSecondary = Color(light: Color(red: 0.45, green: 0.45, blue: 0.45),
-                                        dark: Color(red: 0.65, green: 0.65, blue: 0.65))
-        static let textTertiary = Color(light: Color(red: 0.65, green: 0.65, blue: 0.65),
-                                       dark: Color(red: 0.45, green: 0.45, blue: 0.45))
-        static let textInverse = Color(light: .white,
                                       dark: Color(red: 0.1, green: 0.1, blue: 0.1))
-        
-        static let success = Color(light: Color(red: 0.3, green: 0.5, blue: 0.3),
-                                  dark: Color(red: 0.4, green: 0.7, blue: 0.4))
-        static let warning = Color(light: Color(red: 0.6, green: 0.5, blue: 0.3),
-                                  dark: Color(red: 0.8, green: 0.7, blue: 0.4))
-        static let error = Color(light: Color(red: 0.6, green: 0.4, blue: 0.4),
-                                dark: Color(red: 0.8, green: 0.5, blue: 0.5))
-        static let info = Color(light: Color(red: 0.3, green: 0.4, blue: 0.5),
-                               dark: Color(red: 0.4, green: 0.5, blue: 0.7))
-        
+        static let backgroundSecondary = Color(light: Color(red: 0.96, green: 0.96, blue: 0.96),
+                                               dark: Color(red: 0.15, green: 0.15, blue: 0.15))
+        static let backgroundTertiary = Color(light: Color(red: 0.94, green: 0.94, blue: 0.94),
+                                              dark: Color(red: 0.2, green: 0.2, blue: 0.2))
+        static let surface = Color(light: .white,
+                                   dark: Color(red: 0.12, green: 0.12, blue: 0.12))
+
+        // WCAG AA (>= 4.5:1) text hierarchy across both Light and Dark surfaces.
+        static let textPrimary = Color(light: Color(red: 0.12, green: 0.12, blue: 0.12),
+                                       dark: Color(red: 0.95, green: 0.95, blue: 0.95))
+        static let textSecondary = Color(light: Color(red: 0.34, green: 0.34, blue: 0.34),
+                                         dark: Color(red: 0.74, green: 0.74, blue: 0.74))
+        static let textTertiary = Color(light: Color(red: 0.42, green: 0.42, blue: 0.42),
+                                        dark: Color(red: 0.64, green: 0.64, blue: 0.64))
+
+        /// Contrasting foreground for text/icons placed on `accent` fills and pills.
+        /// Stays crisp white on saturated accents in both Light and Dark Mode, and switches to
+        /// dark ink only on very bright accents (e.g. Graphite, Sunshine, Mint, Aqua in Dark Mode).
+        static var textInverse: Color {
+            #if canImport(UIKit)
+            return Color(UIColor { traitCollection in
+                let accentColor = UIColor(ThemeService.currentAccentTheme.adaptiveAccentColor)
+                    .resolvedColor(with: traitCollection)
+                return Self.contrastingUIColor(for: accentColor)
+            })
+            #elseif canImport(AppKit)
+            return Color(nsColor: NSColor(name: nil) { appearance in
+                var resolved: NSColor = .white
+                appearance.performAsCurrentDrawingAppearance {
+                    let base = NSColor(ThemeService.currentAccentTheme.adaptiveAccentColor)
+                    let srgb = base.usingColorSpace(.sRGB) ?? base
+                    resolved = Self.contrastingNSColor(for: srgb)
+                }
+                return resolved
+            })
+            #else
+            return .white
+            #endif
+        }
+
+        static let success = Color(light: Color(red: 0.16, green: 0.50, blue: 0.24),
+                                   dark: Color(red: 0.38, green: 0.78, blue: 0.46))
+        static let warning = Color(light: Color(red: 0.62, green: 0.38, blue: 0.04),
+                                   dark: Color(red: 0.95, green: 0.72, blue: 0.30))
+        static let error = Color(light: Color(red: 0.76, green: 0.15, blue: 0.18),
+                                 dark: Color(red: 0.96, green: 0.38, blue: 0.38))
+        static let destructiveFill = Color(light: Color(red: 0.76, green: 0.15, blue: 0.18),
+                                           dark: Color(red: 0.80, green: 0.20, blue: 0.22))
+        static let info = Color(light: Color(red: 0.16, green: 0.38, blue: 0.64),
+                                dark: Color(red: 0.45, green: 0.68, blue: 0.96))
+
         static let border = Color(light: Color(red: 0.88, green: 0.88, blue: 0.88),
-                                 dark: Color(red: 0.25, green: 0.25, blue: 0.25))
+                                  dark: Color(red: 0.25, green: 0.25, blue: 0.25))
         static let borderLight = Color(light: Color(red: 0.92, green: 0.92, blue: 0.92),
-                                      dark: Color(red: 0.2, green: 0.2, blue: 0.2))
+                                       dark: Color(red: 0.2, green: 0.2, blue: 0.2))
+
+        private static func relativeLuminance(r: CGFloat, g: CGFloat, b: CGFloat) -> CGFloat {
+            func linearize(_ c: CGFloat) -> CGFloat {
+                c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+        }
+
+        #if canImport(UIKit)
+        private static func contrastingUIColor(for background: UIColor) -> UIColor {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            if !background.getRed(&r, green: &g, blue: &b, alpha: &a) {
+                var w: CGFloat = 0
+                if background.getWhite(&w, alpha: &a) { r = w; g = w; b = w }
+            }
+            return relativeLuminance(r: r, g: g, b: b) > 0.46
+                ? UIColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1)
+                : .white
+        }
+        #elseif canImport(AppKit)
+        private static func contrastingNSColor(for background: NSColor) -> NSColor {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            background.getRed(&r, green: &g, blue: &b, alpha: &a)
+            return relativeLuminance(r: r, g: g, b: b) > 0.46
+                ? NSColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1)
+                : .white
+        }
+        #endif
     }
-    
-    // MARK: - Typography - Minimalist
+
+    // MARK: - Typography - Minimalist (Dynamic Type & HIG minimum floor compliant)
     struct Typography {
         private static var scale: CGFloat {
-            max(0.75, min(1.5, ThemeService.shared.fontSize / 16.0))
+            max(0.75, min(1.5, ThemeService.currentFontSize / 16.0))
         }
 
         private static var design: Font.Design {
-            ThemeService.shared.dynamicFonts ? .default : .monospaced
+            ThemeService.currentUsesSystemFont ? .default : .monospaced
         }
 
-        private static func scaled(_ baseSize: CGFloat, weight: Font.Weight) -> Font {
-            Font.system(size: baseSize * scale, weight: weight, design: design)
+        #if canImport(UIKit)
+        private static func scaled(
+            _ baseSize: CGFloat,
+            minSize: CGFloat,
+            weight: Font.Weight,
+            textStyle: UIFont.TextStyle
+        ) -> Font {
+            let preferredBase = max(minSize, baseSize * scale)
+            let dynamicSize = UIFontMetrics(forTextStyle: textStyle).scaledValue(for: preferredBase)
+            return Font.system(size: max(minSize, dynamicSize), weight: weight, design: design)
+        }
+        #else
+        private static func scaled(
+            _ baseSize: CGFloat,
+            minSize: CGFloat,
+            weight: Font.Weight
+        ) -> Font {
+            let preferredBase = max(minSize, baseSize * scale)
+            return Font.system(size: preferredBase, weight: weight, design: design)
+        }
+        #endif
+
+        static var largeTitle: Font {
+            #if canImport(UIKit)
+            return scaled(26, minSize: 22, weight: .light, textStyle: .largeTitle)
+            #else
+            return scaled(26, minSize: 22, weight: .light)
+            #endif
+        }
+        static var title1: Font {
+            #if canImport(UIKit)
+            return scaled(22, minSize: 18, weight: .light, textStyle: .title1)
+            #else
+            return scaled(22, minSize: 18, weight: .light)
+            #endif
+        }
+        static var title2: Font {
+            #if canImport(UIKit)
+            return scaled(19, minSize: 16, weight: .light, textStyle: .title2)
+            #else
+            return scaled(19, minSize: 16, weight: .light)
+            #endif
+        }
+        static var title3: Font {
+            #if canImport(UIKit)
+            return scaled(17, minSize: 15, weight: .regular, textStyle: .title3)
+            #else
+            return scaled(17, minSize: 15, weight: .regular)
+            #endif
         }
 
-        static var largeTitle: Font { scaled(24, weight: .light) }
-        static var title1: Font { scaled(20, weight: .light) }
-        static var title2: Font { scaled(18, weight: .light) }
-        static var title3: Font { scaled(16, weight: .regular) }
-        
-        static var headline: Font { scaled(14, weight: .medium) }
-        static var body: Font { scaled(15, weight: .regular) }
-        static var callout: Font { scaled(12, weight: .regular) }
-        static var subheadline: Font { scaled(11, weight: .regular) }
-        static var footnote: Font { scaled(10, weight: .regular) }
-        static var caption: Font { scaled(9, weight: .regular) }
-        
-        static var button: Font { scaled(12, weight: .medium) }
-        static var tabBar: Font { scaled(8, weight: .regular) }
+        static var headline: Font {
+            #if canImport(UIKit)
+            return scaled(15, minSize: 13, weight: .medium, textStyle: .headline)
+            #else
+            return scaled(15, minSize: 13, weight: .medium)
+            #endif
+        }
+        static var body: Font {
+            #if canImport(UIKit)
+            return scaled(15, minSize: 13, weight: .regular, textStyle: .body)
+            #else
+            return scaled(15, minSize: 13, weight: .regular)
+            #endif
+        }
+        static var callout: Font {
+            #if canImport(UIKit)
+            return scaled(13.5, minSize: 12, weight: .regular, textStyle: .callout)
+            #else
+            return scaled(13.5, minSize: 12, weight: .regular)
+            #endif
+        }
+        static var subheadline: Font {
+            #if canImport(UIKit)
+            return scaled(13, minSize: 11.5, weight: .regular, textStyle: .subheadline)
+            #else
+            return scaled(13, minSize: 11.5, weight: .regular)
+            #endif
+        }
+        static var footnote: Font {
+            #if canImport(UIKit)
+            return scaled(12, minSize: 11, weight: .regular, textStyle: .footnote)
+            #else
+            return scaled(12, minSize: 11, weight: .regular)
+            #endif
+        }
+        static var caption: Font {
+            #if canImport(UIKit)
+            return scaled(11.5, minSize: 11, weight: .regular, textStyle: .caption1)
+            #else
+            return scaled(11.5, minSize: 11, weight: .regular)
+            #endif
+        }
+
+        static var button: Font {
+            #if canImport(UIKit)
+            return scaled(14, minSize: 12, weight: .medium, textStyle: .callout)
+            #else
+            return scaled(14, minSize: 12, weight: .medium)
+            #endif
+        }
+        static var tabBar: Font {
+            #if canImport(UIKit)
+            return scaled(10.5, minSize: 10, weight: .regular, textStyle: .caption2)
+            #else
+            return scaled(10.5, minSize: 10, weight: .regular)
+            #endif
+        }
     }
-    
+
     // MARK: - Spacing - Minimalist
     struct Spacing {
         static let xs: CGFloat = 2
@@ -144,7 +288,7 @@ struct DesignSystem {
         static let xl: CGFloat = 16
         static let xxl: CGFloat = 24
     }
-    
+
     // MARK: - Corner Radius - Minimalist
     struct CornerRadius {
         static let xs: CGFloat = 2
@@ -154,15 +298,15 @@ struct DesignSystem {
         static let xl: CGFloat = 10
         static let xxl: CGFloat = 12
     }
-    
+
     // MARK: - Shadows - Minimalist (Dark Mode Adaptive)
     struct Shadows {
-        static let small = Color(light: Color.black.opacity(0.05), 
-                                dark: Color.black.opacity(0.3))
-        static let medium = Color(light: Color.black.opacity(0.08), 
-                                 dark: Color.black.opacity(0.4))
-        static let large = Color(light: Color.black.opacity(0.12), 
-                                dark: Color.black.opacity(0.5))
+        static let small = Color(light: Color.black.opacity(0.05),
+                                 dark: Color.black.opacity(0.3))
+        static let medium = Color(light: Color.black.opacity(0.08),
+                                  dark: Color.black.opacity(0.4))
+        static let large = Color(light: Color.black.opacity(0.12),
+                                 dark: Color.black.opacity(0.5))
     }
 }
 
@@ -170,7 +314,7 @@ struct DesignSystem {
 struct MinimalistButtonStyle: ButtonStyle {
     let variant: ButtonVariant
     let size: ButtonSize
-    
+
     enum ButtonVariant {
         case primary
         case secondary
@@ -178,13 +322,13 @@ struct MinimalistButtonStyle: ButtonStyle {
         case destructive
         case ghost
     }
-    
+
     enum ButtonSize {
         case small
         case medium
         case large
     }
-    
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(buttonFont)
@@ -200,7 +344,7 @@ struct MinimalistButtonStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
             .animation(.easeInOut(duration: 0.1), value: configuration.isPressed)
     }
-    
+
     private var buttonFont: Font {
         switch size {
         case .small: return DesignSystem.Typography.caption
@@ -208,7 +352,7 @@ struct MinimalistButtonStyle: ButtonStyle {
         case .large: return DesignSystem.Typography.callout
         }
     }
-    
+
     private var horizontalPadding: CGFloat {
         switch size {
         case .small: return DesignSystem.Spacing.sm
@@ -216,7 +360,7 @@ struct MinimalistButtonStyle: ButtonStyle {
         case .large: return DesignSystem.Spacing.lg
         }
     }
-    
+
     private var verticalPadding: CGFloat {
         switch size {
         case .small: return DesignSystem.Spacing.xs
@@ -224,27 +368,27 @@ struct MinimalistButtonStyle: ButtonStyle {
         case .large: return DesignSystem.Spacing.md
         }
     }
-    
+
     private var foregroundColor: Color {
         switch variant {
         case .primary: return DesignSystem.Colors.textInverse
         case .secondary: return DesignSystem.Colors.accent
         case .tertiary: return DesignSystem.Colors.textPrimary
-        case .destructive: return DesignSystem.Colors.textInverse
+        case .destructive: return .white
         case .ghost: return DesignSystem.Colors.accent
         }
     }
-    
+
     private var backgroundColor: Color {
         switch variant {
         case .primary: return DesignSystem.Colors.accent
         case .secondary: return DesignSystem.Colors.surface
         case .tertiary: return DesignSystem.Colors.backgroundSecondary
-        case .destructive: return DesignSystem.Colors.error
+        case .destructive: return DesignSystem.Colors.destructiveFill
         case .ghost: return Color.clear
         }
     }
-    
+
     private var borderColor: Color {
         switch variant {
         case .primary: return Color.clear
@@ -254,7 +398,7 @@ struct MinimalistButtonStyle: ButtonStyle {
         case .ghost: return DesignSystem.Colors.border
         }
     }
-    
+
     private var borderWidth: CGFloat {
         switch variant {
         case .primary: return 0
@@ -269,13 +413,13 @@ struct MinimalistButtonStyle: ButtonStyle {
 // MARK: - Minimalist Card Style
 struct MinimalistCardStyle: ViewModifier {
     let variant: CardVariant
-    
+
     enum CardVariant {
         case elevated
         case outlined
         case filled
     }
-    
+
     func body(content: Content) -> some View {
         content
             .background(backgroundColor)
@@ -291,7 +435,7 @@ struct MinimalistCardStyle: ViewModifier {
                 y: shadowOffset
             )
     }
-    
+
     private var backgroundColor: Color {
         switch variant {
         case .elevated: return DesignSystem.Colors.surface
@@ -299,7 +443,7 @@ struct MinimalistCardStyle: ViewModifier {
         case .filled: return DesignSystem.Colors.backgroundSecondary
         }
     }
-    
+
     private var borderColor: Color {
         switch variant {
         case .elevated: return Color.clear
@@ -307,7 +451,7 @@ struct MinimalistCardStyle: ViewModifier {
         case .filled: return Color.clear
         }
     }
-    
+
     private var borderWidth: CGFloat {
         switch variant {
         case .elevated: return 0
@@ -315,7 +459,7 @@ struct MinimalistCardStyle: ViewModifier {
         case .filled: return 0
         }
     }
-    
+
     private var shadowColor: Color {
         switch variant {
         case .elevated: return DesignSystem.Shadows.medium
@@ -323,7 +467,7 @@ struct MinimalistCardStyle: ViewModifier {
         case .filled: return Color.clear
         }
     }
-    
+
     private var shadowRadius: CGFloat {
         switch variant {
         case .elevated: return 4
@@ -331,7 +475,7 @@ struct MinimalistCardStyle: ViewModifier {
         case .filled: return 0
         }
     }
-    
+
     private var shadowOffset: CGFloat {
         switch variant {
         case .elevated: return 2
@@ -344,14 +488,14 @@ struct MinimalistCardStyle: ViewModifier {
 // MARK: - Minimalist Input Field Style
 struct MinimalistInputFieldStyle: TextFieldStyle {
     let state: InputState
-    
+
     enum InputState {
         case normal
         case focused
         case error
         case disabled
     }
-    
+
     func _body(configuration: TextField<Self._Label>) -> some View {
         configuration
             .padding(.horizontal, DesignSystem.Spacing.sm)
@@ -363,7 +507,7 @@ struct MinimalistInputFieldStyle: TextFieldStyle {
                     .stroke(borderColor, lineWidth: borderWidth)
             )
     }
-    
+
     private var backgroundColor: Color {
         switch state {
         case .normal: return DesignSystem.Colors.surface
@@ -372,7 +516,7 @@ struct MinimalistInputFieldStyle: TextFieldStyle {
         case .disabled: return DesignSystem.Colors.backgroundSecondary
         }
     }
-    
+
     private var borderColor: Color {
         switch state {
         case .normal: return DesignSystem.Colors.border
@@ -381,7 +525,7 @@ struct MinimalistInputFieldStyle: TextFieldStyle {
         case .disabled: return DesignSystem.Colors.border
         }
     }
-    
+
     private var borderWidth: CGFloat {
         switch state {
         case .normal: return 0.5
@@ -397,7 +541,7 @@ extension View {
     func minimalistCard(_ variant: MinimalistCardStyle.CardVariant = .outlined) -> some View {
         modifier(MinimalistCardStyle(variant: variant))
     }
-    
+
     func minimalistButton(
         variant: MinimalistButtonStyle.ButtonVariant = .primary,
         size: MinimalistButtonStyle.ButtonSize = .medium
@@ -410,17 +554,25 @@ extension View {
 struct RefreshControl: View {
     @Binding var isRefreshing: Bool
     let onRefresh: () -> Void
-    
+
     var body: some View {
         if isRefreshing {
-            HStack {
+            HStack(spacing: DesignSystem.Spacing.sm) {
                 ProgressView()
                     .scaleEffect(0.8)
-                Text("Refreshing...")
+                Text("Refreshing…")
                     .font(DesignSystem.Typography.caption)
                     .foregroundColor(DesignSystem.Colors.textSecondary)
             }
-            .padding()
+            .padding(DesignSystem.Spacing.sm)
+        } else {
+            Button(action: onRefresh) {
+                Label("Refresh", systemImage: "arrow.clockwise")
+                    .font(DesignSystem.Typography.caption)
+                    .foregroundColor(DesignSystem.Colors.accent)
+            }
+            .buttonStyle(.plain)
+            .padding(DesignSystem.Spacing.sm)
         }
     }
 }
@@ -469,7 +621,7 @@ struct VideoLinkButton: View {
     let rawURL: String
     @Environment(\.openURL) private var openURL
     @Environment(\.inkSlateAppearanceVersion) private var appearanceVersion
-    
+
     var body: some View {
         Button {
             guard let url = MediaLink.url(from: rawURL) else { return }
@@ -480,7 +632,7 @@ struct VideoLinkButton: View {
                     .font(.system(size: 14))
                     .foregroundColor(DesignSystem.Colors.accent)
                     .frame(width: 20)
-                
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Video Link")
                         .font(DesignSystem.Typography.caption)
@@ -490,9 +642,9 @@ struct VideoLinkButton: View {
                         .foregroundColor(DesignSystem.Colors.accent)
                         .lineLimit(1)
                 }
-                
+
                 Spacer()
-                
+
                 Image(systemName: "arrow.up.right")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(DesignSystem.Colors.textTertiary)
@@ -605,9 +757,10 @@ extension View {
     @ViewBuilder
     func inkSlateSheet<Content: View>(
         isPresented: Binding<Bool>,
+        onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping () -> Content
     ) -> some View {
-        sheet(isPresented: isPresented) {
+        sheet(isPresented: isPresented, onDismiss: onDismiss) {
             content().macAdaptiveSheetFrame()
         }
     }
@@ -615,9 +768,10 @@ extension View {
     @ViewBuilder
     func inkSlateSheet<Item: Identifiable, Content: View>(
         item: Binding<Item?>,
+        onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping (Item) -> Content
     ) -> some View {
-        sheet(item: item) { value in
+        sheet(item: item, onDismiss: onDismiss) { value in
             content(value).macAdaptiveSheetFrame()
         }
     }

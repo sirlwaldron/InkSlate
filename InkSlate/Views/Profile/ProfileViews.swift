@@ -1,81 +1,84 @@
 import SwiftUI
 import UniformTypeIdentifiers
+#if canImport(AppKit)
+import AppKit
+#endif
 
 // MARK: - Profile Main View
 struct ProfileMainView: View {
     @State private var showingAbout = false
     @State private var showingCustomization = false
     @EnvironmentObject private var profileService: ProfileService
-    
+
     var body: some View {
-        VStack(spacing: DesignSystem.Spacing.xl) {
-            VStack(spacing: DesignSystem.Spacing.lg) {
-                ZStack {
-                    Circle()
-                        .fill(DesignSystem.Colors.accent.opacity(0.1))
-                        .frame(width: 100, height: 100)
-                    
-                    if let userImage = profileService.userImage {
-                        Image(platformImage: userImage)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
+        ScrollView {
+            VStack(spacing: DesignSystem.Spacing.xl) {
+                VStack(spacing: DesignSystem.Spacing.lg) {
+                    ZStack {
+                        Circle()
+                            .fill(DesignSystem.Colors.accent.opacity(0.1))
                             .frame(width: 100, height: 100)
-                            .clipShape(Circle())
-                    } else {
-                        Image(systemName: profileService.userIcon)
-                            .font(.system(size: 60))
-                            .foregroundColor(DesignSystem.Colors.accent)
+
+                        if let userImage = profileService.userImage {
+                            Image(platformImage: userImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 100, height: 100)
+                                .clipShape(Circle())
+                        } else {
+                            Image(systemName: profileService.userIcon)
+                                .font(.system(size: 60))
+                                .foregroundColor(DesignSystem.Colors.accent)
+                        }
                     }
+
+                    Text(profileService.userName)
+                        .font(DesignSystem.Typography.title1)
+                        .fontWeight(.semibold)
+                        .foregroundColor(DesignSystem.Colors.textPrimary)
                 }
-                
-                Text(profileService.userName)
-                    .font(DesignSystem.Typography.title1)
-                    .fontWeight(.semibold)
-                    .foregroundColor(DesignSystem.Colors.textPrimary)
+
+                VStack(spacing: DesignSystem.Spacing.md) {
+                    Button(action: { showingCustomization = true }) {
+                        HStack {
+                            Image(systemName: "person.circle")
+                                .font(.system(size: 16, weight: .medium))
+                            Text("Customize Profile")
+                                .font(DesignSystem.Typography.body)
+                                .fontWeight(.medium)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 14, weight: .medium))
+                        }
+                        .foregroundColor(DesignSystem.Colors.textPrimary)
+                        .padding(DesignSystem.Spacing.lg)
+                        .background(DesignSystem.Colors.surface)
+                        .minimalistCard(.outlined)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+
+                    Button(action: { showingAbout = true }) {
+                        HStack {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 16, weight: .medium))
+                            Text("About")
+                                .font(DesignSystem.Typography.body)
+                                .fontWeight(.medium)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 14, weight: .medium))
+                        }
+                        .foregroundColor(DesignSystem.Colors.textPrimary)
+                        .padding(DesignSystem.Spacing.lg)
+                        .background(DesignSystem.Colors.surface)
+                        .minimalistCard(.outlined)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
+                .frame(maxWidth: .infinity)
             }
-            
-            VStack(spacing: DesignSystem.Spacing.md) {
-                Button(action: { showingCustomization = true }) {
-                    HStack {
-                        Image(systemName: "person.circle")
-                            .font(.system(size: 16, weight: .medium))
-                        Text("Customize Profile")
-                            .font(DesignSystem.Typography.body)
-                            .fontWeight(.medium)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 14, weight: .medium))
-                    }
-                    .foregroundColor(DesignSystem.Colors.textPrimary)
-                    .padding(DesignSystem.Spacing.lg)
-                    .background(DesignSystem.Colors.surface)
-                    .minimalistCard(.outlined)
-                }
-                .buttonStyle(PlainButtonStyle())
-                
-                Button(action: { showingAbout = true }) {
-                    HStack {
-                        Image(systemName: "info.circle")
-                            .font(.system(size: 16, weight: .medium))
-                        Text("About")
-                            .font(DesignSystem.Typography.body)
-                            .fontWeight(.medium)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 14, weight: .medium))
-                    }
-                    .foregroundColor(DesignSystem.Colors.textPrimary)
-                    .padding(DesignSystem.Spacing.lg)
-                    .background(DesignSystem.Colors.surface)
-                    .minimalistCard(.outlined)
-                }
-                .buttonStyle(PlainButtonStyle())
-            }
-            .frame(maxWidth: .infinity)
-            
-            Spacer()
+            .padding(DesignSystem.Spacing.lg)
         }
-        .padding(DesignSystem.Spacing.lg)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(DesignSystem.Colors.background)
         .navigationTitle("Profile")
@@ -91,7 +94,7 @@ struct ProfileMainView: View {
 
 struct AboutView: View {
     @Environment(\.dismiss) private var dismiss
-    
+
     private var appVersion: String {
         let info = Bundle.main.infoDictionary
         let short = info?["CFBundleShortVersionString"] as? String ?? "—"
@@ -99,58 +102,63 @@ struct AboutView: View {
         if let build, !build.isEmpty { return "\(short) (\(build))" }
         return short
     }
-    
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: DesignSystem.Spacing.xl) {
-                VStack(spacing: DesignSystem.Spacing.lg) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg)
-                            .fill(DesignSystem.Colors.accent.opacity(0.1))
-                            .frame(width: 80, height: 80)
-                        
-                        Image(systemName: "app.fill")
-                            .font(.system(size: 40))
-                            .foregroundColor(DesignSystem.Colors.accent)
+            ScrollView {
+                VStack(spacing: DesignSystem.Spacing.xl) {
+                    VStack(spacing: DesignSystem.Spacing.lg) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg)
+                                .fill(DesignSystem.Colors.accent.opacity(0.1))
+                                .frame(width: 80, height: 80)
+
+                            Image(systemName: "app.fill")
+                                .font(.system(size: 40))
+                                .foregroundColor(DesignSystem.Colors.accent)
+                        }
+
+                        VStack(spacing: DesignSystem.Spacing.sm) {
+                            Text("InkSlate")
+                                .font(DesignSystem.Typography.title1)
+                                .fontWeight(.bold)
+                                .foregroundColor(DesignSystem.Colors.textPrimary)
+
+                            Text("Version \(appVersion)")
+                                .font(DesignSystem.Typography.body)
+                                .foregroundColor(DesignSystem.Colors.textSecondary)
+                        }
                     }
-                    
-                    VStack(spacing: DesignSystem.Spacing.sm) {
-                        Text("InkSlate")
-                            .font(DesignSystem.Typography.title1)
-                            .fontWeight(.bold)
+                    .padding(.top, DesignSystem.Spacing.lg)
+
+                    VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
+                        Text("About InkSlate")
+                            .font(DesignSystem.Typography.title3)
+                            .fontWeight(.semibold)
                             .foregroundColor(DesignSystem.Colors.textPrimary)
-                        
-                        Text("Version \(appVersion)")
+
+                        Text("InkSlate is your personal productivity companion for notes, tasks, journals, budgets, and more. Your content is stored in Core Data on this device, and when you are signed into iCloud with CloudKit enabled for InkSlate, selected data can sync across your Apple devices.")
                             .font(DesignSystem.Typography.body)
                             .foregroundColor(DesignSystem.Colors.textSecondary)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    VStack(spacing: DesignSystem.Spacing.sm) {
+                        Text("Made with ❤️")
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundColor(DesignSystem.Colors.textTertiary)
+
+                        Text("© 2026 InkSlate. All rights reserved.")
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundColor(DesignSystem.Colors.textTertiary)
+                    }
+                    .padding(.top, DesignSystem.Spacing.xxl)
                 }
-                
-                VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
-                    Text("About InkSlate")
-                        .font(DesignSystem.Typography.title3)
-                        .fontWeight(.semibold)
-                        .foregroundColor(DesignSystem.Colors.textPrimary)
-                    
-                    Text("InkSlate is your personal productivity companion for notes, tasks, journals, budgets, and more. Your content is stored in Core Data on this device, and when you are signed into iCloud with CloudKit enabled for InkSlate, selected data can sync across your Apple devices.")
-                        .font(DesignSystem.Typography.body)
-                        .foregroundColor(DesignSystem.Colors.textSecondary)
-                        .multilineTextAlignment(.leading)
-                }
-                
-                Spacer()
-                
-                VStack(spacing: DesignSystem.Spacing.sm) {
-                    Text("Made with ❤️")
-                        .font(DesignSystem.Typography.caption)
-                        .foregroundColor(DesignSystem.Colors.textTertiary)
-                    
-                    Text("© 2026 InkSlate. All rights reserved.")
-                        .font(DesignSystem.Typography.caption)
-                        .foregroundColor(DesignSystem.Colors.textTertiary)
-                }
+                .padding(DesignSystem.Spacing.lg)
+                .frame(maxWidth: .infinity)
             }
-            .padding(DesignSystem.Spacing.lg)
             .background(DesignSystem.Colors.background)
             .navigationTitle("About")
             .inlineNavigationTitle()
@@ -171,7 +179,7 @@ struct AboutView: View {
 struct ProfileCustomizationView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var profileService: ProfileService
-    
+
     @State private var tempUserName: String = ""
     @State private var tempUserIcon: String = ""
     @State private var selectedImage: PlatformImage?
@@ -186,11 +194,13 @@ struct ProfileCustomizationView: View {
     @State private var pendingRemoveHomeBackground = false
     @State private var hasEditedHomeBackgroundTransform = false
     @State private var hasLoadedInitialState = false
+    #if !os(macOS)
     @State private var showingImagePicker = false
     @State private var showingHomeBackgroundPicker = false
     @State private var pendingHomeBackgroundImage: PlatformImage?
+    #endif
     @State private var homeBackgroundEditSession: HomeBackgroundEditSession?
-    
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -200,26 +210,26 @@ struct ProfileCustomizationView: View {
                             .font(DesignSystem.Typography.title1)
                             .fontWeight(.bold)
                             .foregroundColor(DesignSystem.Colors.textPrimary)
-                        
+
                         Text("Personalize your InkSlate experience")
                             .font(DesignSystem.Typography.body)
                             .foregroundColor(DesignSystem.Colors.textSecondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    
+
                     VStack(spacing: DesignSystem.Spacing.lg) {
                         Text("Preview")
                             .font(DesignSystem.Typography.callout)
                             .fontWeight(.semibold)
                             .foregroundColor(DesignSystem.Colors.textPrimary)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        
+
                         HStack(spacing: 12) {
                             ZStack {
                                 Circle()
                                     .fill(DesignSystem.Colors.accent)
                                     .frame(width: 50, height: 50)
-                                
+
                                 if let selectedImage = selectedImage {
                                     Image(platformImage: selectedImage)
                                         .resizable()
@@ -232,11 +242,11 @@ struct ProfileCustomizationView: View {
                                         .foregroundColor(DesignSystem.Colors.textInverse)
                                 }
                             }
-                            
+
                             Text(tempUserName.isEmpty ? profileService.userName : tempUserName)
                                 .font(.system(size: 16, weight: .medium))
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
-                            
+
                             Spacer()
                         }
                         .padding(DesignSystem.Spacing.lg)
@@ -246,14 +256,14 @@ struct ProfileCustomizationView: View {
                                 .shadow(color: DesignSystem.Shadows.medium, radius: 4, x: 0, y: 2)
                         )
                     }
-                    
+
                     VStack(spacing: DesignSystem.Spacing.lg) {
                         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
                             Text("Name")
                                 .font(DesignSystem.Typography.callout)
                                 .fontWeight(.medium)
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
-                            
+
                             TextField("Enter your name", text: $tempUserName)
                                 .font(DesignSystem.Typography.body)
                                 .padding(DesignSystem.Spacing.md)
@@ -262,13 +272,13 @@ struct ProfileCustomizationView: View {
                                         .fill(DesignSystem.Colors.backgroundTertiary)
                                 )
                         }
-                        
+
                         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
                             Text("Icon")
                                 .font(DesignSystem.Typography.callout)
                                 .fontWeight(.medium)
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
-                            
+
                             LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 5), spacing: 12) {
                                 ForEach(profileService.availableIcons, id: \.self) { icon in
                                     Button {
@@ -296,28 +306,35 @@ struct ProfileCustomizationView: View {
                                 }
                             }
                         }
-                        
+
                         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
                             Text("Profile Photo")
                                 .font(DesignSystem.Typography.callout)
                                 .fontWeight(.medium)
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
-                            
+
                             Button(action: {
+                                #if os(macOS)
+                                openMacImagePanel(title: "Choose a profile photo") { image in
+                                    selectedImage = image
+                                    pendingRemoveProfilePhoto = false
+                                }
+                                #else
                                 showingImagePicker = true
+                                #endif
                             }) {
                                 HStack {
                                     Image(systemName: "photo")
                                         .font(.system(size: 16, weight: .medium))
                                         .foregroundColor(DesignSystem.Colors.accent)
-                                    
+
                                     Text(selectedImage == nil ? "Choose Photo" : "Change Photo")
                                         .font(DesignSystem.Typography.body)
                                         .fontWeight(.medium)
                                         .foregroundColor(DesignSystem.Colors.textPrimary)
-                                    
+
                                     Spacer()
-                                    
+
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 14, weight: .medium))
                                         .foregroundColor(DesignSystem.Colors.textSecondary)
@@ -329,7 +346,7 @@ struct ProfileCustomizationView: View {
                                 )
                             }
                             .buttonStyle(PlainButtonStyle())
-                            
+
                             Button(role: .destructive) {
                                 selectedImage = nil
                                 pendingRemoveProfilePhoto = true
@@ -337,19 +354,19 @@ struct ProfileCustomizationView: View {
                                 HStack {
                                     Image(systemName: "trash")
                                         .font(.system(size: 16, weight: .medium))
-                                        .foregroundColor(.red)
-                                    
+                                        .foregroundColor(DesignSystem.Colors.error)
+
                                     Text("Remove Photo")
                                         .font(DesignSystem.Typography.body)
                                         .fontWeight(.medium)
-                                        .foregroundColor(.red)
-                                    
+                                        .foregroundColor(DesignSystem.Colors.error)
+
                                     Spacer()
                                 }
                                 .padding(DesignSystem.Spacing.md)
                                 .background(
                                     RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md)
-                                        .fill(Color.red.opacity(0.08))
+                                        .fill(DesignSystem.Colors.error.opacity(0.08))
                                 )
                             }
                             .buttonStyle(.plain)
@@ -370,7 +387,7 @@ struct ProfileCustomizationView: View {
                     }
                     .foregroundColor(DesignSystem.Colors.textSecondary)
                 }
-                
+
                 ToolbarItem(placement: .primaryAction) {
                     Button("Save") {
                         saveChanges()
@@ -381,6 +398,7 @@ struct ProfileCustomizationView: View {
             }
             .inkSlateFormContainer()
         }
+        #if !os(macOS)
         .inkSlateSheet(isPresented: $showingImagePicker) {
             ProfileImagePicker(
                 selectedImage: Binding(
@@ -395,31 +413,22 @@ struct ProfileCustomizationView: View {
                 allowsEditing: true
             )
         }
-        .inkSlateSheet(isPresented: $showingHomeBackgroundPicker) {
+        .inkSlateSheet(isPresented: $showingHomeBackgroundPicker, onDismiss: {
+            guard let picked = pendingHomeBackgroundImage else { return }
+            pendingHomeBackgroundImage = nil
+            homeBackgroundEditSession = HomeBackgroundEditSession(
+                image: picked,
+                isNewPick: true,
+                initialScale: 1,
+                initialOffset: .zero
+            )
+        }) {
             ProfileImagePicker(
-                selectedImage: Binding(
-                    get: { pendingHomeBackgroundImage },
-                    set: { newValue in
-                        guard let newValue else {
-                            pendingHomeBackgroundImage = nil
-                            return
-                        }
-                        pendingHomeBackgroundImage = newValue
-                        // Wait for the photo picker sheet to finish dismissing before
-                        // presenting the editor (nested sheets blank out on iOS).
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                            homeBackgroundEditSession = HomeBackgroundEditSession(
-                                image: newValue,
-                                isNewPick: true,
-                                initialScale: 1,
-                                initialOffset: .zero
-                            )
-                        }
-                    }
-                ),
+                selectedImage: $pendingHomeBackgroundImage,
                 allowsEditing: false
             )
         }
+        #endif
         .fullScreenCoverIfAvailable(item: $homeBackgroundEditSession) { session in
             HomeBackgroundEditorView(
                 image: session.image,
@@ -451,6 +460,26 @@ struct ProfileCustomizationView: View {
         }
     }
 
+    #if os(macOS)
+    private func openMacImagePanel(title: String, onPick: @escaping (PlatformImage) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.allowedContentTypes = [.image, .png, .jpeg, .heic, .heif, .webP]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: url),
+                      let image = platformImage(from: data) else { return }
+                await MainActor.run {
+                    onPick(image)
+                }
+            }
+        }
+    }
+    #endif
+
     private var homeBackgroundSection: some View {
         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
             Text("Home Background")
@@ -459,7 +488,7 @@ struct ProfileCustomizationView: View {
                 .foregroundColor(DesignSystem.Colors.textPrimary)
 
             Text("Only applies to the Home screen")
-                .font(.system(size: 13))
+                .font(DesignSystem.Typography.subheadline)
                 .foregroundColor(DesignSystem.Colors.textSecondary)
 
             if let background = stagedHomeBackgroundImage {
@@ -472,7 +501,19 @@ struct ProfileCustomizationView: View {
             }
 
             Button {
+                #if os(macOS)
+                openMacImagePanel(title: "Choose a home background") { image in
+                    homeBackgroundEditSession = HomeBackgroundEditSession(
+                        image: image,
+                        isNewPick: true,
+                        initialScale: 1,
+                        initialOffset: .zero
+                    )
+                }
+                #else
+                pendingHomeBackgroundImage = nil
                 showingHomeBackgroundPicker = true
+                #endif
             } label: {
                 HStack {
                     Image(systemName: "photo.on.rectangle")
@@ -545,26 +586,26 @@ struct ProfileCustomizationView: View {
                     HStack {
                         Image(systemName: "trash")
                             .font(.system(size: 16, weight: .medium))
-                            .foregroundColor(.red)
+                            .foregroundColor(DesignSystem.Colors.error)
 
                         Text("Remove Background")
                             .font(DesignSystem.Typography.body)
                             .fontWeight(.medium)
-                            .foregroundColor(.red)
+                            .foregroundColor(DesignSystem.Colors.error)
 
                         Spacer()
                     }
                     .padding(DesignSystem.Spacing.md)
                     .background(
                         RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md)
-                            .fill(Color.red.opacity(0.08))
+                            .fill(DesignSystem.Colors.error.opacity(0.08))
                     )
                 }
                 .buttonStyle(.plain)
             }
         }
     }
-    
+
     private func saveChanges() {
         // Only commit staged photo/background changes on Save so Cancel truly discards edits.
         if pendingRemoveProfilePhoto && selectedImage == nil {
@@ -587,7 +628,7 @@ struct ProfileCustomizationView: View {
                 )
             }
         }
-        
+
         let trimmedName = tempUserName.trimmingCharacters(in: .whitespacesAndNewlines)
         profileService.updateProfile(
             name: trimmedName.isEmpty ? profileService.userName : trimmedName,
@@ -686,6 +727,9 @@ private struct HomeBackgroundEditorView: View {
                     GeometryReader { geo in
                         let width = max(geo.size.width, 1)
                         let height = max(geo.size.height, 1)
+                        let containerSize = CGSize(width: width, height: height)
+                        let activeImageSize = displayImage?.size ?? image.size
+
                         ZStack {
                             Color.black.opacity(0.08)
 
@@ -693,6 +737,7 @@ private struct HomeBackgroundEditorView: View {
                                 Image(platformImage: displayImage)
                                     .resizable()
                                     .scaledToFill()
+                                    .frame(width: width, height: height)
                                     .scaleEffect(scale)
                                     .offset(x: offset.width * width, y: offset.height * height)
                                     .frame(width: width, height: height)
@@ -707,20 +752,45 @@ private struct HomeBackgroundEditorView: View {
                             SimultaneousGesture(
                                 DragGesture()
                                     .onChanged { value in
-                                        offset = CGSize(
+                                        let proposed = CGSize(
                                             width: dragStart.width + value.translation.width / width,
                                             height: dragStart.height + value.translation.height / height
                                         )
+                                        offset = clampedOffset(
+                                            proposed,
+                                            scale: scale,
+                                            containerSize: containerSize,
+                                            imageSize: activeImageSize
+                                        )
                                     }
                                     .onEnded { _ in
+                                        offset = clampedOffset(
+                                            offset,
+                                            scale: scale,
+                                            containerSize: containerSize,
+                                            imageSize: activeImageSize
+                                        )
                                         dragStart = offset
                                     },
-                                MagnificationGesture()
+                                MagnifyGesture()
                                     .onChanged { value in
-                                        scale = min(4, max(1, pinchStart * value))
+                                        scale = min(4, max(1, pinchStart * Double(value.magnification)))
+                                        offset = clampedOffset(
+                                            offset,
+                                            scale: scale,
+                                            containerSize: containerSize,
+                                            imageSize: activeImageSize
+                                        )
                                     }
                                     .onEnded { _ in
                                         pinchStart = scale
+                                        offset = clampedOffset(
+                                            offset,
+                                            scale: scale,
+                                            containerSize: containerSize,
+                                            imageSize: activeImageSize
+                                        )
+                                        dragStart = offset
                                     }
                             )
                         )
@@ -766,10 +836,35 @@ private struct HomeBackgroundEditorView: View {
             }.value
         }
     }
+
+    /// Clamps fractional offset so the scaled `.scaledToFill()` background image always covers
+    /// the entire container without exposing blank margins off-screen.
+    private func clampedOffset(
+        _ proposed: CGSize,
+        scale: Double,
+        containerSize: CGSize,
+        imageSize: CGSize
+    ) -> CGSize {
+        guard containerSize.width > 0, containerSize.height > 0,
+              imageSize.width > 0, imageSize.height > 0 else {
+            return .zero
+        }
+        let fillScale = max(containerSize.width / imageSize.width, containerSize.height / imageSize.height)
+        let cgScale = CGFloat(scale)
+        let renderedWidth = imageSize.width * fillScale * cgScale
+        let renderedHeight = imageSize.height * fillScale * cgScale
+        let maxOffsetX = max(0, (renderedWidth - containerSize.width) / (2 * containerSize.width))
+        let maxOffsetY = max(0, (renderedHeight - containerSize.height) / (2 * containerSize.height))
+        return CGSize(
+            width: min(max(proposed.width, -maxOffsetX), maxOffsetX),
+            height: min(max(proposed.height, -maxOffsetY), maxOffsetY)
+        )
+    }
 }
 
 #if canImport(UIKit)
 private func downsampleHomeBackgroundForEditor(_ image: UIImage) -> UIImage {
+    guard image.size.width > 0 && image.size.height > 0 else { return image }
     let maxDimension: CGFloat = 1200
     let longest = max(image.size.width, image.size.height)
     guard longest > maxDimension else { return image }
@@ -778,7 +873,7 @@ private func downsampleHomeBackgroundForEditor(_ image: UIImage) -> UIImage {
         width: max(1, floor(image.size.width * scale)),
         height: max(1, floor(image.size.height * scale))
     )
-    let format = UIGraphicsImageRendererFormat.default()
+    let format = UIGraphicsImageRendererFormat()
     format.opaque = true
     format.scale = 1
     return UIGraphicsImageRenderer(size: target, format: format).image { _ in
@@ -787,6 +882,7 @@ private func downsampleHomeBackgroundForEditor(_ image: UIImage) -> UIImage {
 }
 #elseif canImport(AppKit)
 private func downsampleHomeBackgroundForEditor(_ image: NSImage) -> NSImage {
+    guard image.size.width > 0 && image.size.height > 0 else { return image }
     let maxDimension: CGFloat = 1200
     let longest = max(image.size.width, image.size.height)
     guard longest > maxDimension else { return image }
@@ -827,7 +923,7 @@ struct ProfileImagePicker: UIViewControllerRepresentable {
     @Binding var selectedImage: PlatformImage?
     var allowsEditing: Bool = true
     @Environment(\.dismiss) private var dismiss
-    
+
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let picker = UIImagePickerController()
         picker.delegate = context.coordinator
@@ -835,13 +931,13 @@ struct ProfileImagePicker: UIViewControllerRepresentable {
         picker.allowsEditing = allowsEditing
         return picker
     }
-    
+
     func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
-    
+
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
     }
-    
+
     class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
         let parent: ProfileImagePicker
         init(_ parent: ProfileImagePicker) { self.parent = parent }
@@ -857,18 +953,17 @@ struct ProfileImagePicker: UIViewControllerRepresentable {
     }
 }
 #elseif canImport(AppKit)
-import AppKit
 struct ProfileImagePicker: View {
     @Binding var selectedImage: PlatformImage?
     var allowsEditing: Bool = true
     @Environment(\.dismiss) private var dismiss
-    
+
     var body: some View {
         VStack(spacing: 16) {
             Text(allowsEditing ? "Choose a profile image" : "Choose a home background")
             Button("Choose Image…") {
                 let panel = NSOpenPanel()
-                panel.allowedContentTypes = [.png, .jpeg]
+                panel.allowedContentTypes = [.image, .png, .jpeg, .heic, .heif, .webP]
                 panel.allowsMultipleSelection = false
                 if panel.runModal() == .OK, let url = panel.url,
                    let data = try? Data(contentsOf: url),

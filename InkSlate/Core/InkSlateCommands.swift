@@ -26,10 +26,11 @@ struct InkSlateCommands: Commands {
             }
             .keyboardShortcut("s", modifiers: .command)
 
+            // Use Cmd+Shift+F so Cmd+F remains available to native .searchable / text find bars.
             Button("Search Notes") {
                 commandContext?.searchNotes()
             }
-            .keyboardShortcut("f", modifiers: .command)
+            .keyboardShortcut("f", modifiers: [.command, .shift])
         }
 
         CommandMenu("Navigate") {
@@ -51,6 +52,14 @@ struct InkSlateCommands: Commands {
                 .keyboardShortcut("8", modifiers: .command)
             Button("Budget") { commandContext?.selectMenu(.budget) }
                 .keyboardShortcut("9", modifiers: .command)
+            Button("Calendar") { commandContext?.selectMenu(.calendar) }
+                .keyboardShortcut("0", modifiers: .command)
+
+            Divider()
+
+            Button("Quotes") { commandContext?.selectMenu(.quotes) }
+            Button("Profile") { commandContext?.selectMenu(.profile) }
+            Button("Settings") { commandContext?.openSettings() }
         }
 
         CommandGroup(after: .sidebar) {

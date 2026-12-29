@@ -20,13 +20,15 @@
 		</dict>
 	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
-	<true/>
+	<false/>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>InkSlate needs full access to your calendar to read and manage your events, create new events, and sync changes.</string>
 	<key>NSCalendarsUsageDescription</key>
 	<string>InkSlate needs access to your calendar to display and manage your events.</string>
 	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
 	<string>InkSlate can create and modify events in your calendar with write-only access.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>InkSlate needs your location to show places near you on the map.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>InkSlate needs your location to show places near you on the map.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

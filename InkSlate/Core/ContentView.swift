@@ -20,7 +20,7 @@ struct ContentView: View {
     @EnvironmentObject var sharedStateManager: SharedStateManager
     @EnvironmentObject var subscription: SubscriptionService
     @Environment(\.managedObjectContext) private var viewContext
-    @ObservedObject private var persistence = PersistenceController.shared
+    private let persistence = PersistenceController.shared
     @State private var hasAppliedInitialMainSection = false
 
     @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding: Bool = false
@@ -33,9 +33,7 @@ struct ContentView: View {
 
     #if os(macOS)
     @Binding var columnVisibility: NavigationSplitViewVisibility
-  #endif
 
-    #if os(macOS)
     init(columnVisibility: Binding<NavigationSplitViewVisibility> = .constant(.automatic)) {
         _columnVisibility = columnVisibility
     }
@@ -54,6 +52,7 @@ struct ContentView: View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             MacSidebarView(
                 selectedView: $selectedView,
+                isDisabled: sharedStateManager.isResettingData,
                 onSelectMenu: selectMenu,
                 onRequestUpgrade: { presentPaywall(for: $0) }
             )
@@ -62,10 +61,11 @@ struct ContentView: View {
             macDetailContent
         }
         .overlay {
-            if sharedStateManager.showSplashScreen {
+            if sharedStateManager.showSplashScreen && !sharedStateManager.isResettingData {
                 SplashScreenView {
                     sharedStateManager.hideSplashScreen()
                     presentOnboardingIfNeeded()
+                    processPendingMenuSelectionIfReady()
                 }
                 .transition(.opacity)
             }
@@ -75,11 +75,15 @@ struct ContentView: View {
             subscription: subscription,
             hasCompletedOnboarding: $hasCompletedOnboarding,
             activeFullScreenCover: $activeFullScreenCover,
-            viewContext: viewContext,
             onAppearSetup: onAppearSetup,
-            onPendingMenuChange: { menu in
-                applyMenuSelection(menu)
-                sharedStateManager.pendingMenuSelection = nil
+            onPendingMenuChange: { _ in
+                processPendingMenuSelectionIfReady()
+            },
+            onResetGenerationChange: {
+                selectedView = .items
+            },
+            onOnboardingFinished: {
+                processPendingMenuSelectionIfReady()
             },
             onProChange: { isPro in
                 if isPro {
@@ -94,23 +98,24 @@ struct ContentView: View {
     }
 
     private var macDetailContent: some View {
-        // Keep the outer stack stable; remount only the feature so menu swaps stay fast
-        // and features with their own stacks (Mind Maps, Places, Notes, …) drop pushed detail.
-        NavigationStack {
-            VStack(spacing: 0) {
+        // Feature views manage their own NavigationStacks (Settings & Profile are wrapped inside
+        // MainContentView), avoiding nested NavigationStacks on macOS.
+        VStack(spacing: 0) {
+            if sharedStateManager.isResettingData {
+                FactoryResetProgressView()
+            } else {
                 SyncBackupWarningBanner(persistence: persistence)
                 MainContentView(
                     selectedView: selectedView,
                     onRequestUpgrade: { presentPaywall(for: $0) }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .id(selectedView)
+                .id(sharedStateManager.resetGenerationID)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .opacity(sharedStateManager.showSplashScreen ? 0 : 1)
-        .animation(.easeInOut(duration: 0.3), value: sharedStateManager.showSplashScreen)
+        .opacity(sharedStateManager.showSplashScreen && !sharedStateManager.isResettingData ? 0 : 1)
+        .animation(.easeInOut(duration: 0.25), value: sharedStateManager.showSplashScreen)
     }
     #endif
 
@@ -120,62 +125,68 @@ struct ContentView: View {
             let drawerWidth = min(320, proxy.size.width * 0.82)
 
             ZStack(alignment: .leading) {
-                // Features maintain their own NavigationStacks internally.
-                MainContentView(
-                    selectedView: selectedView,
-                    onRequestUpgrade: { presentPaywall(for: $0) }
-                )
-                .id(selectedView)
-                .safeAreaInset(edge: .bottom) {
-                    SyncBackupWarningBanner(persistence: persistence)
+                if sharedStateManager.isResettingData {
+                    FactoryResetProgressView()
+                } else {
+                    // Features maintain their own NavigationStacks internally (Settings & Profile
+                    // are wrapped in NavigationStack inside MainContentView).
+                    MainContentView(
+                        selectedView: selectedView,
+                        onRequestUpgrade: { presentPaywall(for: $0) }
+                    )
+                    .id(sharedStateManager.resetGenerationID)
+                    .safeAreaInset(edge: .bottom) {
+                        SyncBackupWarningBanner(persistence: persistence)
+                    }
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                            .onChanged { value in
+                                guard sharedStateManager.navigationMenuStyle == .drawer,
+                                      !sharedStateManager.isMenuOpen,
+                                      !sharedStateManager.showSplashScreen else { return }
+                                if !isDraggingDrawer {
+                                    guard value.startLocation.x < 20,
+                                          value.startLocation.y > 100,
+                                          value.translation.width > 20,
+                                          abs(value.translation.width) > abs(value.translation.height) * 1.5 else {
+                                        return
+                                    }
+                                    isDraggingDrawer = true
+                                }
+                                if isDraggingDrawer {
+                                    drawerDragOffset = max(0, min(drawerWidth, value.translation.width))
+                                }
+                            }
+                            .onEnded { value in
+                                guard isDraggingDrawer else { return }
+                                isDraggingDrawer = false
+                                if value.translation.width > 40 || value.predictedEndTranslation.width > 80 {
+                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                                        sharedStateManager.isMenuOpen = true
+                                        drawerDragOffset = 0
+                                    }
+                                } else {
+                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                                        sharedStateManager.isMenuOpen = false
+                                        drawerDragOffset = 0
+                                    }
+                                }
+                            }
+                    )
+                    .opacity(sharedStateManager.showSplashScreen ? 0 : 1)
+                    .animation(.easeInOut(duration: 0.25), value: sharedStateManager.showSplashScreen)
                 }
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 16, coordinateSpace: .local)
-                        .onChanged { value in
-                            guard sharedStateManager.navigationMenuStyle == .drawer,
-                                  !sharedStateManager.isMenuOpen,
-                                  !sharedStateManager.showSplashScreen else { return }
-                            if !isDraggingDrawer {
-                                guard value.startLocation.x < 24,
-                                      value.startLocation.y > 100,
-                                      value.translation.width > 20,
-                                      abs(value.translation.width) > abs(value.translation.height) * 1.5 else {
-                                    return
-                                }
-                                isDraggingDrawer = true
-                            }
-                            if isDraggingDrawer {
-                                drawerDragOffset = max(0, min(drawerWidth, value.translation.width))
-                            }
-                        }
-                        .onEnded { value in
-                            guard isDraggingDrawer else { return }
-                            isDraggingDrawer = false
-                            if value.translation.width > 40 || value.predictedEndTranslation.width > 80 {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                                    sharedStateManager.isMenuOpen = true
-                                    drawerDragOffset = 0
-                                }
-                            } else {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                                    sharedStateManager.isMenuOpen = false
-                                    drawerDragOffset = 0
-                                }
-                            }
-                        }
-                )
-                .opacity(sharedStateManager.showSplashScreen ? 0 : 1)
-                .animation(.easeInOut(duration: 0.3), value: sharedStateManager.showSplashScreen)
 
-                if sharedStateManager.showSplashScreen {
+                if sharedStateManager.showSplashScreen && !sharedStateManager.isResettingData {
                     SplashScreenView {
                         sharedStateManager.hideSplashScreen()
                         presentOnboardingIfNeeded()
+                        processPendingMenuSelectionIfReady()
                     }
                     .transition(.opacity)
                 }
 
-                if !sharedStateManager.showSplashScreen {
+                if !sharedStateManager.showSplashScreen && !sharedStateManager.isResettingData {
                     if sharedStateManager.navigationMenuStyle == .radial {
                         FloatingRadialLauncher(
                             isMenuOpen: $sharedStateManager.isMenuOpen,
@@ -183,7 +194,10 @@ struct ContentView: View {
                             onSelectMenu: { selectMenu($0) }
                         )
                     } else {
-                        drawerNavigationOverlay(drawerWidth: drawerWidth)
+                        drawerNavigationOverlay(
+                            drawerWidth: drawerWidth,
+                            safeAreaInsets: proxy.safeAreaInsets
+                        )
                     }
                 }
             }
@@ -193,11 +207,15 @@ struct ContentView: View {
             subscription: subscription,
             hasCompletedOnboarding: $hasCompletedOnboarding,
             activeFullScreenCover: $activeFullScreenCover,
-            viewContext: viewContext,
             onAppearSetup: onAppearSetup,
-            onPendingMenuChange: { menu in
-                applyMenuSelection(menu)
-                sharedStateManager.pendingMenuSelection = nil
+            onPendingMenuChange: { _ in
+                processPendingMenuSelectionIfReady()
+            },
+            onResetGenerationChange: {
+                selectedView = .items
+            },
+            onOnboardingFinished: {
+                processPendingMenuSelectionIfReady()
             },
             onProChange: { isPro in
                 if isPro {
@@ -212,7 +230,42 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private func drawerNavigationOverlay(drawerWidth: CGFloat) -> some View {
+    private func drawerNavigationOverlay(drawerWidth: CGFloat, safeAreaInsets: EdgeInsets) -> some View {
+        // Accessible corner button so VoiceOver / Switch Control users and pushed NavigationStack
+        // views can always open the side drawer without relying solely on an edge swipe.
+        if !sharedStateManager.isMenuOpen && !isDraggingDrawer {
+            VStack {
+                Spacer()
+                HStack {
+                    Button {
+                        lightHaptic()
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                            sharedStateManager.isMenuOpen = true
+                        }
+                    } label: {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(DesignSystem.Colors.textPrimary)
+                            .frame(width: 44, height: 44)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(DesignSystem.Colors.border, lineWidth: 0.8)
+                            )
+                            .shadow(color: DesignSystem.Shadows.medium, radius: 8, x: 0, y: 4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open menu")
+                    .accessibilityHint("Opens InkSlate navigation drawer")
+                    .padding(.leading, 16)
+                    .padding(.bottom, max(safeAreaInsets.bottom, 12) + 12)
+                    Spacer()
+                }
+            }
+            .ignoresSafeArea(edges: .bottom)
+            .transition(.opacity)
+        }
+
         // Backdrop dimming (always in view tree to maintain stable ZStack layout)
         let isDrawerActive = sharedStateManager.isMenuOpen || isDraggingDrawer
         let backdropOpacity: Double = {
@@ -252,6 +305,7 @@ struct ContentView: View {
         SideDrawerMenuView(
             isDrawerOpen: $sharedStateManager.isMenuOpen,
             selectedView: $selectedView,
+            safeAreaInsets: safeAreaInsets,
             onSelectMenu: { selectMenu($0) },
             onUpgradePro: { presentPaywall(for: $0) }
         )
@@ -292,10 +346,22 @@ struct ContentView: View {
             hasAppliedInitialMainSection = true
             selectedView = .items
         }
-        if let menu = sharedStateManager.pendingMenuSelection {
-            applyMenuSelection(menu)
-            sharedStateManager.pendingMenuSelection = nil
+        processPendingMenuSelectionIfReady()
+    }
+
+    /// Processes notification / command deep links only once splash, onboarding, and any
+    /// active factory reset are finished so modals never collide.
+    private func processPendingMenuSelectionIfReady() {
+        guard !sharedStateManager.showSplashScreen,
+              !sharedStateManager.isResettingData,
+              hasCompletedOnboarding,
+              activeFullScreenCover != .onboarding else {
+            return
         }
+        guard let menu = sharedStateManager.pendingMenuSelection else { return }
+        sharedStateManager.pendingMenuSelection = nil
+        sharedStateManager.isMenuOpen = false
+        applyMenuSelection(menu)
     }
 
     private func selectMenu(_ menu: MenuViewType) {
@@ -320,16 +386,7 @@ struct ContentView: View {
 
     private func confirmRemoteReset() {
         guard let token = sharedStateManager.pendingRemoteResetToken else { return }
-        do {
-            try FactoryResetService.shared.confirmRemoteReset(
-                token: token,
-                viewContext: viewContext,
-                shared: sharedStateManager
-            )
-        } catch {
-            ErrorHandlingService.shared.handleError(error, context: "Factory reset on this device")
-        }
-        sharedStateManager.pendingRemoteResetToken = nil
+        sharedStateManager.startRemoteFactoryReset(token: token, viewContext: viewContext)
     }
 
     private func dismissRemoteReset() {
@@ -340,16 +397,38 @@ struct ContentView: View {
     }
 
     private func presentOnboardingIfNeeded() {
-        guard !hasCompletedOnboarding else { return }
+        guard !hasCompletedOnboarding, !sharedStateManager.isResettingData else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            guard !hasCompletedOnboarding, !sharedStateManager.isResettingData else { return }
             activeFullScreenCover = .onboarding
         }
+    }
+}
+
+private struct FactoryResetProgressView: View {
+    var body: some View {
+        VStack(spacing: DesignSystem.Spacing.lg) {
+            ProgressView()
+                .controlSize(.large)
+            Text("Resetting InkSlate…")
+                .font(DesignSystem.Typography.title3)
+                .fontWeight(.semibold)
+                .foregroundStyle(DesignSystem.Colors.textPrimary)
+            Text("Erasing local data, preferences, and cached photos.")
+                .font(DesignSystem.Typography.callout)
+                .foregroundStyle(DesignSystem.Colors.textSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, DesignSystem.Spacing.xxl)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(DesignSystem.Colors.background.ignoresSafeArea())
     }
 }
 
 #if os(macOS)
 private struct MacSidebarView: View {
     @Binding var selectedView: MenuViewType
+    var isDisabled: Bool = false
     var onSelectMenu: (MenuViewType) -> Void
     var onRequestUpgrade: ((MenuViewType?) -> Void)? = nil
     @EnvironmentObject private var subscription: SubscriptionService
@@ -358,10 +437,7 @@ private struct MacSidebarView: View {
     @State private var menuItems: [MenuViewType] = []
     @State private var hiddenItems: Set<MenuViewType> = []
 
-    private let userDefaults = UserDefaults.standard
     private let cloudStore = NSUbiquitousKeyValueStore.default
-    private let menuOrderKey = "MenuOrder"
-    private let hiddenMenuItemsKey = "HiddenMenuItems"
 
     private var mainSidebarItems: [MenuViewType] {
         MenuViewType.sidebarItems(
@@ -377,6 +453,22 @@ private struct MacSidebarView: View {
         [.profile, .settings].filter { !hiddenItems.contains($0) }
     }
 
+    /// Intercepts Pro-locked sidebar clicks before mutating `selectedView` so the user's
+    /// active workspace is never destroyed when opening the Paywall.
+    private var sidebarSelectionBinding: Binding<MenuViewType> {
+        Binding(
+            get: { selectedView },
+            set: { newValue in
+                guard !isDisabled else { return }
+                if newValue.requiresPro && !subscription.isPro {
+                    onRequestUpgrade?(newValue)
+                } else if newValue != selectedView {
+                    onSelectMenu(newValue)
+                }
+            }
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             macProfileHeader
@@ -387,7 +479,7 @@ private struct MacSidebarView: View {
             Divider()
                 .opacity(0.3)
 
-            List(selection: $selectedView) {
+            List(selection: sidebarSelectionBinding) {
                 Section("Workspace") {
                     ForEach(mainSidebarItems, id: \.self) { menu in
                         sidebarRow(for: menu)
@@ -409,6 +501,7 @@ private struct MacSidebarView: View {
                 proUpsellBanner
             }
         }
+        .disabled(isDisabled)
         .navigationTitle("InkSlate")
         .tint(themeService.accentColor)
         .onAppear {
@@ -429,18 +522,10 @@ private struct MacSidebarView: View {
         ) { _ in
             loadMenuConfiguration()
         }
-        .onChange(of: selectedView) { _, newValue in
-            if newValue.requiresPro && !subscription.isPro {
-                onRequestUpgrade?(newValue)
-            } else {
-                onSelectMenu(newValue)
-            }
-        }
     }
 
     private var macProfileHeader: some View {
         Button {
-            selectedView = .profile
             onSelectMenu(.profile)
         } label: {
             HStack(spacing: 10) {
@@ -562,56 +647,9 @@ private struct MacSidebarView: View {
     }
 
     private func loadMenuConfiguration() {
-        cloudStore.synchronize()
-        
-        let menuOrder: [String]?
-        if let cloudOrder = cloudStore.array(forKey: menuOrderKey) as? [String], !cloudOrder.isEmpty {
-            menuOrder = cloudOrder
-            // Persist cloud data back to UserDefaults for offline resilience
-            userDefaults.set(cloudOrder, forKey: menuOrderKey)
-        } else if let localOrder = userDefaults.array(forKey: menuOrderKey) as? [String], !localOrder.isEmpty {
-            menuOrder = localOrder
-            cloudStore.set(localOrder, forKey: menuOrderKey)
-            cloudStore.synchronize()
-        } else {
-            menuOrder = nil
-        }
-
-        if let savedOrder = menuOrder {
-            let orderedItems = savedOrder.compactMap { MenuViewType(rawValue: $0) }
-            if orderedItems.isEmpty {
-                menuItems = MenuViewType.allCases
-            } else {
-                // Reconcile: append any new MenuViewType cases not in the saved order
-                let savedSet = Set(orderedItems)
-                let newItems = MenuViewType.allCases.filter { !savedSet.contains($0) }
-                menuItems = orderedItems + newItems
-            }
-        } else {
-            menuItems = MenuViewType.allCases
-        }
-
-        let hiddenItemsData: [String]?
-        if cloudStore.object(forKey: hiddenMenuItemsKey) != nil,
-           let cloudHidden = cloudStore.array(forKey: hiddenMenuItemsKey) as? [String] {
-            hiddenItemsData = cloudHidden
-            userDefaults.set(cloudHidden, forKey: hiddenMenuItemsKey)
-        } else if userDefaults.object(forKey: hiddenMenuItemsKey) != nil,
-                  let localHidden = userDefaults.array(forKey: hiddenMenuItemsKey) as? [String] {
-            hiddenItemsData = localHidden
-            cloudStore.set(localHidden, forKey: hiddenMenuItemsKey)
-            cloudStore.synchronize()
-        } else {
-            hiddenItemsData = nil
-        }
-
-        if let hiddenData = hiddenItemsData {
-            var parsed = Set(hiddenData.compactMap { MenuViewType(rawValue: $0) })
-            parsed.remove(.settings)
-            hiddenItems = parsed
-        } else {
-            hiddenItems = []
-        }
+        let config = MenuViewType.loadMenuConfiguration()
+        menuItems = config.orderedItems
+        hiddenItems = config.hiddenItems
     }
 }
 #endif
@@ -621,9 +659,10 @@ private struct SharedContentModifiers: ViewModifier {
     @ObservedObject var subscription: SubscriptionService
     @Binding var hasCompletedOnboarding: Bool
     @Binding var activeFullScreenCover: FullScreenCoverType?
-    var viewContext: NSManagedObjectContext
     var onAppearSetup: () -> Void
     var onPendingMenuChange: (MenuViewType) -> Void
+    var onResetGenerationChange: () -> Void
+    var onOnboardingFinished: () -> Void
     var onProChange: (Bool) -> Void
     var confirmRemoteReset: () -> Void
     var dismissRemoteReset: () -> Void
@@ -637,6 +676,7 @@ private struct SharedContentModifiers: ViewModifier {
                     OnboardingView {
                         hasCompletedOnboarding = true
                         activeFullScreenCover = nil
+                        onOnboardingFinished()
                     }
                     .interactiveDismissDisabled(true)
                 case .paywall(let highlight):
@@ -649,6 +689,9 @@ private struct SharedContentModifiers: ViewModifier {
                 guard let menu = newValue else { return }
                 onPendingMenuChange(menu)
             }
+            .onChange(of: sharedStateManager.resetGenerationID) { _, _ in
+                onResetGenerationChange()
+            }
             .onChange(of: subscription.isPro) { _, isPro in
                 onProChange(isPro)
             }
@@ -659,7 +702,31 @@ private struct SharedContentModifiers: ViewModifier {
                 Button("Erase This Device", role: .destructive) { confirmRemoteReset() }
                 Button("Not Now", role: .cancel) { dismissRemoteReset() }
             } message: {
-                Text("InkSlate was factory reset on another one of your devices. Do you also want to permanently erase all InkSlate data on this device? This cannot be undone.")
+                Text("InkSlate was factory reset on another one of your devices. If iCloud Sync is enabled, your synced records may already be deleting. Confirm to also erase local data, settings, and cached photos on this device. This cannot be undone.")
+            }
+            .alert("Factory reset", isPresented: Binding(
+                get: { sharedStateManager.factoryResetErrorMessage != nil },
+                set: { if !$0 { sharedStateManager.factoryResetErrorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { sharedStateManager.factoryResetErrorMessage = nil }
+            } message: {
+                Text(sharedStateManager.factoryResetErrorMessage ?? "")
+            }
+            .alert("Factory reset complete", isPresented: Binding(
+                get: { sharedStateManager.factoryResetCompletionMessage != nil },
+                set: {
+                    if !$0 && sharedStateManager.factoryResetCompletionMessage != nil {
+                        sharedStateManager.factoryResetCompletionMessage = nil
+                        sharedStateManager.resetToDefaults()
+                    }
+                }
+            )) {
+                Button("OK", role: .cancel) {
+                    sharedStateManager.factoryResetCompletionMessage = nil
+                    sharedStateManager.resetToDefaults()
+                }
+            } message: {
+                Text(sharedStateManager.factoryResetCompletionMessage ?? "")
             }
             .withErrorHandling()
             #if os(macOS)
@@ -696,32 +763,36 @@ struct MainContentView: View {
     @ViewBuilder
     private var moduleContent: some View {
         switch selectedView {
-            case .items:
-                ItemsListView()
-            case .notes:
-                NotesListView()
-            case .mindMaps:
-                MindMapListView()
-            case .journal:
-                BookshelfView()
-            case .todo:
-                TodoMainView()
-            case .budget:
-                BudgetMainView()
-            case .recipes:
+        case .items:
+            ItemsListView()
+        case .notes:
+            NotesListView()
+        case .mindMaps:
+            MindMapListView()
+        case .journal:
+            BookshelfView()
+        case .todo:
+            TodoMainView()
+        case .budget:
+            BudgetMainView()
+        case .recipes:
             RecipeTabView()
-            case .places:
-                PlacesMainView()
-            case .quotes:
-                ModernQuotesMainView()
-            case .calendar:
-                CalendarMainView()
-            case .wantToWatch:
-                WantToWatchMainView()
-            case .settings:
+        case .places:
+            PlacesMainView()
+        case .quotes:
+            ModernQuotesMainView()
+        case .calendar:
+            CalendarMainView()
+        case .wantToWatch:
+            WantToWatchMainView()
+        case .settings:
+            NavigationStack {
                 SettingsView()
-            case .profile:
+            }
+        case .profile:
+            NavigationStack {
                 ProfileMainView()
+            }
         }
     }
 }

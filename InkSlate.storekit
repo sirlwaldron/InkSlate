@@ -6,7 +6,7 @@
   "products" : [
     {
       "displayPrice" : "49.99",
-      "familyShareable" : false,
+      "familyShareable" : true,
       "internalID" : "PRO_LIFETIME",
       "localizations" : [
         {
@@ -79,7 +79,7 @@
           ],
           "displayPrice" : "14.99",
           "familyShareable" : true,
-          "groupNumber" : 2,
+          "groupNumber" : 1,
           "internalID" : "PRO_YEARLY",
           "introductoryOffer" : {
             "internalID" : "PRO_YEARLY_TRIAL",

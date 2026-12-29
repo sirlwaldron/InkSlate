@@ -18,7 +18,7 @@ enum NavigationMenuStyle: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .radial: return "Circular dial launcher in corner"
-        case .drawer: return "Swipe from left edge to open side menu"
+        case .drawer: return "Swipe from left edge or tap menu button"
         }
     }
 
@@ -30,7 +30,12 @@ enum NavigationMenuStyle: String, CaseIterable, Identifiable {
     }
 }
 
-enum MenuViewType: String, CaseIterable {
+struct MenuConfiguration: Equatable {
+    var orderedItems: [MenuViewType]
+    var hiddenItems: Set<MenuViewType>
+}
+
+enum MenuViewType: String, CaseIterable, Identifiable {
     case wantToWatch = "Want to Watch"
     case notes = "Notes"
     case mindMaps = "Mind Maps"
@@ -44,30 +49,115 @@ enum MenuViewType: String, CaseIterable {
     case items = "Home"
     case quotes = "Quotes"
     case profile = "Profile"
-    
+
+    var id: String { rawValue }
+
     var icon: String {
         switch self {
         case .items: return "house.fill"
         case .notes: return "note.text"
         case .mindMaps: return "brain.head.profile"
         case .journal: return "book.closed"
-            case .todo: return "checklist"
-            case .budget: return "chart.pie.fill"
-            case .recipes: return "fork.knife"
-            case .places: return "mappin.and.ellipse"
-            case .quotes: return "quote.bubble"
-            case .calendar: return "calendar"
+        case .todo: return "checklist"
+        case .budget: return "chart.pie.fill"
+        case .recipes: return "fork.knife"
+        case .places: return "mappin.and.ellipse"
+        case .quotes: return "quote.bubble"
+        case .calendar: return "calendar"
         case .wantToWatch: return "tv"
         case .settings: return "gear"
         case .profile: return "person.fill"
         }
     }
-    
+
     var menuTitle: String {
         switch self {
         case .wantToWatch: return "Watchlist"
         default: return rawValue
         }
+    }
+
+    static let menuOrderKey = "MenuOrder"
+    static let hiddenMenuItemsKey = "HiddenMenuItems"
+
+    /// Single shared loader for menu order and visibility used by macOS Sidebar, Radial Launcher,
+    /// Side Drawer, and Menu Reorder. Deduplicates saved entries and reconciles newly added modules.
+    static func loadMenuConfiguration() -> MenuConfiguration {
+        let userDefaults = UserDefaults.standard
+        let cloudStore = NSUbiquitousKeyValueStore.default
+
+        let savedOrderRaw: [String]?
+        if let cloudOrder = cloudStore.array(forKey: menuOrderKey) as? [String], !cloudOrder.isEmpty {
+            savedOrderRaw = cloudOrder
+            userDefaults.set(cloudOrder, forKey: menuOrderKey)
+        } else if let localOrder = userDefaults.array(forKey: menuOrderKey) as? [String], !localOrder.isEmpty {
+            savedOrderRaw = localOrder
+            cloudStore.set(localOrder, forKey: menuOrderKey)
+        } else {
+            savedOrderRaw = nil
+        }
+
+        let orderedItems: [MenuViewType]
+        if let savedOrderRaw {
+            var unique: [MenuViewType] = []
+            var seen = Set<MenuViewType>()
+            for raw in savedOrderRaw {
+                if let item = MenuViewType(rawValue: raw), seen.insert(item).inserted {
+                    unique.append(item)
+                }
+            }
+            for item in MenuViewType.allCases where seen.insert(item).inserted {
+                unique.append(item)
+            }
+            orderedItems = unique.isEmpty ? MenuViewType.allCases : unique
+        } else {
+            orderedItems = MenuViewType.allCases
+        }
+
+        let savedHiddenRaw: [String]?
+        if cloudStore.object(forKey: hiddenMenuItemsKey) != nil,
+           let cloudHidden = cloudStore.array(forKey: hiddenMenuItemsKey) as? [String] {
+            savedHiddenRaw = cloudHidden
+            userDefaults.set(cloudHidden, forKey: hiddenMenuItemsKey)
+        } else if userDefaults.object(forKey: hiddenMenuItemsKey) != nil,
+                  let localHidden = userDefaults.array(forKey: hiddenMenuItemsKey) as? [String] {
+            savedHiddenRaw = localHidden
+            cloudStore.set(localHidden, forKey: hiddenMenuItemsKey)
+        } else {
+            savedHiddenRaw = nil
+        }
+
+        var hiddenSet = Set((savedHiddenRaw ?? []).compactMap { MenuViewType(rawValue: $0) })
+        hiddenSet.remove(.settings)
+
+        return MenuConfiguration(orderedItems: orderedItems, hiddenItems: hiddenSet)
+    }
+
+    static func saveMenuConfiguration(orderedItems: [MenuViewType], hiddenItems: Set<MenuViewType>) {
+        var seen = Set<MenuViewType>()
+        var deduplicatedOrder: [MenuViewType] = []
+        for item in orderedItems where seen.insert(item).inserted {
+            deduplicatedOrder.append(item)
+        }
+        for item in MenuViewType.allCases where seen.insert(item).inserted {
+            deduplicatedOrder.append(item)
+        }
+
+        var sanitizedHidden = hiddenItems
+        sanitizedHidden.remove(.settings)
+
+        let orderStrings = deduplicatedOrder.map(\.rawValue)
+        let hiddenStrings = Array(sanitizedHidden).map(\.rawValue)
+
+        let cloudStore = NSUbiquitousKeyValueStore.default
+        cloudStore.set(orderStrings, forKey: menuOrderKey)
+        cloudStore.set(hiddenStrings, forKey: hiddenMenuItemsKey)
+
+        let userDefaults = UserDefaults.standard
+        userDefaults.set(orderStrings, forKey: menuOrderKey)
+        userDefaults.set(hiddenStrings, forKey: hiddenMenuItemsKey)
+
+        NotificationCenter.default.post(name: .inkSlateMenuConfigurationChanged, object: nil)
     }
 
     /// Visible sidebar / launcher items, optionally pinning Home first and footer items last (macOS sidebar).
@@ -103,15 +193,14 @@ enum MenuViewType: String, CaseIterable {
     }
 }
 
-
 // MARK: - Radial Launcher Components
 struct RadialLauncherButton: View {
     @Binding var isMenuOpen: Bool
     @Binding var isHovering: Bool
-    
+
     var body: some View {
         Button(action: {
-            withAnimation(.easeInOut(duration: 0.3)) {
+            withAnimation(.easeInOut(duration: 0.25)) {
                 isMenuOpen.toggle()
             }
         }) {
@@ -119,87 +208,81 @@ struct RadialLauncherButton: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
-        .scaleEffect(isHovering ? 1.1 : 1.0)
-        .opacity(isHovering ? 0.7 : 1.0)
+        .scaleEffect(isHovering ? 1.08 : 1.0)
+        .opacity(isHovering ? 0.8 : 1.0)
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.2)) {
                 isHovering = hovering
             }
         }
         .buttonStyle(PlainButtonStyle())
-        .onLongPressGesture(minimumDuration: 0.15) {
-            withAnimation(.easeInOut(duration: 0.25)) {
-                isMenuOpen = true
-            }
-        }
+        .accessibilityLabel(isMenuOpen ? "Close menu" : "Open menu")
+        .accessibilityHint("Opens InkSlate navigation menu")
     }
 }
 
+/// Static ambient logo when idle (zero background TimelineView battery drain), smoothly
+/// animating only when `isMenuOpen` changes and respecting Reduce Motion.
 private struct ModernMenuLogo: View {
     let isMenuOpen: Bool
     @EnvironmentObject private var themeService: ThemeService
-    
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            let time = timeline.date.timeIntervalSinceReferenceDate
-            let rotation = Angle.degrees(time.truncatingRemainder(dividingBy: 10.0) / 10.0 * 360.0)
-            let outerBreath = (sin(time * 1.15) + 1.0) / 2.0
-            let innerBreath = (sin((time * 1.15) + Double.pi) + 1.0) / 2.0
-            let accent = themeService.accentColor
-            
-            ZStack {
-                Circle()
-                    .fill(accent.opacity(isMenuOpen ? 0.22 : 0.18 + (outerBreath * 0.16)))
-                    .frame(width: 34, height: 34)
-                    .scaleEffect(isMenuOpen ? 0.92 : 0.88 + (outerBreath * 0.24))
-                    .overlay(
-                        Circle()
-                            .stroke(
-                                accent.opacity(isMenuOpen ? 0.38 : 0.30 + (outerBreath * 0.20)),
-                                lineWidth: 1
-                            )
-                    )
-                
-                Circle()
-                    .fill(
-                        Color.primary.opacity(0.06 + (innerBreath * 0.05))
-                    )
-                    .frame(width: 25, height: 25)
-                    .scaleEffect(isMenuOpen ? 0.98 : 1.02 - (innerBreath * 0.16))
-                    .overlay(
-                        Circle()
-                            .stroke(accent.opacity(0.28 + (innerBreath * 0.12)), lineWidth: 0.8)
-                    )
-                
-                RoundedRectangle(cornerRadius: isMenuOpen ? 4 : 5, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color.black.opacity(0.94),
-                                Color.black.opacity(0.78)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+        let accent = themeService.accentColor
+        let isActive = scenePhase == .active
+        let squareAngle: Angle = (isMenuOpen && !reduceMotion) ? .degrees(45) : .zero
+
+        ZStack {
+            Circle()
+                .fill(accent.opacity(isMenuOpen ? 0.24 : 0.18))
+                .frame(width: 34, height: 34)
+                .scaleEffect(isMenuOpen ? 0.94 : 1.0)
+                .overlay(
+                    Circle()
+                        .stroke(
+                            accent.opacity(isMenuOpen ? 0.44 : 0.32),
+                            lineWidth: 1
                         )
+                )
+
+            Circle()
+                .fill(Color.primary.opacity(isActive ? 0.08 : 0.05))
+                .frame(width: 25, height: 25)
+                .overlay(
+                    Circle()
+                        .stroke(accent.opacity(0.32), lineWidth: 0.8)
+                )
+
+            RoundedRectangle(cornerRadius: isMenuOpen ? 4 : 5, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color.black.opacity(0.92),
+                            Color.black.opacity(0.76)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     )
-                    .frame(width: isMenuOpen ? 15 : 13, height: isMenuOpen ? 15 : 13)
-                    .rotationEffect(rotation)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: isMenuOpen ? 4 : 5, style: .continuous)
-                            .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
-                    )
-                    .shadow(color: Color.black.opacity(0.22), radius: 4, x: 0, y: 2)
-                
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(DesignSystem.Colors.surface.opacity(0.72))
-                    .frame(width: 6, height: 6)
-                    .rotationEffect(-rotation)
-            }
-            .padding(5)
-            .scaleEffect(isMenuOpen ? 0.96 : 1.0 + (outerBreath * 0.02))
-            .animation(.easeInOut(duration: 0.24), value: isMenuOpen)
-            .accessibilityHidden(true)
+                )
+                .frame(width: isMenuOpen ? 15 : 13, height: isMenuOpen ? 15 : 13)
+                .rotationEffect(squareAngle)
+                .overlay(
+                    RoundedRectangle(cornerRadius: isMenuOpen ? 4 : 5, style: .continuous)
+                        .stroke(Color.white.opacity(0.20), lineWidth: 0.8)
+                )
+                .shadow(color: Color.black.opacity(0.20), radius: 3, x: 0, y: 1.5)
+
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(DesignSystem.Colors.surface.opacity(0.80))
+                .frame(width: 6, height: 6)
+                .rotationEffect(-squareAngle)
         }
+        .padding(5)
+        .scaleEffect(isMenuOpen ? 0.96 : 1.0)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82), value: isMenuOpen)
+        .accessibilityHidden(true)
     }
 }
 
@@ -230,19 +313,18 @@ struct MenuItem: View {
     let isSelected: Bool
     let action: () -> Void
     @State private var isHovering = false
-    
+
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
                 .font(.system(size: 16, weight: .medium))
                 .frame(width: 20)
-                .foregroundColor(isSelected ? .white : DesignSystem.Colors.textPrimary)
-                .shadow(color: DesignSystem.Shadows.small, radius: 1, x: 0, y: 1)
-            
+                .foregroundColor(isSelected ? DesignSystem.Colors.textInverse : DesignSystem.Colors.textPrimary)
+
             Text(title)
                 .font(.system(size: 16, weight: .medium))
-                .foregroundColor(isSelected ? .white : DesignSystem.Colors.textPrimary)
-            
+                .foregroundColor(isSelected ? DesignSystem.Colors.textInverse : DesignSystem.Colors.textPrimary)
+
             Spacer()
         }
         .padding(.vertical, 8)
@@ -270,7 +352,7 @@ private struct RadialLauncherItemButton: View {
     let action: () -> Void
     @State private var isHovering = false
     @EnvironmentObject private var themeService: ThemeService
-    
+
     var body: some View {
         Button(action: action) {
             VStack(spacing: 4) {
@@ -284,25 +366,25 @@ private struct RadialLauncherItemButton: View {
                             lineWidth: isSelected ? 1.1 : 1.35
                         )
                     )
-                    .shadow(color: DesignSystem.Shadows.small, radius: 10, x: 0, y: 6)
+                    .shadow(color: DesignSystem.Shadows.small, radius: 8, x: 0, y: 4)
                     .frame(width: 42, height: 42)
                     .overlay {
                         Image(systemName: viewType.icon)
                             .symbolRenderingMode(.hierarchical)
                             .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(isSelected ? Color.white : DesignSystem.Colors.textPrimary.opacity(isLocked ? 0.72 : 1))
+                            .foregroundStyle(isSelected ? DesignSystem.Colors.textInverse : DesignSystem.Colors.textPrimary.opacity(isLocked ? 0.72 : 1))
                     }
                     .overlay(alignment: .bottomTrailing) {
                         if isLocked {
                             Image(systemName: "lock.fill")
                                 .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(DesignSystem.Colors.textInverse)
                                 .padding(4)
                                 .background(Circle().fill(themeService.accentColor))
                                 .offset(x: 4, y: 4)
                         }
                     }
-                
+
                 HStack(spacing: 3) {
                     Text(viewType.menuTitle)
                         .font(.system(size: 10, weight: .semibold))
@@ -311,14 +393,10 @@ private struct RadialLauncherItemButton: View {
                         ProFeatureBadge(compact: true)
                     }
                 }
-                    .shadow(color: Color.black.opacity(0.20), radius: 0, x: 0.6, y: 0.0)
-                    .shadow(color: Color.black.opacity(0.20), radius: 0, x: -0.6, y: 0.0)
-                    .shadow(color: Color.black.opacity(0.20), radius: 0, x: 0.0, y: 0.6)
-                    .shadow(color: Color.black.opacity(0.20), radius: 0, x: 0.0, y: -0.6)
-                    .shadow(color: Color.black.opacity(0.10), radius: 1.0, x: 0, y: 0.5)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: 56)
+                .shadow(color: DesignSystem.Shadows.medium, radius: 2, x: 0, y: 1)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: 64)
             }
             .padding(.vertical, 4)
         }
@@ -330,7 +408,7 @@ private struct RadialLauncherItemButton: View {
                 isHovering = hovering
             }
         }
-        .accessibilityLabel(Text(viewType.menuTitle))
+        .accessibilityLabel(Text(isLocked ? "\(viewType.menuTitle), Pro feature" : viewType.menuTitle))
     }
 }
 
@@ -344,13 +422,11 @@ struct FloatingRadialLauncher: View {
     @State private var isHovering = false
     @State private var bloom: Bool = false
     @State private var presented: Bool = false
+    @State private var isClosing: Bool = false
     @State private var closeGeneration: Int = 0
-    
-    private let userDefaults = UserDefaults.standard
+
     private let cloudStore = NSUbiquitousKeyValueStore.default
-    private let menuOrderKey = "MenuOrder"
-    private let hiddenMenuItemsKey = "HiddenMenuItems"
-    
+
     var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
@@ -358,7 +434,7 @@ struct FloatingRadialLauncher: View {
             let items = radialItems()
             let buttonSize: CGFloat = 56
             let margin: CGFloat = 16
-            
+
             let unclamped = CGPoint(
                 x: size.width / 2,
                 y: size.height - safeBottom - 64
@@ -367,15 +443,15 @@ struct FloatingRadialLauncher: View {
                 x: min(max(unclamped.x, margin + buttonSize / 2), size.width - margin - buttonSize / 2),
                 y: min(max(unclamped.y, margin + buttonSize / 2), size.height - margin - buttonSize / 2)
             )
-            
-            let outerRadius = min(max(size.width, size.height) * 0.21, 198)
-            let innerRadius = max(outerRadius * 0.58, 100)
-            
+
+            // Clamp outer radius to available width so buttons never clip in Slide Over or narrow screens.
+            let maxHorizRadius = max(60, size.width / 2 - 44)
+            let outerRadius = min(max(size.width, size.height) * 0.21, 198, maxHorizRadius)
+            let innerRadius = min(max(outerRadius * 0.58, 64), max(48, outerRadius - 46))
+
             let anglePadDeg: CGFloat = 9
-            
+
             ZStack {
-                // Skip layout until real geometry is available; with a zero size the
-                // clamped position math pins the launcher to the top of the screen.
                 if size.width > 1, size.height > 1 {
                     launcherContent(
                         size: size,
@@ -426,66 +502,64 @@ struct FloatingRadialLauncher: View {
         innerRadius: CGFloat,
         anglePadDeg: CGFloat
     ) -> some View {
-            ZStack {
-                if presented {
-                    Color.black.opacity(0.10)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            closeWithSuckBack()
-                        }
-                        .transition(.opacity)
-                }
-                
-                if presented {
-                    let layout = flowerLayout(items)
-                        
-                    ForEach(Array(layout.enumerated()), id: \.element.viewType) { idx, entry in
-                        let pOpen = arcPosition(
-                            index: entry.index,
-                            count: entry.count,
-                            center: buttonCenter,
-                            radius: entry.ring == .outer ? outerRadius : innerRadius,
-                            startDegrees: 0 + anglePadDeg,
-                            endDegrees: 180 - anglePadDeg
-                        )
-                        let p = bloom ? pOpen : buttonCenter
-                        
-                        RadialLauncherItemButton(
-                            viewType: entry.viewType,
-                            isSelected: selectedView == entry.viewType,
-                            isLocked: entry.viewType.requiresPro && !subscription.isPro
-                        ) {
-                            onSelectMenu(entry.viewType)
-                            closeWithSuckBack()
-                        }
-                        .position(p)
-                        .animation(
-                            .spring(response: 0.26, dampingFraction: 0.86)
-                                .delay(Double(idx) * 0.010),
-                            value: bloom
-                        )
-                        .transition(.opacity.combined(with: .scale(scale: 0.6)))
+        ZStack {
+            if presented {
+                Color.black.opacity(0.10)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        closeWithSuckBack()
                     }
-                }
-                
-                RadialLauncherButton(isMenuOpen: $isMenuOpen, isHovering: $isHovering)
-                    .frame(width: buttonSize, height: buttonSize)
-                    .background(
-                        Circle()
-                            .fill(DesignSystem.Colors.surface)
-                            .shadow(color: DesignSystem.Shadows.small, radius: 12, x: 0, y: 8)
-                    )
-                    .clipShape(Circle())
-                    .position(buttonCenter)
-                    .onLongPressGesture(minimumDuration: 0.15) {
-                        openWithBloom()
-                    }
+                    .transition(.opacity)
             }
+
+            if presented {
+                let layout = flowerLayout(items)
+
+                ForEach(Array(layout.enumerated()), id: \.element.viewType) { idx, entry in
+                    let pOpen = arcPosition(
+                        index: entry.index,
+                        count: entry.count,
+                        center: buttonCenter,
+                        radius: entry.ring == .outer ? outerRadius : innerRadius,
+                        startDegrees: 0 + anglePadDeg,
+                        endDegrees: 180 - anglePadDeg
+                    )
+                    let p = bloom ? pOpen : buttonCenter
+
+                    RadialLauncherItemButton(
+                        viewType: entry.viewType,
+                        isSelected: selectedView == entry.viewType,
+                        isLocked: entry.viewType.requiresPro && !subscription.isPro
+                    ) {
+                        onSelectMenu(entry.viewType)
+                        closeWithSuckBack()
+                    }
+                    .position(p)
+                    .animation(
+                        .spring(response: 0.26, dampingFraction: 0.86)
+                            .delay(Double(idx) * 0.010),
+                        value: bloom
+                    )
+                    .transition(.opacity.combined(with: .scale(scale: 0.6)))
+                }
+            }
+
+            RadialLauncherButton(isMenuOpen: $isMenuOpen, isHovering: $isHovering)
+                .frame(width: buttonSize, height: buttonSize)
+                .background(
+                    Circle()
+                        .fill(DesignSystem.Colors.surface)
+                        .shadow(color: DesignSystem.Shadows.small, radius: 12, x: 0, y: 8)
+                )
+                .clipShape(Circle())
+                .position(buttonCenter)
+        }
     }
-    
+
     private func openWithBloom() {
         closeGeneration &+= 1
+        isClosing = false
         if !presented {
             presented = true
         }
@@ -497,9 +571,11 @@ struct FloatingRadialLauncher: View {
             isMenuOpen = true
         }
     }
-    
+
     private func closeWithSuckBack(external: Bool = false) {
+        guard !isClosing else { return }
         guard presented || bloom || (!external && isMenuOpen) else { return }
+        isClosing = true
         closeGeneration &+= 1
         let generation = closeGeneration
         withAnimation(.spring(response: 0.22, dampingFraction: 0.92)) {
@@ -507,73 +583,25 @@ struct FloatingRadialLauncher: View {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
             guard closeGeneration == generation else { return }
+            isClosing = false
             presented = false
             if !external {
                 isMenuOpen = false
             }
         }
     }
-    
+
     private func loadMenuConfiguration() {
-        cloudStore.synchronize()
-        
-        let menuOrder: [String]?
-        if let cloudOrder = cloudStore.array(forKey: menuOrderKey) as? [String], !cloudOrder.isEmpty {
-            menuOrder = cloudOrder
-            // Persist cloud data back to UserDefaults for offline resilience
-            userDefaults.set(cloudOrder, forKey: menuOrderKey)
-        } else if let localOrder = userDefaults.array(forKey: menuOrderKey) as? [String], !localOrder.isEmpty {
-            menuOrder = localOrder
-            cloudStore.set(localOrder, forKey: menuOrderKey)
-            cloudStore.synchronize()
-        } else {
-            menuOrder = nil
-        }
-        
-        if let savedOrder = menuOrder {
-            let orderedItems = savedOrder.compactMap { MenuViewType(rawValue: $0) }
-            if orderedItems.isEmpty {
-                visibleMenuItems = MenuViewType.allCases
-            } else {
-                // Reconcile: append any new MenuViewType cases not in the saved order
-                let savedSet = Set(orderedItems)
-                let newItems = MenuViewType.allCases.filter { !savedSet.contains($0) }
-                visibleMenuItems = orderedItems + newItems
-            }
-        } else {
-            visibleMenuItems = MenuViewType.allCases
-        }
-        
-        let hiddenItemsData: [String]?
-        if cloudStore.object(forKey: hiddenMenuItemsKey) != nil,
-           let cloudHidden = cloudStore.array(forKey: hiddenMenuItemsKey) as? [String] {
-            hiddenItemsData = cloudHidden
-            userDefaults.set(cloudHidden, forKey: hiddenMenuItemsKey)
-        } else if userDefaults.object(forKey: hiddenMenuItemsKey) != nil,
-                  let localHidden = userDefaults.array(forKey: hiddenMenuItemsKey) as? [String] {
-            hiddenItemsData = localHidden
-            cloudStore.set(localHidden, forKey: hiddenMenuItemsKey)
-            cloudStore.synchronize()
-        } else {
-            hiddenItemsData = nil
-        }
-        
-        if let hiddenData = hiddenItemsData {
-            var parsed = Set(hiddenData.compactMap { MenuViewType(rawValue: $0) })
-            parsed.remove(.settings)
-            hiddenItems = parsed
-        } else {
-            hiddenItems = []
-        }
-        
-        visibleMenuItems = visibleMenuItems.filter { !hiddenItems.contains($0) }
+        let config = MenuViewType.loadMenuConfiguration()
+        hiddenItems = config.hiddenItems
+        visibleMenuItems = config.orderedItems.filter { !config.hiddenItems.contains($0) }
     }
-    
+
     private func radialItems() -> [MenuViewType] {
         let base = visibleMenuItems.isEmpty ? MenuViewType.allCases : visibleMenuItems
         return base.filter { !hiddenItems.contains($0) }
     }
-    
+
     private func arcPosition(
         index: Int,
         count: Int,
@@ -586,30 +614,30 @@ struct FloatingRadialLauncher: View {
         if count == 1 {
             return CGPoint(x: center.x, y: center.y - radius)
         }
-        
+
         let start = startDegrees * CGFloat.pi / 180
         let end = endDegrees * CGFloat.pi / 180
         let step = (end - start) / CGFloat(count - 1)
         let angle = start + (CGFloat(index) * step)
-        
+
         return CGPoint(
             x: center.x + cos(angle) * radius,
             y: center.y - sin(angle) * radius
         )
     }
-    
+
     private enum Ring {
         case outer
         case inner
     }
-    
+
     private struct FlowerEntry {
         let viewType: MenuViewType
         let ring: Ring
         let index: Int
         let count: Int
     }
-    
+
     private func flowerLayout(_ items: [MenuViewType]) -> [FlowerEntry] {
         if items.isEmpty { return [] }
         if items.count <= 6 {
@@ -617,19 +645,19 @@ struct FloatingRadialLauncher: View {
                 FlowerEntry(viewType: vt, ring: .outer, index: idx, count: items.count)
             }
         }
-        
+
         var outerCount = Int(ceil(Double(items.count) * 0.55))
         outerCount = min(max(outerCount, 1), items.count - 1)
         let innerCount = items.count - outerCount
-        
+
         let outer = items.prefix(outerCount).enumerated().map { idx, vt in
             FlowerEntry(viewType: vt, ring: .outer, index: idx, count: outerCount)
         }
-        
+
         let inner = items.suffix(innerCount).enumerated().map { idx, vt in
             FlowerEntry(viewType: vt, ring: .inner, index: idx, count: max(innerCount, 1))
         }
-        
+
         return Array(outer) + Array(inner)
     }
 }

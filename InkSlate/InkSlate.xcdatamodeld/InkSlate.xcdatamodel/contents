@@ -24,6 +24,15 @@
         <attribute name="tags" optional="YES" attributeType="String"/>
         <attribute name="title" optional="YES" attributeType="String"/>
         <relationship name="project" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="FSProject" inverseName="notes" inverseEntity="FSProject"/>
+        <fetchIndex name="byId">
+            <fetchIndexElement property="id" type="Binary" order="ascending"/>
+        </fetchIndex>
+        <fetchIndex name="byIsMarkedDeleted">
+            <fetchIndexElement property="isMarkedDeleted" type="Binary" order="ascending"/>
+        </fetchIndex>
+        <fetchIndex name="byModifiedDate">
+            <fetchIndexElement property="modifiedDate" type="Binary" order="ascending"/>
+        </fetchIndex>
     </entity>
     <entity name="FSProject" representedClassName="FSProject" syncable="YES" codeGenerationType="class">
         <cloudKitConfiguration>
@@ -34,7 +43,7 @@
         <attribute name="isDefault" optional="YES" attributeType="Boolean" defaultValueString="NO" usesScalarValueType="YES"/>
         <attribute name="modifiedDate" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
         <attribute name="name" optional="YES" attributeType="String"/>
-        <relationship name="notes" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="Notes" inverseName="project" inverseEntity="Notes"/>
+        <relationship name="notes" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Notes" inverseName="project" inverseEntity="Notes"/>
         <relationship name="settings" optional="YES" maxCount="1" deletionRule="Cascade" destinationEntity="ProjectSettings" inverseName="project" inverseEntity="ProjectSettings"/>
     </entity>
     <entity name="ProjectSettings" representedClassName="ProjectSettings" syncable="YES" codeGenerationType="class">
@@ -63,7 +72,7 @@
         <attribute name="isSystem" optional="YES" attributeType="Boolean" defaultValueString="NO" usesScalarValueType="YES"/>
         <attribute name="modifiedDate" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
         <attribute name="name" optional="YES" attributeType="String"/>
-        <relationship name="childTags" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="FSTag" inverseName="parentTag" inverseEntity="FSTag"/>
+        <relationship name="childTags" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="FSTag" inverseName="parentTag" inverseEntity="FSTag"/>
         <relationship name="parentTag" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="FSTag" inverseName="childTags" inverseEntity="FSTag"/>
     </entity>
     <entity name="JournalBook" representedClassName="JournalBook" syncable="YES" codeGenerationType="class">
@@ -95,6 +104,9 @@
         <attribute name="title" optional="YES" attributeType="String"/>
         <attribute name="weather" optional="YES" attributeType="String"/>
         <relationship name="book" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="JournalBook" inverseName="entries" inverseEntity="JournalBook"/>
+        <fetchIndex name="byCreatedDate">
+            <fetchIndexElement property="createdDate" type="Binary" order="ascending"/>
+        </fetchIndex>
     </entity>
     <entity name="TodoTab" representedClassName="TodoTab" syncable="YES" codeGenerationType="class">
         <cloudKitConfiguration>
@@ -127,6 +139,12 @@
         <attribute name="sortOrder" optional="YES" attributeType="Integer 16" defaultValueString="0" usesScalarValueType="YES"/>
         <attribute name="title" optional="YES" attributeType="String"/>
         <relationship name="tab" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="TodoTab" inverseName="tasks" inverseEntity="TodoTab"/>
+        <fetchIndex name="byIsCompleted">
+            <fetchIndexElement property="isCompleted" type="Binary" order="ascending"/>
+        </fetchIndex>
+        <fetchIndex name="byDueDate">
+            <fetchIndexElement property="dueDate" type="Binary" order="ascending"/>
+        </fetchIndex>
     </entity>
     <entity name="MindMap" representedClassName="MindMap" syncable="YES" codeGenerationType="class">
         <cloudKitConfiguration>
@@ -205,6 +223,12 @@
         <attribute name="isFavorite" optional="YES" attributeType="Boolean" defaultValueString="NO" usesScalarValueType="YES"/>
         <attribute name="isVisited" optional="YES" attributeType="Boolean" defaultValueString="NO" usesScalarValueType="YES"/>
         <relationship name="category" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="PlaceCategory" inverseName="places" inverseEntity="PlaceCategory"/>
+        <fetchIndex name="byLatitude">
+            <fetchIndexElement property="latitude" type="Binary" order="ascending"/>
+        </fetchIndex>
+        <fetchIndex name="byLongitude">
+            <fetchIndexElement property="longitude" type="Binary" order="ascending"/>
+        </fetchIndex>
     </entity>
     <entity name="Quote" representedClassName="Quote" syncable="YES" codeGenerationType="class">
         <cloudKitConfiguration>
@@ -238,6 +262,9 @@
         <attribute name="title" optional="YES" attributeType="String"/>
         <attribute name="tmdbId" optional="YES" attributeType="Integer 32" defaultValueString="0" usesScalarValueType="YES"/>
         <attribute name="watchedDate" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <fetchIndex name="byTmdbId">
+            <fetchIndexElement property="tmdbId" type="Binary" order="ascending"/>
+        </fetchIndex>
     </entity>
     <entity name="BudgetCategory" representedClassName="BudgetCategory" syncable="YES" codeGenerationType="class">
         <cloudKitConfiguration>
@@ -281,6 +308,12 @@
         <attribute name="isIncome" optional="YES" attributeType="Boolean" defaultValueString="NO" usesScalarValueType="YES"/>
         <attribute name="sortOrder" optional="YES" attributeType="Integer 16" defaultValueString="0" usesScalarValueType="YES"/>
         <relationship name="subcategory" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="BudgetSubcategory" inverseName="items" inverseEntity="BudgetSubcategory"/>
+        <fetchIndex name="byDate">
+            <fetchIndexElement property="date" type="Binary" order="ascending"/>
+        </fetchIndex>
+        <fetchIndex name="byIsIncome">
+            <fetchIndexElement property="isIncome" type="Binary" order="ascending"/>
+        </fetchIndex>
     </entity>
     <entity name="Recipe" representedClassName="Recipe" syncable="YES" codeGenerationType="class">
         <cloudKitConfiguration>
@@ -303,6 +336,9 @@
         <attribute name="source" optional="YES" attributeType="String"/>
         <attribute name="videoURL" optional="YES" attributeType="String"/>
         <relationship name="ingredients" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="RecipeIngredient" inverseName="recipe" inverseEntity="RecipeIngredient"/>
+        <fetchIndex name="byModifiedDate">
+            <fetchIndexElement property="modifiedDate" type="Binary" order="ascending"/>
+        </fetchIndex>
     </entity>
     <entity name="RecipeIngredient" representedClassName="RecipeIngredient" syncable="YES" codeGenerationType="class">
         <cloudKitConfiguration>
@@ -346,4 +382,27 @@
         <attribute name="quantity" optional="YES" attributeType="String"/>
         <attribute name="unit" optional="YES" attributeType="String"/>
     </entity>
+    <configuration name="Default" usedWithCloudKit="YES">
+        <memberEntity name="BudgetCategory"/>
+        <memberEntity name="BudgetItem"/>
+        <memberEntity name="BudgetSubcategory"/>
+        <memberEntity name="FSProject"/>
+        <memberEntity name="FSTag"/>
+        <memberEntity name="JournalBook"/>
+        <memberEntity name="JournalEntry"/>
+        <memberEntity name="MindMap"/>
+        <memberEntity name="MindMapNode"/>
+        <memberEntity name="Notes"/>
+        <memberEntity name="PantryItemEntity"/>
+        <memberEntity name="Place"/>
+        <memberEntity name="PlaceCategory"/>
+        <memberEntity name="ProjectSettings"/>
+        <memberEntity name="Quote"/>
+        <memberEntity name="Recipe"/>
+        <memberEntity name="RecipeIngredient"/>
+        <memberEntity name="ShoppingItemEntity"/>
+        <memberEntity name="TodoTab"/>
+        <memberEntity name="TodoTask"/>
+        <memberEntity name="WantToWatchItem"/>
+    </configuration>
 </model>

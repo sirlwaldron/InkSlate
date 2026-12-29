@@ -2,49 +2,44 @@ import Foundation
 import StoreKit
 import os
 
-// MARK: - StoreKit 2 subscription state (auto-refreshes from Apple entitlements)
+// MARK: - StoreKit 2 subscription state (auto-refreshes from Apple signed entitlements)
 
 @MainActor
 final class SubscriptionService: ObservableObject {
     static let shared = SubscriptionService()
 
-    @Published private(set) var isPro: Bool = UserDefaults.standard.bool(forKey: "isPro") {
-        didSet { UserDefaults.standard.set(isPro, forKey: "isPro") }
-    }
+    @Published private(set) var isPro: Bool = false
     @Published private(set) var products: [Product] = []
     @Published private(set) var isLoadingProducts = false
-    @Published private(set) var activeProductID: String? = UserDefaults.standard.string(forKey: "activeProductID") {
-        didSet {
-            if let activeProductID {
-                UserDefaults.standard.set(activeProductID, forKey: "activeProductID")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "activeProductID")
-            }
-        }
-    }
+    @Published private(set) var activeProductID: String? = nil
     @Published private(set) var isEligibleForIntroOffer = false
+    @Published private(set) var hasBillingRetryIssue = false
     @Published var purchaseErrorMessage: String?
     @Published var isPurchasing = false
 
     private let log = Logger(subsystem: "com.lucas.InkSlateNew", category: "Subscription")
-    /// When Pro was last confirmed by StoreKit. Lets a cached Pro state survive a transient
-    /// empty/failed entitlement check (offline, StoreKit hiccup) for a limited time.
-    private static let proVerifiedAtKey = "proLastVerifiedAt"
-    private static let proGraceInterval: TimeInterval = 7 * 24 * 60 * 60
     private var transactionListener: Task<Void, Never>?
+    private var loadProductsTask: Task<Void, Never>?
 
     private init() {
+        // Remove legacy unsigned UserDefaults grace/entitlement cache keys.
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "proLastVerifiedAt")
+        defaults.removeObject(forKey: "isPro")
+        defaults.removeObject(forKey: "activeProductID")
+
         Task { @MainActor in
             self.transactionListener = self.listenForTransactionUpdates()
             await self.refreshEntitlements()
             await self.loadProducts()
-            // Subscription status can only be checked once products are loaded, so re-check now.
+            // Subscription group status requires loaded products, so re-check now.
             await self.refreshEntitlements()
         }
     }
 
     deinit {
         transactionListener?.cancel()
+        loadProductsTask?.cancel()
     }
 
     func product(for id: String) -> Product? {
@@ -54,98 +49,135 @@ final class SubscriptionService: ObservableObject {
     var monthlyProduct: Product? { product(for: InkSlateProducts.monthly) }
     var yearlyProduct: Product? { product(for: InkSlateProducts.yearly) }
     var lifetimeProduct: Product? { product(for: InkSlateProducts.lifetime) }
+    var isLifetime: Bool { activeProductID == InkSlateProducts.lifetime }
 
-    func loadProducts() async {
+    func clearError() {
         purchaseErrorMessage = nil
-        isLoadingProducts = true
-        defer { isLoadingProducts = false }
-        do {
-            let loaded = try await Product.products(for: InkSlateProducts.loadOrder)
-            products = InkSlateProducts.loadOrder.compactMap { id in
-                loaded.first { $0.id == id }
-            }
-            purchaseErrorMessage = nil
-            await updateIntroOfferEligibility()
-            log.info("Loaded \(self.products.count) IAP products")
-        } catch {
-            log.error("Product load failed: \(error.localizedDescription, privacy: .public)")
-            purchaseErrorMessage = "Couldn’t load subscription options. Check your connection and try again."
-        }
     }
 
-    /// Re-reads entitlements from StoreKit. Returns `true` only when StoreKit confirmed Pro just now
-    /// (not when Pro is merely being kept from the cache during the grace period).
-    ///
-    /// An empty result is treated as transient unless StoreKit explicitly reported a revoked or
-    /// expired entitlement (or `allowGrace` is false): the cached Pro state is kept for up to
-    /// `proGraceInterval` after the last confirmation instead of locking the user out at once.
-    @discardableResult
-    func refreshEntitlements(allowGrace: Bool = true) async -> Bool {
-        var pro = false
-        var activeID: String?
-        var sawEndedEntitlement = false
+    func loadProducts() async {
+        if let existingTask = loadProductsTask {
+            await existingTask.value
+            return
+        }
 
-        for await result in Transaction.currentEntitlements {
-            guard let transaction = try? checkVerified(result) else { continue }
-            guard InkSlateProducts.allProductIDs.contains(transaction.productID) else { continue }
-            if transaction.revocationDate == nil {
-                pro = true
-                activeID = transaction.productID
-            } else {
-                sawEndedEntitlement = true
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.purchaseErrorMessage = nil
+            self.isLoadingProducts = true
+            defer {
+                self.isLoadingProducts = false
+                self.loadProductsTask = nil
+            }
+            do {
+                let loaded = try await Product.products(for: InkSlateProducts.loadOrder)
+                self.products = InkSlateProducts.loadOrder.compactMap { id in
+                    loaded.first { $0.id == id }
+                }
+                self.purchaseErrorMessage = nil
+                await self.updateIntroOfferEligibility()
+                self.log.info("Loaded \(self.products.count) IAP products")
+            } catch {
+                self.log.error("Product load failed: \(error.localizedDescription, privacy: .public)")
+                self.purchaseErrorMessage = "Unable to load pricing from the App Store. Check your connection and try again."
             }
         }
 
-        if !pro {
-            for productID in InkSlateProducts.subscriptionIDs {
-                guard let product = product(for: productID),
-                      let subscription = product.subscription else { continue }
+        loadProductsTask = task
+        await task.value
+    }
+
+    /// Re-reads entitlements exclusively from StoreKit 2's cryptographically signed on-device JWS
+    /// transactions and subscription group status. Enforces strict Lifetime > Yearly > Monthly precedence.
+    @discardableResult
+    func refreshEntitlements() async -> Bool {
+        let now = Date()
+        var pro = false
+        var bestProductID: String?
+        var billingRetryIssue = false
+
+        for await result in Transaction.currentEntitlements {
+            let transaction: Transaction
+            do {
+                transaction = try checkVerified(result)
+            } catch {
+                log.error("Unverified transaction in currentEntitlements: \(error.localizedDescription, privacy: .public)")
+                continue
+            }
+
+            guard InkSlateProducts.allProductIDs.contains(transaction.productID) else { continue }
+            if isActiveTransaction(transaction, now: now) {
+                pro = true
+                bestProductID = higherTierProductID(bestProductID, transaction.productID)
+            }
+        }
+
+        // Check subscription group status once per unique subscription group to detect grace period
+        // and billing retry issues (skipped when Lifetime is already owned).
+        if bestProductID != InkSlateProducts.lifetime {
+            var checkedGroupIDs = Set<String>()
+            for product in products {
+                guard InkSlateProducts.subscriptionIDs.contains(product.id),
+                      let subscription = product.subscription,
+                      checkedGroupIDs.insert(subscription.subscriptionGroupID).inserted else {
+                    continue
+                }
+
                 do {
                     let statuses = try await subscription.status
                     for status in statuses {
-                        guard case .verified(let renewalInfo) = status.renewalInfo,
-                              case .verified(let tx) = status.transaction else { continue }
+                        let renewalInfo: Product.SubscriptionInfo.RenewalInfo
+                        let tx: Transaction
+                        do {
+                            renewalInfo = try checkVerified(status.renewalInfo)
+                            tx = try checkVerified(status.transaction)
+                        } catch {
+                            log.error("Unverified subscription status entry: \(error.localizedDescription, privacy: .public)")
+                            continue
+                        }
+
+                        let candidateID = InkSlateProducts.allProductIDs.contains(renewalInfo.currentProductID)
+                            ? renewalInfo.currentProductID
+                            : tx.productID
+                        guard InkSlateProducts.allProductIDs.contains(candidateID) else { continue }
+
                         switch status.state {
-                        case .subscribed, .inGracePeriod, .inBillingRetryPeriod:
+                        case .subscribed:
+                            if isActiveTransaction(tx, now: now) {
+                                pro = true
+                                bestProductID = higherTierProductID(bestProductID, candidateID)
+                            }
+                        case .inGracePeriod:
                             if tx.revocationDate == nil {
                                 pro = true
-                                activeID = renewalInfo.currentProductID
-                            } else {
-                                sawEndedEntitlement = true
+                                billingRetryIssue = true
+                                bestProductID = higherTierProductID(bestProductID, candidateID)
+                            }
+                        case .inBillingRetryPeriod:
+                            if tx.revocationDate == nil {
+                                billingRetryIssue = true
+                                if isActiveTransaction(tx, now: now) {
+                                    pro = true
+                                    bestProductID = higherTierProductID(bestProductID, candidateID)
+                                }
                             }
                         case .expired, .revoked:
-                            sawEndedEntitlement = true
+                            break
                         default:
                             break
                         }
                     }
                 } catch {
-                    log.error("Subscription status check failed: \(error.localizedDescription, privacy: .public)")
+                    log.error("Subscription status check failed for group \(subscription.subscriptionGroupID, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 }
-                if pro { break }
             }
         }
 
-        if pro {
-            isPro = true
-            activeProductID = activeID
-            UserDefaults.standard.set(Date(), forKey: Self.proVerifiedAtKey)
-            log.info("Entitlements refreshed — isPro=true")
-            return true
-        }
-
-        if allowGrace, !sawEndedEntitlement, isPro,
-           let verifiedAt = UserDefaults.standard.object(forKey: Self.proVerifiedAtKey) as? Date,
-           Date().timeIntervalSince(verifiedAt) < Self.proGraceInterval {
-            log.info("Entitlements empty — keeping cached Pro during grace period")
-            return false
-        }
-
-        isPro = false
-        activeProductID = nil
-        UserDefaults.standard.removeObject(forKey: Self.proVerifiedAtKey)
-        log.info("Entitlements refreshed — isPro=false")
-        return false
+        isPro = pro
+        activeProductID = pro ? bestProductID : nil
+        hasBillingRetryIssue = (bestProductID == InkSlateProducts.lifetime) ? false : billingRetryIssue
+        log.info("Entitlements refreshed — isPro=\(pro, privacy: .public), activeProductID=\(self.activeProductID ?? "none", privacy: .public), billingRetry=\(self.hasBillingRetryIssue, privacy: .public)")
+        return pro
     }
 
     func hasFreeTrial(for product: Product?) -> Bool {
@@ -171,6 +203,7 @@ final class SubscriptionService: ObservableObject {
     }
 
     func purchase(_ product: Product) async {
+        guard !isPurchasing else { return }
         purchaseErrorMessage = nil
         isPurchasing = true
         defer { isPurchasing = false }
@@ -180,11 +213,12 @@ final class SubscriptionService: ObservableObject {
             switch result {
             case .success(let verification):
                 let transaction = try checkVerified(verification)
-                if transaction.revocationDate == nil,
-                   InkSlateProducts.allProductIDs.contains(transaction.productID) {
+                if isActiveTransaction(transaction) {
                     isPro = true
-                    activeProductID = transaction.productID
-                    UserDefaults.standard.set(Date(), forKey: Self.proVerifiedAtKey)
+                    activeProductID = higherTierProductID(activeProductID, transaction.productID)
+                    if activeProductID == InkSlateProducts.lifetime {
+                        hasBillingRetryIssue = false
+                    }
                 }
                 await transaction.finish()
                 await refreshEntitlements()
@@ -203,16 +237,16 @@ final class SubscriptionService: ObservableObject {
     }
 
     func restorePurchases() async {
+        guard !isPurchasing else { return }
         purchaseErrorMessage = nil
         isPurchasing = true
         defer { isPurchasing = false }
         do {
             try await AppStore.sync()
-            // An explicit restore asks Apple directly, so its answer is definitive (no grace period).
-            let confirmed = await refreshEntitlementsWithRetry(allowGrace: false)
+            let confirmed = await refreshEntitlementsWithRetry()
             await updateIntroOfferEligibility()
             if !confirmed {
-                purchaseErrorMessage = "No active InkSlate Pro subscription was found for this Apple ID."
+                purchaseErrorMessage = "No active InkSlate Pro subscription was found for this Apple Account."
             }
         } catch {
             log.error("Restore failed: \(error.localizedDescription, privacy: .public)")
@@ -226,6 +260,22 @@ final class SubscriptionService: ObservableObject {
 
     // MARK: - Private
 
+    private func isActiveTransaction(_ transaction: Transaction, now: Date = Date()) -> Bool {
+        guard InkSlateProducts.allProductIDs.contains(transaction.productID) else { return false }
+        guard transaction.revocationDate == nil else { return false }
+        if let expirationDate = transaction.expirationDate {
+            return expirationDate > now
+        }
+        return true
+    }
+
+    private func higherTierProductID(_ current: String?, _ candidate: String) -> String {
+        guard let current else { return candidate }
+        return InkSlateProducts.tierRank(for: candidate) > InkSlateProducts.tierRank(for: current)
+            ? candidate
+            : current
+    }
+
     private func listenForTransactionUpdates() -> Task<Void, Never> {
         Task { [weak self] in
             for await update in Transaction.updates {
@@ -235,19 +285,27 @@ final class SubscriptionService: ObservableObject {
     }
 
     private func handleTransactionUpdate(_ update: VerificationResult<Transaction>) async {
-        guard let transaction = try? checkVerified(update) else { return }
+        let transaction: Transaction
+        do {
+            transaction = try checkVerified(update)
+        } catch {
+            log.error("Unverified transaction update ignored: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+
         let isRevoked = transaction.revocationDate != nil
-        if !isRevoked, InkSlateProducts.allProductIDs.contains(transaction.productID) {
+        if isActiveTransaction(transaction) {
             isPro = true
-            activeProductID = transaction.productID
-            UserDefaults.standard.set(Date(), forKey: Self.proVerifiedAtKey)
+            activeProductID = higherTierProductID(activeProductID, transaction.productID)
+            if activeProductID == InkSlateProducts.lifetime {
+                hasBillingRetryIssue = false
+            }
         }
         await transaction.finish()
         if isRevoked {
-            // A revocation (refund) is an explicit signal: don't apply the grace period or retry stall.
-            await refreshEntitlements(allowGrace: false)
+            await refreshEntitlements()
         } else {
-            await refreshEntitlementsWithRetry(allowGrace: true)
+            await refreshEntitlementsWithRetry()
         }
         await updateIntroOfferEligibility()
     }
@@ -262,12 +320,11 @@ final class SubscriptionService: ObservableObject {
         log.info("Intro offer eligible=\(self.isEligibleForIntroOffer, privacy: .public)")
     }
 
-    /// Retries because a fresh purchase/restore can take a moment to show up in StoreKit.
-    /// Returns whether StoreKit confirmed Pro.
+    /// Retries briefly because a fresh purchase/restore can take a moment to settle in StoreKit.
     @discardableResult
-    private func refreshEntitlementsWithRetry(maxAttempts: Int = 5, allowGrace: Bool = true) async -> Bool {
+    private func refreshEntitlementsWithRetry(maxAttempts: Int = 5) async -> Bool {
         for attempt in 0..<maxAttempts {
-            if await refreshEntitlements(allowGrace: allowGrace) { return true }
+            if await refreshEntitlements() { return true }
             guard attempt < maxAttempts - 1 else { break }
             let delayMs = 250 * (attempt + 1)
             try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)

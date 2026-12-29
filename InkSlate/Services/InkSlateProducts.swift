@@ -11,6 +11,16 @@ enum InkSlateProducts {
     static let allProductIDs: Set<String> = [monthly, yearly, lifetime]
 
     static let loadOrder: [String] = [yearly, monthly, lifetime]
+
+    /// Strict entitlement precedence: Lifetime > Yearly > Monthly.
+    static func tierRank(for productID: String) -> Int {
+        switch productID {
+        case lifetime: return 3
+        case yearly: return 2
+        case monthly: return 1
+        default: return 0
+        }
+    }
 }
 
 // MARK: - Free vs Pro modules

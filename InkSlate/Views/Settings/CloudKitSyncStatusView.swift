@@ -26,7 +26,7 @@ struct CloudKitSyncStatusView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 } else if let lastSync = persistence.lastSyncDate {
-                    Text("Last sync: \(timeAgoString(from: lastSync))")
+                    Text("Last sync: \(lastSync, style: .relative) ago")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 } else {
@@ -91,14 +91,6 @@ struct CloudKitSyncStatusView: View {
         case .error: return "Sync error — data may not be backed up"
         case .unknown, .couldNotDetermine: return "Checking iCloud..."
         }
-    }
-    
-    private func timeAgoString(from date: Date) -> String {
-        let interval = Date().timeIntervalSince(date)
-        if interval < 60 { return "just now" }
-        else if interval < 3600 { return "\(Int(interval / 60))m ago" }
-        else if interval < 86400 { return "\(Int(interval / 3600))h ago" }
-        else { return "\(Int(interval / 86400))d ago" }
     }
 }
 
@@ -176,7 +168,14 @@ struct CompactSyncIndicator: View {
                     .scaleEffect(0.6)
             }
         }
-        .accessibilityLabel(persistence.syncStatus.description)
+        .accessibilityLabel(accessibilityStatusText)
+    }
+
+    private var accessibilityStatusText: String {
+        if persistence.isSyncing {
+            return "Syncing with iCloud"
+        }
+        return persistence.syncStatus.accessibilityDescription
     }
     
     private var statusColor: Color {

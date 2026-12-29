@@ -3,97 +3,179 @@ import Combine
 import CoreData
 
 // MARK: - Loading State Manager
+
+@MainActor
 class LoadingStateManager: ObservableObject {
     @Published var isLoading = false
     @Published var loadingMessage = ""
-    
+
     func startLoading(message: String = "Loading...") {
-        DispatchQueue.main.async { [weak self] in
-            self?.loadingMessage = message
-            self?.isLoading = true
-        }
+        loadingMessage = message
+        isLoading = true
     }
-    
+
     func stopLoading() {
-        DispatchQueue.main.async { [weak self] in
-            self?.isLoading = false
-            self?.loadingMessage = ""
-        }
+        isLoading = false
+        loadingMessage = ""
     }
 }
 
 // MARK: - Auto Save Manager
+
+private final class AutoSaveFlushBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var context: NSManagedObjectContext?
+    private var hasPendingSave = false
+    private var scheduledTask: Task<Void, Never>?
+
+    func setContext(_ context: NSManagedObjectContext) {
+        lock.lock()
+        self.context = context
+        lock.unlock()
+    }
+
+    func setPending(_ pending: Bool) {
+        lock.lock()
+        self.hasPendingSave = pending
+        lock.unlock()
+    }
+
+    func setTask(_ task: Task<Void, Never>?) {
+        lock.lock()
+        scheduledTask?.cancel()
+        scheduledTask = task
+        lock.unlock()
+    }
+
+    func cancelTask() {
+        lock.lock()
+        scheduledTask?.cancel()
+        scheduledTask = nil
+        lock.unlock()
+    }
+
+    func takeForDeinit() -> (context: NSManagedObjectContext?, pending: Bool, task: Task<Void, Never>?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let result = (context, hasPendingSave, scheduledTask)
+        hasPendingSave = false
+        scheduledTask = nil
+        return result
+    }
+}
+
+@MainActor
 class AutoSaveManager: ObservableObject {
-    private var saveTimer: Timer?
-    private let debounceInterval: TimeInterval = 15.0 
+    private let debounceInterval: TimeInterval = 15.0
     private var pendingSave = false
     private var lastSaveTime = Date()
     private var managedObjectContext: NSManagedObjectContext?
-    
+    private let flushBox = AutoSaveFlushBox()
+
     @Published var isSaving = false
     @Published var lastSaveStatus = "Ready"
-    
+
     func setManagedObjectContext(_ context: NSManagedObjectContext) {
         self.managedObjectContext = context
+        flushBox.setContext(context)
     }
-    
+
     func scheduleSave() {
         pendingSave = true
-        saveTimer?.invalidate()
-        saveTimer = Timer.scheduledTimer(withTimeInterval: debounceInterval, repeats: false) { [weak self] _ in
-            self?.performSave()
+        flushBox.setPending(true)
+        let delayNanos = UInt64(debounceInterval * 1_000_000_000)
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanos)
+            guard !Task.isCancelled, let self else { return }
+            self.performSave()
         }
+        flushBox.setTask(task)
     }
-    
+
     private func performSave() {
         guard pendingSave, let context = managedObjectContext else { return }
         pendingSave = false
+        flushBox.setPending(false)
+        flushBox.cancelTask()
 
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.isSaving = true
-            self.lastSaveStatus = "Saving..."
-        }
+        isSaving = true
+        lastSaveStatus = "Saving..."
 
         context.perform { [weak self] in
             guard let self = self else { return }
             do {
+                var didSave = false
                 try PerformanceLogger.measure(log: PerformanceMetrics.persistence, name: "AutoSaveSave") {
                     if context.hasChanges {
+                        for object in context.insertedObjects {
+                            object.ensureCloudKitMetadata()
+                        }
+                        for object in context.updatedObjects {
+                            object.stampModifiedDateIfContentChanged()
+                        }
                         try context.save()
+                        didSave = true
                     }
                 }
+                if didSave {
+                    SyncPing.send()
+                }
                 let now = Date()
-                DispatchQueue.main.async {
+                Task { @MainActor in
                     self.lastSaveTime = now
                     self.isSaving = false
                     self.lastSaveStatus = "Saved at \(DateFormatter.timeFormatter.string(from: now))"
                 }
             } catch {
-                DispatchQueue.main.async {
+                ErrorHandlingService.shared.reportSaveFailure(error, module: "AutoSave")
+                Task { @MainActor in
                     self.isSaving = false
                     self.lastSaveStatus = "Save failed"
                 }
             }
         }
     }
-    
+
     func forceSave() {
-        saveTimer?.invalidate()
+        flushBox.cancelTask()
         pendingSave = true
+        flushBox.setPending(true)
         performSave()
     }
-    
-    
+
+    func cancelAndFlush() {
+        flushBox.cancelTask()
+        if pendingSave {
+            performSave()
+        }
+    }
+
     deinit {
-        saveTimer?.invalidate()
-        saveTimer = nil
-        
+        let (context, shouldFlush, task) = flushBox.takeForDeinit()
+        task?.cancel()
+        guard shouldFlush, let context else { return }
+        context.perform {
+            guard context.hasChanges else { return }
+            for object in context.insertedObjects {
+                object.ensureCloudKitMetadata()
+            }
+            for object in context.updatedObjects {
+                object.stampModifiedDateIfContentChanged()
+            }
+            do {
+                try context.save()
+                SyncPing.send()
+            } catch {
+                ErrorHandlingService.shared.reportSaveFailure(error, module: "AutoSave")
+            }
+        }
     }
 }
 
 // MARK: - Date Formatter Extension
+
 extension DateFormatter {
+    @MainActor
     static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.timeStyle = .short
@@ -102,24 +184,39 @@ extension DateFormatter {
 }
 
 // MARK: - Model Context Extensions
+
 extension NSManagedObjectContext {
+    @MainActor
     func saveWithDebounce(using autoSaveManager: AutoSaveManager) {
         autoSaveManager.setManagedObjectContext(self)
         autoSaveManager.scheduleSave()
     }
-    
+
     func forceSave() {
+        guard hasChanges else { return }
+        for object in insertedObjects {
+            object.ensureCloudKitMetadata()
+        }
+        for object in updatedObjects {
+            object.stampModifiedDateIfContentChanged()
+        }
         do {
             try self.save()
+            SyncPing.send()
         } catch {
             ErrorHandlingService.shared.reportSaveFailure(error, module: "CoreData")
         }
     }
-    
-    
+
     func performBatch(_ operation: () throws -> Void) throws {
         try operation()
         if hasChanges {
+            for object in insertedObjects {
+                object.ensureCloudKitMetadata()
+            }
+            for object in updatedObjects {
+                object.stampModifiedDateIfContentChanged()
+            }
             try save()
         }
     }

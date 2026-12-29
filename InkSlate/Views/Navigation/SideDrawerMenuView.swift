@@ -8,6 +8,7 @@ import UIKit
 struct SideDrawerMenuView: View {
     @Binding var isDrawerOpen: Bool
     @Binding var selectedView: MenuViewType
+    var safeAreaInsets: EdgeInsets = EdgeInsets()
     var onSelectMenu: (MenuViewType) -> Void
     var onUpgradePro: ((MenuViewType?) -> Void)? = nil
 
@@ -18,10 +19,7 @@ struct SideDrawerMenuView: View {
     @State private var menuItems: [MenuViewType] = []
     @State private var hiddenItems: Set<MenuViewType> = []
 
-    private let userDefaults = UserDefaults.standard
     private let cloudStore = NSUbiquitousKeyValueStore.default
-    private let menuOrderKey = "MenuOrder"
-    private let hiddenMenuItemsKey = "HiddenMenuItems"
 
     private var mainDrawerItems: [MenuViewType] {
         MenuViewType.sidebarItems(
@@ -41,14 +39,14 @@ struct SideDrawerMenuView: View {
         VStack(spacing: 0) {
             // Compact Header
             drawerHeader
-                .padding(.top, safeAreaTop + 4)
+                .padding(.top, max(safeAreaInsets.top, 12) + 4)
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
 
             Divider()
                 .opacity(0.4)
 
-            // Navigation Items (compact, fits without scrolling)
+            // Navigation Items
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 2) {
                     ForEach(mainDrawerItems, id: \.self) { item in
@@ -76,7 +74,7 @@ struct SideDrawerMenuView: View {
             }
             .padding(.horizontal, 10)
             .padding(.top, 6)
-            .padding(.bottom, safeAreaBottom + 8)
+            .padding(.bottom, max(safeAreaInsets.bottom, 12) + 8)
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .background(
@@ -118,7 +116,6 @@ struct SideDrawerMenuView: View {
     // MARK: - Compact Header
     private var drawerHeader: some View {
         HStack(spacing: 10) {
-            // Profile Avatar / Icon (30x30)
             ZStack {
                 if let image = profileService.userImage {
                     Image(platformImage: image)
@@ -164,9 +161,8 @@ struct SideDrawerMenuView: View {
 
             Spacer()
 
-            // Close button
             Button {
-                triggerHaptic()
+                lightHaptic()
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
                     isDrawerOpen = false
                 }
@@ -189,23 +185,17 @@ struct SideDrawerMenuView: View {
         let isLocked = menu.requiresPro && !subscription.isPro
 
         return Button {
-            triggerHaptic()
+            lightHaptic()
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                isDrawerOpen = false
+            }
             if isLocked {
                 onUpgradePro?(menu)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                        isDrawerOpen = false
-                    }
-                }
             } else {
                 onSelectMenu(menu)
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                    isDrawerOpen = false
-                }
             }
         } label: {
             HStack(spacing: 11) {
-                // Compact Icon (26x26)
                 ZStack {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(isSelected ? themeService.accentColor : themeService.accentColor.opacity(0.12))
@@ -213,17 +203,15 @@ struct SideDrawerMenuView: View {
 
                     Image(systemName: menu.icon)
                         .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? Color.white : themeService.accentColor)
+                        .foregroundStyle(isSelected ? DesignSystem.Colors.textInverse : themeService.accentColor)
                 }
 
-                // Compact Title
                 Text(menu.menuTitle)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(isSelected ? themeService.accentColor : DesignSystem.Colors.textPrimary)
 
                 Spacer()
 
-                // Badges
                 if isLocked {
                     HStack(spacing: 2.5) {
                         Image(systemName: "sparkles")
@@ -256,13 +244,11 @@ struct SideDrawerMenuView: View {
     // MARK: - Slim Pro Upsell
     private var proUpsellBanner: some View {
         Button {
-            triggerHaptic()
-            onUpgradePro?(nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                    isDrawerOpen = false
-                }
+            lightHaptic()
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                isDrawerOpen = false
             }
+            onUpgradePro?(nil)
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: "sparkles")
@@ -294,79 +280,10 @@ struct SideDrawerMenuView: View {
     }
 
     // MARK: - Helpers
-    private var safeAreaTop: CGFloat {
-        #if canImport(UIKit)
-        return (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.windows.first?.safeAreaInsets.top) ?? 44
-        #else
-        return 20
-        #endif
-    }
-
-    private var safeAreaBottom: CGFloat {
-        #if canImport(UIKit)
-        return (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.windows.first?.safeAreaInsets.bottom) ?? 20
-        #else
-        return 20
-        #endif
-    }
-
-    private func triggerHaptic() {
-        #if canImport(UIKit)
-        let generator = UIImpactFeedbackGenerator(style: .light)
-        generator.impactOccurred()
-        #endif
-    }
 
     private func loadMenuConfiguration() {
-        cloudStore.synchronize()
-        
-        let menuOrder: [String]?
-        if let cloudOrder = cloudStore.array(forKey: menuOrderKey) as? [String], !cloudOrder.isEmpty {
-            menuOrder = cloudOrder
-            // Persist cloud data back to UserDefaults for offline resilience
-            userDefaults.set(cloudOrder, forKey: menuOrderKey)
-        } else if let localOrder = userDefaults.array(forKey: menuOrderKey) as? [String], !localOrder.isEmpty {
-            menuOrder = localOrder
-            cloudStore.set(localOrder, forKey: menuOrderKey)
-            cloudStore.synchronize()
-        } else {
-            menuOrder = nil
-        }
-
-        if let savedOrder = menuOrder {
-            let orderedItems = savedOrder.compactMap { MenuViewType(rawValue: $0) }
-            if orderedItems.isEmpty {
-                menuItems = MenuViewType.allCases
-            } else {
-                // Reconcile: append any new MenuViewType cases not in the saved order
-                let savedSet = Set(orderedItems)
-                let newItems = MenuViewType.allCases.filter { !savedSet.contains($0) }
-                menuItems = orderedItems + newItems
-            }
-        } else {
-            menuItems = MenuViewType.allCases
-        }
-
-        let hiddenItemsData: [String]?
-        if cloudStore.object(forKey: hiddenMenuItemsKey) != nil,
-           let cloudHidden = cloudStore.array(forKey: hiddenMenuItemsKey) as? [String] {
-            hiddenItemsData = cloudHidden
-            userDefaults.set(cloudHidden, forKey: hiddenMenuItemsKey)
-        } else if userDefaults.object(forKey: hiddenMenuItemsKey) != nil,
-                  let localHidden = userDefaults.array(forKey: hiddenMenuItemsKey) as? [String] {
-            hiddenItemsData = localHidden
-            cloudStore.set(localHidden, forKey: hiddenMenuItemsKey)
-            cloudStore.synchronize()
-        } else {
-            hiddenItemsData = nil
-        }
-
-        if let hiddenData = hiddenItemsData {
-            var parsed = Set(hiddenData.compactMap { MenuViewType(rawValue: $0) })
-            parsed.remove(.settings)
-            hiddenItems = parsed
-        } else {
-            hiddenItems = []
-        }
+        let config = MenuViewType.loadMenuConfiguration()
+        menuItems = config.orderedItems
+        hiddenItems = config.hiddenItems
     }
 }

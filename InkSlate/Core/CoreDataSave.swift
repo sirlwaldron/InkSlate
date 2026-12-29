@@ -3,10 +3,10 @@ import Foundation
 
 // MARK: - Sync ping (throttled)
 
-/// Tells the user's other devices "something changed" through iCloud key-value storage. Every save used
-/// to write the key and force a `synchronize()`; the store throttles/queues rapid writes anyway, so
-/// bursts (typing autosaves, bulk edits) are collapsed: the first ping goes out immediately and later
-/// ones within `minInterval` are merged into one trailing ping, so the final change is always announced.
+/// Tells the user's other devices "something changed" through iCloud key-value storage. Rapid writes
+/// (typing autosaves, bulk edits) are collapsed: the first ping goes out immediately and later ones
+/// within `minInterval` are merged into one trailing ping, so the final change is always announced
+/// without invoking deprecated `synchronize()` calls.
 enum SyncPing {
     private static let key = "lastSyncPing"
     private static let minInterval: TimeInterval = 3
@@ -42,7 +42,6 @@ enum SyncPing {
 
     private static func write() {
         NSUbiquitousKeyValueStore.default.set(Date().timeIntervalSince1970, forKey: key)
-        NSUbiquitousKeyValueStore.default.synchronize()
     }
 }
 
@@ -52,22 +51,43 @@ enum CoreDataSave {
     @MainActor
     @discardableResult
     static func save(_ context: NSManagedObjectContext, module: String, retry: (() -> Void)? = nil) -> Bool {
-        guard context.hasChanges else { return true }
-        
-// Ensure required metadata exists for CloudKit sync + asset linking (e.g. Notes.id for NotePhoto).
-        for object in context.insertedObjects {
-            object.ensureCloudKitMetadata()
-        }
-        for object in context.updatedObjects {
-            if object.responds(to: Selector(("modifiedDate"))) {
-                object.setValue(Date(), forKey: "modifiedDate")
+        let executeSave: () -> Result<Bool, Error> = {
+            guard context.hasChanges else { return .success(false) }
+
+            // Ensure required metadata exists for CloudKit sync + asset linking (e.g. Notes.id for NotePhoto).
+            for object in context.insertedObjects {
+                object.ensureCloudKitMetadata()
+            }
+            for object in context.updatedObjects {
+                object.stampModifiedDateIfContentChanged()
+            }
+            do {
+                try context.save()
+                return .success(true)
+            } catch {
+                return .failure(error)
             }
         }
-        do {
-            try context.save()
-            SyncPing.send()
+
+        let result: Result<Bool, Error>
+        if context === PersistenceController.shared.container.viewContext
+            || context.concurrencyType == .mainQueueConcurrencyType {
+            result = executeSave()
+        } else {
+            var backgroundResult: Result<Bool, Error> = .success(false)
+            context.performAndWait {
+                backgroundResult = executeSave()
+            }
+            result = backgroundResult
+        }
+
+        switch result {
+        case .success(let didSave):
+            if didSave {
+                SyncPing.send()
+            }
             return true
-        } catch {
+        case .failure(let error):
             ErrorHandlingService.shared.reportSaveFailure(error, module: module, retry: retry)
             return false
         }

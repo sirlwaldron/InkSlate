@@ -1,10 +1,16 @@
 import SwiftUI
 import Foundation
 import Combine
+import os
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 // MARK: - Profile Service
 @MainActor
-class ProfileService: ObservableObject {
+final class ProfileService: ObservableObject {
     static let shared = ProfileService()
 
     @Published var userName: String = "User"
@@ -33,10 +39,12 @@ class ProfileService: ObservableObject {
     private let legacyHomeBackgroundOffsetYKey = "homeBackgroundOffsetY"
     /// Rough editor frame the legacy point offsets were measured in (used once to convert them).
     private let legacyOffsetReferenceSize = CGSize(width: 360, height: 520)
-    private let imageFileName = "profile-user-image.jpg"
-    private let homeBackgroundFileName = "home-background.jpg"
-    /// Keep profile JPEG well under NSUbiquitousKeyValueStore per-key limits.
-    private let maxCloudProfileImageBytes = 700_000
+    private static let imageFileName = "profile-user-image.jpg"
+    private static let homeBackgroundFileName = "home-background.jpg"
+    /// Keep avatar JPEG compact (<= 120 KB, max 256×256) so it never cannibalizes the 1 MB iCloud KV quota.
+    private static let maxCloudProfileImageBytes = 120_000
+    private static let log = Logger(subsystem: "com.lucas.InkSlateNew", category: "Profile")
+
     private var cloudStoreObserver: NSObjectProtocol?
     private var profileImageGeneration: UInt64 = 0
     private var homeBgGeneration: UInt64 = 0
@@ -83,7 +91,6 @@ class ProfileService: ObservableObject {
     }
 
     func loadProfile() {
-        cloudStore.synchronize()
         var wroteToCloud = false
 
         if let cloudName = cloudStore.string(forKey: userNameKey), !cloudName.isEmpty {
@@ -107,17 +114,12 @@ class ProfileService: ObservableObject {
         }
 
         loadHomeBackgroundTransform()
+        loadProfileImage()
 
-        // Load profile image synchronously from in-memory stores (UserDefaults / iCloud KV)
-        // so it's available on first render without needing to exit and re-enter the app.
-        // The image is small (≤700KB) so this is fast.
-        loadProfileImageSync()
-
-        // Defer the larger home background load to avoid blocking the main thread.
         homeBgGeneration &+= 1
         let bgGeneration = homeBgGeneration
-        Task {
-            await loadHomeBackgroundImage(generation: bgGeneration)
+        Task { [weak self] in
+            await self?.loadHomeBackgroundImage(generation: bgGeneration)
         }
 
         if wroteToCloud {
@@ -131,7 +133,6 @@ class ProfileService: ObservableObject {
 
         cloudStore.set(name, forKey: userNameKey)
         cloudStore.set(icon, forKey: userIconKey)
-        cloudStore.synchronize()
 
         userDefaults.set(name, forKey: userNameKey)
         userDefaults.set(icon, forKey: userIconKey)
@@ -139,42 +140,67 @@ class ProfileService: ObservableObject {
 
     func updateProfileImage(_ image: PlatformImage) {
         profileImageGeneration &+= 1
-        let processed = processProfileImageForStorage(image)
-        userImage = processed
-        guard let imageData = jpegDataFittingCloudLimit(for: processed) else { return }
+        let generation = profileImageGeneration
         let modified = Date().timeIntervalSince1970
-        saveImageToDisk(imageData, fileName: imageFileName)
-        cloudStore.set(imageData, forKey: userImageKey)
-        cloudStore.set(modified, forKey: userImageModifiedKey)
-        cloudStore.synchronize()
-        userDefaults.set(imageData, forKey: userImageKey)
-        userDefaults.set(modified, forKey: userImageModifiedKey)
+
+        // Offload image resizing, JPEG encoding, and atomic disk I/O off the MainActor.
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let processed = Self.processProfileImageForStorage(image)
+            guard let imageData = Self.jpegDataFittingCloudLimit(for: processed) else {
+                Self.log.error("Failed to encode profile image within cloud size limit.")
+                return
+            }
+            Self.saveImageToDisk(imageData, fileName: Self.imageFileName)
+
+            await MainActor.run {
+                guard let self, self.profileImageGeneration == generation else { return }
+                self.userImage = processed
+                // Store avatar bytes only on disk + iCloud KVS (<= 120 KB), never in UserDefaults.
+                self.userDefaults.removeObject(forKey: self.userImageKey)
+                self.userDefaults.set(modified, forKey: self.userImageModifiedKey)
+                self.cloudStore.set(imageData, forKey: self.userImageKey)
+                self.cloudStore.set(modified, forKey: self.userImageModifiedKey)
+            }
+        }
     }
 
     func removeProfileImage() {
         profileImageGeneration &+= 1
         userImage = nil
         let modified = Date().timeIntervalSince1970
-        removeStoredImage(fileName: imageFileName)
+
+        Task.detached(priority: .utility) {
+            Self.removeStoredImage(fileName: Self.imageFileName)
+        }
+
         cloudStore.removeObject(forKey: userImageKey)
         cloudStore.set(modified, forKey: userImageModifiedKey)
-        cloudStore.synchronize()
         userDefaults.removeObject(forKey: userImageKey)
         userDefaults.set(modified, forKey: userImageModifiedKey)
     }
 
     func updateHomeBackgroundImage(_ image: PlatformImage) {
         homeBgGeneration &+= 1
-        let processed = processHomeBackgroundImageForStorage(image)
-        homeBackgroundImage = processed
+        let generation = homeBgGeneration
         homeBackgroundScale = 1.0
         homeBackgroundOffsetX = 0
         homeBackgroundOffsetY = 0
         persistHomeBackgroundTransform()
 
-        if let imageData = processed.jpegData(compressionQuality: 0.82)
-            ?? processed.inkSlateJPEGDataFitting(maxBytes: 2_500_000) {
-            saveImageToDisk(imageData, fileName: homeBackgroundFileName)
+        // Offload image downsampling, JPEG encoding, and disk write off MainActor.
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let processed = Self.processHomeBackgroundImageForStorage(image)
+            if let imageData = processed.jpegData(compressionQuality: 0.82)
+                ?? processed.inkSlateJPEGDataFitting(maxBytes: 2_500_000) {
+                Self.saveImageToDisk(imageData, fileName: Self.homeBackgroundFileName)
+            } else {
+                Self.log.error("Failed to encode home background image to JPEG.")
+            }
+
+            await MainActor.run {
+                guard let self, self.homeBgGeneration == generation else { return }
+                self.homeBackgroundImage = processed
+            }
         }
     }
 
@@ -191,7 +217,9 @@ class ProfileService: ObservableObject {
         homeBackgroundScale = 1.0
         homeBackgroundOffsetX = 0
         homeBackgroundOffsetY = 0
-        removeStoredImage(fileName: homeBackgroundFileName)
+        Task.detached(priority: .utility) {
+            Self.removeStoredImage(fileName: Self.homeBackgroundFileName)
+        }
         persistHomeBackgroundTransform()
     }
 
@@ -204,93 +232,142 @@ class ProfileService: ObservableObject {
         removeHomeBackgroundImage()
     }
 
+    /// Resets in-memory profile state ONLY, without writing defaults back into
+    /// `UserDefaults` or `NSUbiquitousKeyValueStore` (used by Factory Reset).
+    func clearInMemoryStateWithoutSync() {
+        profileImageGeneration &+= 1
+        homeBgGeneration &+= 1
+        userName = "User"
+        userIcon = "person.circle.fill"
+        userImage = nil
+        homeBackgroundImage = nil
+        homeBackgroundScale = 1.0
+        homeBackgroundOffsetX = 0
+        homeBackgroundOffsetY = 0
+    }
+
     // MARK: - Load Helpers
 
-    /// Synchronously loads the profile image from in-memory stores (iCloud KV / UserDefaults).
-    /// These are fast since the data is already cached in memory by the OS.
-    /// Falls back to an async disk load if neither in-memory source has the image.
-    private func loadProfileImageSync() {
+    private func loadProfileImage() {
         profileImageGeneration &+= 1
         let generation = profileImageGeneration
 
-        // Newer timestamp wins. Without this, removing the photo on one device made the other device
-        // treat its local copy as "missing from iCloud" and upload it again, bringing the photo back.
         let cloudModified = cloudStore.double(forKey: userImageModifiedKey)
         let localModified = userDefaults.double(forKey: userImageModifiedKey)
+        let cloudData = cloudStore.data(forKey: userImageKey)
+
+        // One-time cleanup: migrate any legacy UserDefaults binary JPEG blob to disk and purge it from UserDefaults.
+        let legacyLocalData = userDefaults.data(forKey: userImageKey)
+        if legacyLocalData != nil {
+            userDefaults.removeObject(forKey: userImageKey)
+        }
+
         if cloudModified > localModified {
-            if let cloudData = cloudStore.data(forKey: userImageKey),
-               let image = platformImage(from: cloudData) {
-                userImage = image
-                saveImageToDisk(cloudData, fileName: imageFileName)
-                userDefaults.set(cloudData, forKey: userImageKey)
-            } else if cloudStore.data(forKey: userImageKey) == nil {
-                // Removed on another device.
-                userImage = nil
-                removeStoredImage(fileName: imageFileName)
-                userDefaults.removeObject(forKey: userImageKey)
-            } else {
-                return  // undecodable cloud data: keep what we have, retry on next change
-            }
-            userDefaults.set(cloudModified, forKey: userImageModifiedKey)
-            return
-        }
-        if localModified > cloudModified {
-            if let localData = userDefaults.data(forKey: userImageKey),
-               let image = platformImage(from: localData) {
-                userImage = image
-                cloudStore.set(localData, forKey: userImageKey)
-            } else {
-                userImage = nil
-                cloudStore.removeObject(forKey: userImageKey)
-            }
-            cloudStore.set(localModified, forKey: userImageModifiedKey)
-            cloudStore.synchronize()
-            return
-        }
-
-        if let cloudData = cloudStore.data(forKey: userImageKey),
-           let image = platformImage(from: cloudData) {
-            userImage = image
-            saveImageToDisk(cloudData, fileName: imageFileName)
-            userDefaults.set(cloudData, forKey: userImageKey)
-            return
-        }
-
-        if let localData = userDefaults.data(forKey: userImageKey),
-           let image = platformImage(from: localData) {
-            userImage = image
-            saveImageToDisk(localData, fileName: imageFileName)
-            cloudStore.set(localData, forKey: userImageKey)
-            cloudStore.synchronize()
-            return
-        }
-
-        // Neither in-memory store had the image; try disk asynchronously as a fallback.
-        Task { [weak self] in
-            guard let self else { return }
-            let storedImage = await self.loadImageFromDiskAsync(fileName: self.imageFileName)
-            guard self.profileImageGeneration == generation else { return }
-            if let storedImage {
-                self.userImage = storedImage
-                if let imageData = self.jpegDataFittingCloudLimit(for: storedImage) {
-                    self.cloudStore.set(imageData, forKey: self.userImageKey)
-                    self.cloudStore.synchronize()
-                    self.userDefaults.set(imageData, forKey: self.userImageKey)
+            if let cloudData {
+                userDefaults.set(cloudModified, forKey: userImageModifiedKey)
+                Task.detached(priority: .utility) { [weak self] in
+                    guard let image = platformImage(from: cloudData) else { return }
+                    Self.saveImageToDisk(cloudData, fileName: Self.imageFileName)
+                    await MainActor.run {
+                        guard let self, self.profileImageGeneration == generation else { return }
+                        self.userImage = image
+                    }
                 }
             } else {
-                self.userImage = nil
+                // Removed on another device.
+                userImage = nil
+                userDefaults.set(cloudModified, forKey: userImageModifiedKey)
+                Task.detached(priority: .utility) {
+                    Self.removeStoredImage(fileName: Self.imageFileName)
+                }
+            }
+            return
+        }
+
+        if localModified > cloudModified {
+            Task.detached(priority: .utility) { [weak self] in
+                let diskData = Self.readImageDataFromDisk(fileName: Self.imageFileName) ?? legacyLocalData
+                if let diskData, let image = platformImage(from: diskData) {
+                    let compactData: Data
+                    if diskData.count <= Self.maxCloudProfileImageBytes {
+                        compactData = diskData
+                    } else {
+                        let resized = Self.processProfileImageForStorage(image)
+                        compactData = Self.jpegDataFittingCloudLimit(for: resized) ?? diskData
+                    }
+                    Self.saveImageToDisk(compactData, fileName: Self.imageFileName)
+                    await MainActor.run {
+                        guard let self, self.profileImageGeneration == generation else { return }
+                        self.userImage = image
+                        if compactData.count <= Self.maxCloudProfileImageBytes {
+                            self.cloudStore.set(compactData, forKey: self.userImageKey)
+                        }
+                        self.cloudStore.set(localModified, forKey: self.userImageModifiedKey)
+                    }
+                } else {
+                    await MainActor.run {
+                        guard let self, self.profileImageGeneration == generation else { return }
+                        self.userImage = nil
+                        self.cloudStore.removeObject(forKey: self.userImageKey)
+                        self.cloudStore.set(localModified, forKey: self.userImageModifiedKey)
+                    }
+                }
+            }
+            return
+        }
+
+        if let cloudData {
+            Task.detached(priority: .utility) { [weak self] in
+                guard let image = platformImage(from: cloudData) else { return }
+                Self.saveImageToDisk(cloudData, fileName: Self.imageFileName)
+                await MainActor.run {
+                    guard let self, self.profileImageGeneration == generation else { return }
+                    self.userImage = image
+                }
+            }
+            return
+        }
+
+        // Load from disk (or legacy migrated UserDefaults blob) asynchronously.
+        Task.detached(priority: .utility) { [weak self] in
+            let data = Self.readImageDataFromDisk(fileName: Self.imageFileName) ?? legacyLocalData
+            guard let data, let storedImage = platformImage(from: data) else {
+                await MainActor.run {
+                    guard let self, self.profileImageGeneration == generation else { return }
+                    self.userImage = nil
+                }
+                return
+            }
+
+            if legacyLocalData != nil && Self.readImageDataFromDisk(fileName: Self.imageFileName) == nil {
+                Self.saveImageToDisk(data, fileName: Self.imageFileName)
+            }
+
+            let cloudBytes: Data?
+            if data.count <= Self.maxCloudProfileImageBytes {
+                cloudBytes = data
+            } else {
+                let resized = Self.processProfileImageForStorage(storedImage)
+                cloudBytes = Self.jpegDataFittingCloudLimit(for: resized)
+            }
+
+            await MainActor.run {
+                guard let self, self.profileImageGeneration == generation else { return }
+                self.userImage = storedImage
+                if let cloudBytes {
+                    self.cloudStore.set(cloudBytes, forKey: self.userImageKey)
+                }
             }
         }
     }
 
     private func loadHomeBackgroundImage(generation: UInt64) async {
-        let storedImage = await loadImageFromDiskAsync(fileName: homeBackgroundFileName)
+        let storedImage = await Self.loadImageFromDiskAsync(fileName: Self.homeBackgroundFileName)
         guard homeBgGeneration == generation else { return }
         homeBackgroundImage = storedImage
     }
 
     private func loadHomeBackgroundTransform() {
-        // Home background image is local-only, so its transform stays local to UserDefaults.
         let scale = userDefaults.object(forKey: homeBackgroundScaleKey) as? Double ?? 1.0
         func legacy(_ key: String, reference: CGFloat) -> Double? {
             guard let points = userDefaults.object(forKey: key) as? Double else { return nil }
@@ -314,112 +391,178 @@ class ProfileService: ObservableObject {
         userDefaults.set(homeBackgroundOffsetY, forKey: homeBackgroundOffsetYKey)
     }
 
-    // MARK: - Image Persistence Helpers
+    // MARK: - Image Persistence Helpers (nonisolated for background I/O)
 
-    private func imageFileURL(fileName: String) -> URL? {
+    private nonisolated static func imageFileURL(fileName: String) -> URL? {
         FileManager.default
             .urls(for: .documentDirectory, in: .userDomainMask)
             .first?
             .appendingPathComponent(fileName, isDirectory: false)
     }
 
-    private func saveImageToDisk(_ data: Data, fileName: String) {
-        guard let url = imageFileURL(fileName: fileName) else { return }
+    private nonisolated static func saveImageToDisk(_ data: Data, fileName: String) {
+        guard let url = imageFileURL(fileName: fileName) else {
+            log.error("Could not resolve Documents directory for \(fileName, privacy: .public)")
+            return
+        }
         do {
             try data.write(to: url, options: [.atomic])
-            try? FileManager.default.setAttributes(
-                [FileAttributeKey.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                ofItemAtPath: url.path
-            )
+            #if os(iOS)
+            do {
+                try FileManager.default.setAttributes(
+                    [FileAttributeKey.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                    ofItemAtPath: url.path
+                )
+            } catch {
+                log.error("Failed to apply file protection to \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+            #endif
         } catch {
+            log.error("Failed to write \(fileName, privacy: .public) to disk: \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    private func loadImageFromDiskAsync(fileName: String) async -> PlatformImage? {
+    private nonisolated static func readImageDataFromDisk(fileName: String) -> Data? {
         guard let url = imageFileURL(fileName: fileName),
               FileManager.default.fileExists(atPath: url.path) else { return nil }
+        do {
+            return try Data(contentsOf: url)
+        } catch {
+            log.error("Failed to read \(fileName, privacy: .public) from disk: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
 
-        return await Task.detached(priority: .utility) {
-            guard let data = try? Data(contentsOf: url),
+    private nonisolated static func loadImageFromDiskAsync(fileName: String) async -> PlatformImage? {
+        await Task.detached(priority: .utility) {
+            guard let data = readImageDataFromDisk(fileName: fileName),
                   let image = platformImage(from: data) else { return nil }
             return image
         }.value
     }
 
-    private func removeStoredImage(fileName: String) {
-        guard let url = imageFileURL(fileName: fileName) else { return }
-        try? FileManager.default.removeItem(at: url)
+    private nonisolated static func removeStoredImage(fileName: String) {
+        guard let url = imageFileURL(fileName: fileName),
+              FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            log.error("Failed to remove \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
     }
 
-    private func jpegDataFittingCloudLimit(for image: PlatformImage) -> Data? {
-        if let data = image.jpegData(compressionQuality: 0.7),
+    private nonisolated static func jpegDataFittingCloudLimit(for image: PlatformImage) -> Data? {
+        if let data = image.jpegData(compressionQuality: 0.72),
            data.count <= maxCloudProfileImageBytes {
             return data
         }
         return image.inkSlateJPEGDataFitting(maxBytes: maxCloudProfileImageBytes)
     }
 
-    // MARK: - Image downsampling / compression
+    // MARK: - Image downsampling / compression (nonisolated & thread-safe)
 
-    private func processProfileImageForStorage(_ image: PlatformImage) -> PlatformImage {
+    private nonisolated static func processProfileImageForStorage(_ image: PlatformImage) -> PlatformImage {
+        guard image.size.width > 0 && image.size.height > 0 else { return image }
+        let targetSide: CGFloat = 256
+        let target = CGSize(width: targetSide, height: targetSide)
+
         #if canImport(UIKit)
-        let target = CGSize(width: 200, height: 200)
-        let format = UIGraphicsImageRendererFormat.default()
+        let format = UIGraphicsImageRendererFormat()
         format.opaque = true
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: target, format: format)
-        return renderer.image { _ in
+        return renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: target))
             let scale = max(target.width / image.size.width, target.height / image.size.height)
             let scaledSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
             let origin = CGPoint(x: (target.width - scaledSize.width) / 2, y: (target.height - scaledSize.height) / 2)
             image.draw(in: CGRect(origin: origin, size: scaledSize))
         }
         #elseif canImport(AppKit)
-        let target = CGSize(width: 200, height: 200)
-        let newImage = NSImage(size: target)
-        newImage.lockFocus()
-        defer { newImage.unlockFocus() }
-        let scale = max(target.width / image.size.width, target.height / image.size.height)
-        let scaledSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        let origin = CGPoint(x: (target.width - scaledSize.width) / 2, y: (target.height - scaledSize.height) / 2)
-        image.draw(in: CGRect(origin: origin, size: scaledSize), from: .zero, operation: .sourceOver, fraction: 1.0)
-        return newImage
+        var proposedRect = NSRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil),
+              cgImage.width > 0, cgImage.height > 0 else {
+            return image
+        }
+        let targetPx = Int(targetSide)
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetPx,
+            height: targetPx,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            return image
+        }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: targetSide, height: targetSide))
+        ctx.interpolationQuality = .high
+        let srcW = CGFloat(cgImage.width)
+        let srcH = CGFloat(cgImage.height)
+        let scale = max(targetSide / srcW, targetSide / srcH)
+        let drawW = srcW * scale
+        let drawH = srcH * scale
+        let drawRect = CGRect(
+            x: (targetSide - drawW) / 2,
+            y: (targetSide - drawH) / 2,
+            width: drawW,
+            height: drawH
+        )
+        ctx.draw(cgImage, in: drawRect)
+        guard let outputCG = ctx.makeImage() else { return image }
+        return NSImage(cgImage: outputCG, size: NSSize(width: targetSide, height: targetSide))
         #else
         return image
         #endif
     }
 
-    private func processHomeBackgroundImageForStorage(_ image: PlatformImage) -> PlatformImage {
-        #if canImport(UIKit)
+    private nonisolated static func processHomeBackgroundImageForStorage(_ image: PlatformImage) -> PlatformImage {
+        guard image.size.width > 0 && image.size.height > 0 else { return image }
         let maxDimension: CGFloat = 1600
         let longest = max(image.size.width, image.size.height)
         guard longest > maxDimension else { return image }
         let scale = maxDimension / longest
-        let target = CGSize(
-            width: max(1, floor(image.size.width * scale)),
-            height: max(1, floor(image.size.height * scale))
-        )
-        let format = UIGraphicsImageRendererFormat.default()
+        let targetWidth = max(1, floor(image.size.width * scale))
+        let targetHeight = max(1, floor(image.size.height * scale))
+
+        #if canImport(UIKit)
+        let target = CGSize(width: targetWidth, height: targetHeight)
+        let format = UIGraphicsImageRendererFormat()
         format.opaque = true
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: target, format: format)
-        return renderer.image { _ in
+        return renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: target))
             image.draw(in: CGRect(origin: .zero, size: target))
         }
         #elseif canImport(AppKit)
-        let maxDimension: CGFloat = 1600
-        let longest = max(image.size.width, image.size.height)
-        guard longest > maxDimension else { return image }
-        let scale = maxDimension / longest
-        let target = NSSize(
-            width: max(1, floor(image.size.width * scale)),
-            height: max(1, floor(image.size.height * scale))
-        )
-        let newImage = NSImage(size: target)
-        newImage.lockFocus()
-        defer { newImage.unlockFocus() }
-        image.draw(in: NSRect(origin: .zero, size: target), from: .zero, operation: .copy, fraction: 1.0)
-        return newImage
+        var proposedRect = NSRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
+            return image
+        }
+        let pxW = Int(targetWidth)
+        let pxH = Int(targetHeight)
+        guard let ctx = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            return image
+        }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        guard let outputCG = ctx.makeImage() else { return image }
+        return NSImage(cgImage: outputCG, size: NSSize(width: targetWidth, height: targetHeight))
         #else
         return image
         #endif

@@ -39,7 +39,6 @@ final class FactoryResetService {
     @MainActor
     func pendingRemoteReset() -> RemoteResetRequest? {
         let cloud = NSUbiquitousKeyValueStore.default
-        cloud.synchronize()
         let defaults = UserDefaults.standard
 
         guard let token = cloud.string(forKey: Keys.resetToken), !token.isEmpty else { return nil }
@@ -55,7 +54,7 @@ final class FactoryResetService {
 
     @MainActor
     func confirmRemoteReset(token: String, viewContext: NSManagedObjectContext, shared: SharedStateManager) throws {
-        log.warning("User confirmed remote factory reset; token=\(token)")
+        log.warning("User confirmed remote factory reset; token=\(token, privacy: .public)")
         try performLocalReset(viewContext: viewContext, shared: shared, preserveResetToken: true)
         UserDefaults.standard.set(token, forKey: Keys.lastHandledToken)
     }
@@ -90,9 +89,9 @@ final class FactoryResetService {
         for key in InkSlateUserDefaultsKeys.all {
             defaults.removeObject(forKey: key)
         }
-        defaults.synchronize()
+        defaults.removeObject(forKey: "hasCustomizedCalendarSelection")
 
-        InkSlateNotificationService.shared.removeAllPendingNotifications()
+        InkSlateNotificationService.shared.clearAllNotificationsAndBadge()
 
         clearICloudKeyValueStore(preservingResetToken: preserveResetToken)
         clearKeychainData()
@@ -101,12 +100,15 @@ final class FactoryResetService {
         RecipeImageStore.clearCache()
         PlaceImageStore.clearCache()
 
-        ProfileService.shared.resetToDefaults()
+        // Reset in-memory state ONLY so defaults are not written back into UserDefaults/KVS.
+        PersistenceController.shared.clearSyncMetadataForReset()
+        ProfileService.shared.clearInMemoryStateWithoutSync()
         ThemeService.shared.resetToDefaults()
         SavedLocationManager.shared.resetToDefaults()
         CalendarManager.shared.resetSelection()
+        shared.isMenuOpen = false
         if resetSharedState {
-            shared.resetToDefaults()
+            shared.clearInMemoryStateWithoutSync()
         }
         NotificationCenter.default.post(name: .inkSlateMenuConfigurationChanged, object: nil)
     }
@@ -193,11 +195,10 @@ final class FactoryResetService {
             }
         }
 
-// App Group share-import payload + downloaded attachments. These are written by the share
+        // App Group share-import payload + downloaded attachments written by the share extension.
         if let group = fm.containerURL(forSecurityApplicationGroupIdentifier: SharedImportManager.appGroupID) {
             let pending = group.appendingPathComponent("pending-share-import.json", isDirectory: false)
             if fm.fileExists(atPath: pending.path) { try? fm.removeItem(at: pending) }
-            // Current payload folder (the JSON above is only the legacy single-file location).
             let pendingDir = group.appendingPathComponent("pending-share-imports", isDirectory: true)
             if fm.fileExists(atPath: pendingDir.path) { try? fm.removeItem(at: pendingDir) }
             let attachments = group.appendingPathComponent("share-import-attachments", isDirectory: true)
@@ -205,7 +206,7 @@ final class FactoryResetService {
         }
     }
 
-    /// Removes `url` only if it is not (and does not contain) an active Core Data store file
+    /// Removes `url` only if it is not (and does not contain) an active Core Data store file.
     private func removeIfNotPersistentStore(_ url: URL, fm: FileManager) {
         guard fm.fileExists(atPath: url.path) else { return }
         let storePaths = Set(
@@ -218,4 +219,3 @@ final class FactoryResetService {
         try? fm.removeItem(at: url)
     }
 }
-

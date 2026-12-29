@@ -8,22 +8,16 @@ import os
 enum NotesError: LocalizedError {
     case saveFailed(String)
     case deleteFailed(String)
-    case encryptionFailed(String)
-    case decryptionFailed(String)
     case networkError(String)
     case validationError(String)
     case unknown(String)
-    
+
     var errorDescription: String? {
         switch self {
         case .saveFailed(let message):
             return "Failed to save note: \(message)"
         case .deleteFailed(let message):
             return "Failed to delete note: \(message)"
-        case .encryptionFailed(let message):
-            return "Encryption failed: \(message)"
-        case .decryptionFailed(let message):
-            return "Decryption failed: \(message)"
         case .networkError(let message):
             return "Network error: \(message)"
         case .validationError(let message):
@@ -32,17 +26,13 @@ enum NotesError: LocalizedError {
             return "Unknown error: \(message)"
         }
     }
-    
+
     var recoverySuggestion: String? {
         switch self {
         case .saveFailed:
             return "Please try again or check your storage space."
         case .deleteFailed:
             return "Please try again or restart the app."
-        case .encryptionFailed:
-            return "Please check your password and try again."
-        case .decryptionFailed:
-            return "Please verify your password is correct."
         case .networkError:
             return "Please check your internet connection."
         case .validationError:
@@ -57,7 +47,7 @@ enum InkSlateAppError: LocalizedError {
     case saveFailed(module: String, detail: String)
     case syncWarning(String)
     case operationFailed(module: String, detail: String)
-    
+
     var errorDescription: String? {
         switch self {
         case .saveFailed(let module, let detail):
@@ -68,7 +58,7 @@ enum InkSlateAppError: LocalizedError {
             return "\(module): \(detail)"
         }
     }
-    
+
     var recoverySuggestion: String? {
         switch self {
         case .saveFailed:
@@ -83,19 +73,28 @@ enum InkSlateAppError: LocalizedError {
 
 // MARK: - Error Handling Service
 
+@MainActor
 class ErrorHandlingService: ObservableObject {
-    static let shared = ErrorHandlingService()
+    nonisolated static let shared = ErrorHandlingService()
     private static let log = Logger(subsystem: "com.lucas.InkSlateNew", category: "ErrorHandling")
-    
+    private static let maxQueuedErrors = 10
+
+    private struct QueuedError {
+        let error: any LocalizedError
+        let retry: (() -> Void)?
+    }
+
     @Published var currentError: (any LocalizedError)?
     @Published var showingError = false
     private(set) var pendingRetry: (() -> Void)?
-    
-    private init() {}
-    
-    func handleError(_ error: Error, context: String = "", retry: (() -> Void)? = nil) {
+    private var errorQueue: [QueuedError] = []
+    private var isAdvancingQueue = false
+
+    nonisolated private init() {}
+
+    nonisolated func handleError(_ error: Error, context: String = "", retry: (() -> Void)? = nil) {
         let displayError: any LocalizedError
-        
+
         if let notesErr = error as? NotesError {
             displayError = notesErr
         } else if let appErr = error as? InkSlateAppError {
@@ -104,54 +103,74 @@ class ErrorHandlingService: ObservableObject {
             let prefix = context.isEmpty ? "" : "\(context): "
             displayError = InkSlateAppError.operationFailed(module: "InkSlate", detail: "\(prefix)\(error.localizedDescription)")
         }
-        
+
         DispatchQueue.main.async {
-            if self.showingError, let existing = self.currentError {
-                Self.log.error("Replacing an unacknowledged error alert. Dropped: \(existing.errorDescription ?? "unknown", privacy: .public)")
+            MainActor.assumeIsolated {
+                self.enqueueError(displayError, retry: retry)
             }
-            self.currentError = displayError
-            self.pendingRetry = retry
-            self.showingError = true
-        }
-    }
-    
-    func reportSaveFailure(_ error: Error, module: String, retry: (() -> Void)? = nil) {
-        handleError(InkSlateAppError.saveFailed(module: module, detail: error.localizedDescription), retry: retry)
-    }
-    
-    func reportSyncWarning(_ message: String) {
-        handleError(InkSlateAppError.syncWarning(message))
-    }
-    
-    func reportOperationFailure(module: String, detail: String, retry: (() -> Void)? = nil) {
-        handleError(InkSlateAppError.operationFailed(module: module, detail: detail), retry: retry)
-    }
-    
-    func clearError() {
-        let apply = {
-            self.currentError = nil
-            self.showingError = false
-            self.pendingRetry = nil
-        }
-        if Thread.isMainThread {
-            apply()
-        } else {
-            DispatchQueue.main.async(execute: apply)
         }
     }
 
-    func runPendingRetry() {
-        let apply = {
-            let work = self.pendingRetry
-            self.pendingRetry = nil
-            self.currentError = nil
-            self.showingError = false
-            work?()
+    nonisolated func reportSaveFailure(_ error: Error, module: String, retry: (() -> Void)? = nil) {
+        handleError(InkSlateAppError.saveFailed(module: module, detail: error.localizedDescription), retry: retry)
+    }
+
+    nonisolated func reportSyncWarning(_ message: String) {
+        handleError(InkSlateAppError.syncWarning(message))
+    }
+
+    nonisolated func reportOperationFailure(module: String, detail: String, retry: (() -> Void)? = nil) {
+        handleError(InkSlateAppError.operationFailed(module: module, detail: detail), retry: retry)
+    }
+
+    private func enqueueError(_ error: any LocalizedError, retry: (() -> Void)?) {
+        if showingError || currentError != nil || isAdvancingQueue {
+            if errorQueue.count >= Self.maxQueuedErrors {
+                let dropped = errorQueue.removeFirst()
+                Self.log.error("Error queue full; dropped oldest queued alert: \(dropped.error.errorDescription ?? "unknown", privacy: .public)")
+            }
+            errorQueue.append(QueuedError(error: error, retry: retry))
+            return
         }
-        if Thread.isMainThread {
-            apply()
-        } else {
-            DispatchQueue.main.async(execute: apply)
+
+        currentError = error
+        pendingRetry = retry
+        showingError = true
+    }
+
+    func clearError() {
+        currentError = nil
+        showingError = false
+        pendingRetry = nil
+        presentNextQueuedIfNeeded()
+    }
+
+    func runPendingRetry() {
+        let work = pendingRetry
+        pendingRetry = nil
+        currentError = nil
+        showingError = false
+        work?()
+        presentNextQueuedIfNeeded()
+    }
+
+    private func presentNextQueuedIfNeeded() {
+        guard !errorQueue.isEmpty, !isAdvancingQueue, !showingError, currentError == nil else {
+            return
+        }
+        isAdvancingQueue = true
+        Task { @MainActor [weak self] in
+            // Allow SwiftUI's alert dismissal transition to finish before presenting the next queued alert.
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self else { return }
+            self.isAdvancingQueue = false
+            guard !self.showingError, self.currentError == nil, !self.errorQueue.isEmpty else {
+                return
+            }
+            let next = self.errorQueue.removeFirst()
+            self.currentError = next.error
+            self.pendingRetry = next.retry
+            self.showingError = true
         }
     }
 }
@@ -160,7 +179,7 @@ class ErrorHandlingService: ObservableObject {
 
 struct ErrorAlertView: View {
     @ObservedObject var errorService: ErrorHandlingService
-    
+
     var body: some View {
         EmptyView()
             .alert("Error", isPresented: $errorService.showingError) {
@@ -184,9 +203,10 @@ struct ErrorAlertView: View {
             }
             .onChange(of: errorService.showingError) { _, isShowing in
                 if !isShowing {
-                    // Defer one runloop turn so a Retry button action runs before external-dismissal cleanup.
-                    DispatchQueue.main.async {
-                        if !errorService.showingError {
+                    // Defer one runloop turn so a Retry or OK button action runs before external-dismissal cleanup.
+                    Task { @MainActor in
+                        await Task.yield()
+                        if !errorService.showingError && errorService.currentError != nil {
                             errorService.clearError()
                         }
                     }
@@ -208,7 +228,7 @@ extension View {
 // MARK: - Safe Database Operations
 
 extension ErrorHandlingService {
-    func safeSave<T>(_ operation: () throws -> T, context: String = "Save operation") -> T? {
+    nonisolated func safeSave<T>(_ operation: () throws -> T, context: String = "Save operation") -> T? {
         do {
             return try operation()
         } catch {
@@ -216,8 +236,8 @@ extension ErrorHandlingService {
             return nil
         }
     }
-    
-    func safeDelete<T>(_ operation: () throws -> T, context: String = "Delete operation") -> T? {
+
+    nonisolated func safeDelete<T>(_ operation: () throws -> T, context: String = "Delete operation") -> T? {
         do {
             return try operation()
         } catch {
