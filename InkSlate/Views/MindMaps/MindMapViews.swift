@@ -987,206 +987,7 @@ struct MindMapDetailView: View {
     var body: some View {
         Group {
             if MindMapHelpers.isLive(mindMap) {
-                VStack(spacing: 0) {
-                    breadcrumbView
-                    mindMapContentView
-                }
-                .background(DesignSystem.Colors.background.ignoresSafeArea())
-                .navigationTitle(MindMapHelpers.displayTitle(of: mindMap))
-                .inlineNavigationTitle()
-                .toolbar {
-                    if layoutStyle == .orbital && !navigationStack.isEmpty && !showingBreadcrumbs {
-                        ToolbarItem(placement: .primaryAction) {
-                            Button(action: navigateBack) {
-                                Label("Up", systemImage: "chevron.up")
-                                    .foregroundColor(DesignSystem.Colors.textPrimary)
-                            }
-                            .accessibilityLabel("Go up one level")
-                            .help("Go up to parent topic")
-                        }
-                    }
-
-                    if layoutStyle == .orbital && !navigationStack.isEmpty {
-                        ToolbarItem(placement: .primaryAction) {
-                            Button {
-                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                                    showingBreadcrumbs.toggle()
-                                }
-                            } label: {
-                                Image(systemName: showingBreadcrumbs ? "signpost.right.fill" : "signpost.right")
-                                    .foregroundColor(
-                                        showingBreadcrumbs
-                                            ? DesignSystem.Colors.accent
-                                            : DesignSystem.Colors.textSecondary
-                                    )
-                            }
-                            .accessibilityLabel(showingBreadcrumbs ? "Hide breadcrumb path" : "Show breadcrumb path")
-                            .help(showingBreadcrumbs ? "Hide breadcrumb path" : "Show breadcrumb path")
-                        }
-                    }
-
-                    if layoutStyle == .orbital {
-                        ToolbarItem(placement: .primaryAction) {
-                            Button(action: resetCanvasTransform) {
-                                Image(systemName: "viewfinder")
-                                    .foregroundColor(
-                                        isCanvasTransformed
-                                            ? DesignSystem.Colors.accent
-                                            : DesignSystem.Colors.textPrimary
-                                    )
-                            }
-                            .accessibilityLabel("Reset and fit view")
-                            .help("Reset zoom and center view")
-                        }
-                    }
-
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            selectedNodeForAction = nil
-                            showingSearch = true
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                                .foregroundColor(DesignSystem.Colors.textPrimary)
-                        }
-                        .accessibilityLabel("Search topics")
-                        .help("Search topics in this mind map")
-                    }
-
-                    ToolbarItem(placement: .primaryAction) {
-                        Menu {
-                            Picker("Layout", selection: $layoutStyle) {
-                                ForEach(MindMapLayoutStyle.allCases, id: \.rawValue) { style in
-                                    Label(style.displayName, systemImage: style.iconName).tag(style)
-                                }
-                            }
-
-                            if layoutStyle == .orbital {
-                                Divider()
-                                Button {
-                                    adjustZoom(by: 1.25)
-                                } label: {
-                                    Label("Zoom In", systemImage: "plus.magnifyingglass")
-                                }
-                                Button {
-                                    adjustZoom(by: 0.8)
-                                } label: {
-                                    Label("Zoom Out", systemImage: "minus.magnifyingglass")
-                                }
-                                Button {
-                                    resetCanvasTransform()
-                                } label: {
-                                    Label("Fit to Screen", systemImage: "viewfinder")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: layoutStyle.iconName)
-                                .foregroundColor(DesignSystem.Colors.textPrimary)
-                        }
-                        .accessibilityLabel("View and layout options")
-                        .help("Switch between Orbital and Tree layouts")
-                    }
-                }
-                .onChange(of: layoutStyle) { _, newStyle in
-                    selectedNodeForAction = nil
-                    if newStyle == .orbital {
-                        resetCanvasTransform(animated: false)
-                    }
-                }
-                .inkSlateSheet(isPresented: $showingSearch) {
-                    MindMapSearchView(
-                        mindMap: mindMap,
-                        onSelectNode: { node in
-                            showingSearch = false
-                            layoutStyle = .orbital
-                            navigateToAnyNode(node)
-                        }
-                    )
-                }
-                .inkSlateSheet(item: $editRequest, onDismiss: {
-                    selectedNodeForAction = nil
-                    contextRevision &+= 1
-                }) { request in
-                    switch request.mode {
-                    case .edit(let node):
-                        EditNodeView(
-                            mode: .edit(node),
-                            focusTitleOnAppear: request.focusTitleOnAppear,
-                            onSaved: {
-                                contextRevision &+= 1
-                            }
-                        )
-                    case .create(let parent, let map):
-                        EditNodeView(
-                            mode: .create(parent: parent, mindMap: map),
-                            focusTitleOnAppear: request.focusTitleOnAppear,
-                            onSaved: {
-                                contextRevision &+= 1
-                            }
-                        )
-                    }
-                }
-                .inkSlateSheet(item: $viewingNode, onDismiss: {
-                    selectedNodeForAction = nil
-                }) { item in
-                    ViewNodeView(
-                        node: item.node,
-                        onRequestEdit: {
-                            let target = item.node
-                            viewingNode = nil
-                            guard MindMapHelpers.isLive(target) else { return }
-                            editRequest = NodeEditRequest(mode: .edit(target), focusTitleOnAppear: false)
-                        }
-                    )
-                }
-                .alert(
-                    "Delete Topic?",
-                    isPresented: Binding(
-                        get: { deletePrompt != nil },
-                        set: { isPresented in
-                            if !isPresented {
-                                deletePrompt = nil
-                                selectedNodeForAction = nil
-                            }
-                        }
-                    ),
-                    presenting: deletePrompt
-                ) { prompt in
-                    Button("Cancel", role: .cancel) {
-                        deletePrompt = nil
-                        selectedNodeForAction = nil
-                    }
-                    Button("Delete", role: .destructive) {
-                        deleteNode(prompt.node)
-                        deletePrompt = nil
-                        selectedNodeForAction = nil
-                    }
-                } message: { prompt in
-                    Text(prompt.alertMessage)
-                }
-                .onAppear {
-                    initializeAndReconcile()
-                }
-                .onReceive(
-                    NotificationCenter.default.publisher(
-                        for: .NSManagedObjectContextObjectsDidChange,
-                        object: viewContext
-                    )
-                ) { notification in
-                    guard MindMapHelpers.changeAffectsMindMaps(notification) else { return }
-                    handleContextOrSyncChange(allowRootReconciliation: !viewContext.hasChanges)
-                }
-                .onReceive(
-                    NotificationCenter.default.publisher(
-                        for: .NSManagedObjectContextDidSave,
-                        object: viewContext
-                    )
-                ) { notification in
-                    guard MindMapHelpers.changeAffectsMindMaps(notification) else { return }
-                    handleContextOrSyncChange(allowRootReconciliation: true)
-                }
-                .onReceive(NotificationCenter.default.publisher(for: .cloudKitDataRefreshed)) { _ in
-                    handleContextOrSyncChange(allowRootReconciliation: true)
-                }
+                canvasWithLifecycle
             } else {
                 ContentUnavailableView(
                     "Mind Map Unavailable",
@@ -1199,6 +1000,224 @@ struct MindMapDetailView: View {
                 }
             }
         }
+    }
+
+    private var canvasBaseView: some View {
+        VStack(spacing: 0) {
+            breadcrumbView
+            mindMapContentView
+        }
+        .background(DesignSystem.Colors.background.ignoresSafeArea())
+        .navigationTitle(MindMapHelpers.displayTitle(of: mindMap))
+        .inlineNavigationTitle()
+        .toolbar {
+            canvasToolbarContent
+        }
+        .onChange(of: layoutStyle) { _, newStyle in
+            selectedNodeForAction = nil
+            if newStyle == .orbital {
+                resetCanvasTransform(animated: false)
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var canvasToolbarContent: some ToolbarContent {
+        if layoutStyle == .orbital && !navigationStack.isEmpty && !showingBreadcrumbs {
+            ToolbarItem(placement: .primaryAction) {
+                Button(action: navigateBack) {
+                    Label("Up", systemImage: "chevron.up")
+                        .foregroundColor(DesignSystem.Colors.textPrimary)
+                }
+                .accessibilityLabel("Go up one level")
+                .help("Go up to parent topic")
+            }
+        }
+
+        if layoutStyle == .orbital && !navigationStack.isEmpty {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        showingBreadcrumbs.toggle()
+                    }
+                } label: {
+                    Image(systemName: showingBreadcrumbs ? "signpost.right.fill" : "signpost.right")
+                        .foregroundColor(
+                            showingBreadcrumbs
+                                ? DesignSystem.Colors.accent
+                                : DesignSystem.Colors.textSecondary
+                        )
+                }
+                .accessibilityLabel(showingBreadcrumbs ? "Hide breadcrumb path" : "Show breadcrumb path")
+                .help(showingBreadcrumbs ? "Hide breadcrumb path" : "Show breadcrumb path")
+            }
+        }
+
+        if layoutStyle == .orbital {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    resetCanvasTransform()
+                } label: {
+                    Image(systemName: "viewfinder")
+                        .foregroundColor(
+                            isCanvasTransformed
+                                ? DesignSystem.Colors.accent
+                                : DesignSystem.Colors.textPrimary
+                        )
+                }
+                .accessibilityLabel("Reset and fit view")
+                .help("Reset zoom and center view")
+            }
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                selectedNodeForAction = nil
+                showingSearch = true
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(DesignSystem.Colors.textPrimary)
+            }
+            .accessibilityLabel("Search topics")
+            .help("Search topics in this mind map")
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            Menu {
+                Picker("Layout", selection: $layoutStyle) {
+                    ForEach(MindMapLayoutStyle.allCases, id: \.rawValue) { style in
+                        Label(style.displayName, systemImage: style.iconName).tag(style)
+                    }
+                }
+
+                if layoutStyle == .orbital {
+                    Divider()
+                    Button {
+                        adjustZoom(by: 1.25)
+                    } label: {
+                        Label("Zoom In", systemImage: "plus.magnifyingglass")
+                    }
+                    Button {
+                        adjustZoom(by: 0.8)
+                    } label: {
+                        Label("Zoom Out", systemImage: "minus.magnifyingglass")
+                    }
+                    Button {
+                        resetCanvasTransform()
+                    } label: {
+                        Label("Fit to Screen", systemImage: "viewfinder")
+                    }
+                }
+            } label: {
+                Image(systemName: layoutStyle.iconName)
+                    .foregroundColor(DesignSystem.Colors.textPrimary)
+            }
+            .accessibilityLabel("View and layout options")
+            .help("Switch between Orbital and Tree layouts")
+        }
+    }
+
+    private var canvasWithSheets: some View {
+        canvasBaseView
+            .inkSlateSheet(isPresented: $showingSearch) {
+                MindMapSearchView(
+                    mindMap: mindMap,
+                    onSelectNode: { node in
+                        showingSearch = false
+                        layoutStyle = .orbital
+                        navigateToAnyNode(node)
+                    }
+                )
+            }
+            .inkSlateSheet(item: $editRequest, onDismiss: {
+                selectedNodeForAction = nil
+                contextRevision &+= 1
+            }) { request in
+                switch request.mode {
+                case .edit(let node):
+                    EditNodeView(
+                        mode: .edit(node),
+                        focusTitleOnAppear: request.focusTitleOnAppear,
+                        onSaved: {
+                            contextRevision &+= 1
+                        }
+                    )
+                case .create(let parent, let map):
+                    EditNodeView(
+                        mode: .create(parent: parent, mindMap: map),
+                        focusTitleOnAppear: request.focusTitleOnAppear,
+                        onSaved: {
+                            contextRevision &+= 1
+                        }
+                    )
+                }
+            }
+            .inkSlateSheet(item: $viewingNode, onDismiss: {
+                selectedNodeForAction = nil
+            }) { item in
+                ViewNodeView(
+                    node: item.node,
+                    onRequestEdit: {
+                        let target = item.node
+                        viewingNode = nil
+                        guard MindMapHelpers.isLive(target) else { return }
+                        editRequest = NodeEditRequest(mode: .edit(target), focusTitleOnAppear: false)
+                    }
+                )
+            }
+    }
+
+    private var canvasWithLifecycle: some View {
+        canvasWithSheets
+            .alert(
+                "Delete Topic?",
+                isPresented: Binding(
+                    get: { deletePrompt != nil },
+                    set: { isPresented in
+                        if !isPresented {
+                            deletePrompt = nil
+                            selectedNodeForAction = nil
+                        }
+                    }
+                ),
+                presenting: deletePrompt
+            ) { prompt in
+                Button("Cancel", role: .cancel) {
+                    deletePrompt = nil
+                    selectedNodeForAction = nil
+                }
+                Button("Delete", role: .destructive) {
+                    deleteNode(prompt.node)
+                    deletePrompt = nil
+                    selectedNodeForAction = nil
+                }
+            } message: { prompt in
+                Text(prompt.alertMessage)
+            }
+            .onAppear {
+                initializeAndReconcile()
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: .NSManagedObjectContextObjectsDidChange,
+                    object: viewContext
+                )
+            ) { notification in
+                guard MindMapHelpers.changeAffectsMindMaps(notification) else { return }
+                handleContextOrSyncChange(allowRootReconciliation: !viewContext.hasChanges)
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: .NSManagedObjectContextDidSave,
+                    object: viewContext
+                )
+            ) { notification in
+                guard MindMapHelpers.changeAffectsMindMaps(notification) else { return }
+                handleContextOrSyncChange(allowRootReconciliation: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .cloudKitDataRefreshed)) { _ in
+                handleContextOrSyncChange(allowRootReconciliation: true)
+            }
     }
 
     private var isCanvasTransformed: Bool {
@@ -2617,136 +2636,7 @@ struct NodeBubbleView: View {
     var body: some View {
         if MindMapHelpers.isLive(node) {
             let title = MindMapHelpers.displayTitle(of: node)
-            let currentFont = fontSize
-            let safeMinScale: CGFloat = currentFont > 10 ? max(10.0 / currentFont, 0.82) : 1.0
-
-            let backgroundContent = ZStack {
-                Circle()
-                    .fill(isCenter ? DesignSystem.Colors.accent : childSurfaceFill)
-
-                if isCenter {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [Color.white.opacity(0.18), Color.clear],
-                                center: .topLeading,
-                                startRadius: 4,
-                                endRadius: bubbleSize * 0.65
-                            )
-                        )
-                }
-            }
-
-            let strokeColor: Color = {
-                if isSelected {
-                    return DesignSystem.Colors.accent
-                }
-                return isCenter ? DesignSystem.Colors.accent.opacity(0.9) : DesignSystem.Colors.border
-            }()
-            let strokeWidth: CGFloat = isSelected ? 2.5 : (isCenter ? 2 : 1.5)
-            let shadowColor = isCenter
-                ? DesignSystem.Colors.accent.opacity(0.28)
-                : DesignSystem.Shadows.medium
-            let shadowRadius: CGFloat = isCenter ? 8 : 4
-
-            Text(title)
-                .font(.system(size: currentFont, weight: isCenter ? .semibold : .medium))
-                .foregroundColor(isCenter ? DesignSystem.Colors.textInverse : DesignSystem.Colors.textPrimary)
-                .multilineTextAlignment(.center)
-                .lineLimit(3)
-                .minimumScaleFactor(safeMinScale)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .frame(width: bubbleSize, height: bubbleSize)
-                .background(backgroundContent)
-                .overlay(Circle().strokeBorder(strokeColor, lineWidth: strokeWidth))
-                .overlay(alignment: .topTrailing) {
-                    if childCount > 0 {
-                        Text("\(childCount)")
-                            .font(.system(size: 10, weight: .bold).monospacedDigit())
-                            .foregroundColor(
-                                isCenter ? DesignSystem.Colors.textPrimary : DesignSystem.Colors.textInverse
-                            )
-                            .padding(.horizontal, 5)
-                            .frame(minWidth: 19, minHeight: 19)
-                            .background(
-                                isCenter ? DesignSystem.Colors.surface : DesignSystem.Colors.accent
-                            )
-                            .clipShape(Capsule())
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(
-                                        isCenter ? DesignSystem.Colors.accent : DesignSystem.Colors.background,
-                                        lineWidth: 1.5
-                                    )
-                            )
-                            .offset(x: 4, y: -4)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    if hasNotes {
-                        Image(systemName: "note.text")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundColor(
-                                isCenter ? DesignSystem.Colors.textPrimary : DesignSystem.Colors.textSecondary
-                            )
-                            .frame(width: 18, height: 18)
-                            .background(DesignSystem.Colors.surface)
-                            .clipShape(Circle())
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(DesignSystem.Colors.border, lineWidth: 1)
-                            )
-                            .offset(x: 2, y: 2)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: 2)
-                .contentShape(Circle())
-                .onTapGesture {
-                    onTap()
-                }
-                .onLongPressGesture(minimumDuration: 0.45) {
-                    onLongPress()
-                }
-                #if os(macOS)
-                .contextMenu {
-                    Button(action: onView) {
-                        Label("View", systemImage: "eye")
-                    }
-                    Button(action: onEdit) {
-                        Label("Edit", systemImage: "pencil")
-                    }
-                    Button(action: onAddChild) {
-                        Label("Add Subtopic", systemImage: "plus.circle")
-                    }
-                    .disabled(!canAddChild)
-                    if !isCenter {
-                        Button(action: onTap) {
-                            Label("Open Subtopics", systemImage: "arrow.down.right.circle")
-                        }
-                    }
-                    if canDelete {
-                        Divider()
-                        Button(role: .destructive, action: onDelete) {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
-                }
-                #endif
-                .onAppear {
-                    cachedFontSize = calculateOptimalFontSize()
-                }
-                .onChange(of: node.title) { _, _ in
-                    cachedFontSize = calculateOptimalFontSize()
-                }
-                .onChange(of: scaledCenterMaxFont) { _, _ in
-                    cachedFontSize = calculateOptimalFontSize()
-                }
-                .onChange(of: scaledChildMaxFont) { _, _ in
-                    cachedFontSize = calculateOptimalFontSize()
-                }
+            interactiveBubbleView(title: title)
                 .accessibilityElement(children: .ignore)
                 .accessibilityAddTraits(.isButton)
                 .accessibilityLabel(accessibilityLabelText(for: title))
@@ -2768,6 +2658,147 @@ struct NodeBubbleView: View {
                     }
                 }
         }
+    }
+
+    private var bubbleBackgroundContent: some View {
+        ZStack {
+            Circle()
+                .fill(isCenter ? DesignSystem.Colors.accent : childSurfaceFill)
+
+            if isCenter {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [Color.white.opacity(0.18), Color.clear],
+                            center: .topLeading,
+                            startRadius: 4,
+                            endRadius: bubbleSize * 0.65
+                        )
+                    )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var childCountBadge: some View {
+        if childCount > 0 {
+            Text("\(childCount)")
+                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                .foregroundColor(
+                    isCenter ? DesignSystem.Colors.textPrimary : DesignSystem.Colors.textInverse
+                )
+                .padding(.horizontal, 5)
+                .frame(minWidth: 19, minHeight: 19)
+                .background(
+                    isCenter ? DesignSystem.Colors.surface : DesignSystem.Colors.accent
+                )
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            isCenter ? DesignSystem.Colors.accent : DesignSystem.Colors.background,
+                            lineWidth: 1.5
+                        )
+                )
+                .offset(x: 4, y: -4)
+                .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private var notesBadge: some View {
+        if hasNotes {
+            Image(systemName: "note.text")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundColor(
+                    isCenter ? DesignSystem.Colors.textPrimary : DesignSystem.Colors.textSecondary
+                )
+                .frame(width: 18, height: 18)
+                .background(DesignSystem.Colors.surface)
+                .clipShape(Circle())
+                .overlay(
+                    Circle()
+                        .strokeBorder(DesignSystem.Colors.border, lineWidth: 1)
+                )
+                .offset(x: 2, y: 2)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func bubbleVisualView(title: String) -> some View {
+        let currentFont = fontSize
+        let safeMinScale: CGFloat = currentFont > 10 ? max(10.0 / currentFont, 0.82) : 1.0
+        let strokeColor: Color = isSelected
+            ? DesignSystem.Colors.accent
+            : (isCenter ? DesignSystem.Colors.accent.opacity(0.9) : DesignSystem.Colors.border)
+        let strokeWidth: CGFloat = isSelected ? 2.5 : (isCenter ? 2 : 1.5)
+        let shadowColor = isCenter
+            ? DesignSystem.Colors.accent.opacity(0.28)
+            : DesignSystem.Shadows.medium
+        let shadowRadius: CGFloat = isCenter ? 8 : 4
+
+        return Text(title)
+            .font(.system(size: currentFont, weight: isCenter ? .semibold : .medium))
+            .foregroundColor(isCenter ? DesignSystem.Colors.textInverse : DesignSystem.Colors.textPrimary)
+            .multilineTextAlignment(.center)
+            .lineLimit(3)
+            .minimumScaleFactor(safeMinScale)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(width: bubbleSize, height: bubbleSize)
+            .background(bubbleBackgroundContent)
+            .overlay(Circle().strokeBorder(strokeColor, lineWidth: strokeWidth))
+            .overlay(alignment: .topTrailing) { childCountBadge }
+            .overlay(alignment: .bottomTrailing) { notesBadge }
+            .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: 2)
+    }
+
+    private func interactiveBubbleView(title: String) -> some View {
+        bubbleVisualView(title: title)
+            .contentShape(Circle())
+            .onTapGesture {
+                onTap()
+            }
+            .onLongPressGesture(minimumDuration: 0.45) {
+                onLongPress()
+            }
+            #if os(macOS)
+            .contextMenu {
+                Button(action: onView) {
+                    Label("View", systemImage: "eye")
+                }
+                Button(action: onEdit) {
+                    Label("Edit", systemImage: "pencil")
+                }
+                Button(action: onAddChild) {
+                    Label("Add Subtopic", systemImage: "plus.circle")
+                }
+                .disabled(!canAddChild)
+                if !isCenter {
+                    Button(action: onTap) {
+                        Label("Open Subtopics", systemImage: "arrow.down.right.circle")
+                    }
+                }
+                if canDelete {
+                    Divider()
+                    Button(role: .destructive, action: onDelete) {
+                        Label("Delete", systemImage: "trash")
+                    }
+                }
+            }
+            #endif
+            .onAppear {
+                cachedFontSize = calculateOptimalFontSize()
+            }
+            .onChange(of: node.title) { _, _ in
+                cachedFontSize = calculateOptimalFontSize()
+            }
+            .onChange(of: scaledCenterMaxFont) { _, _ in
+                cachedFontSize = calculateOptimalFontSize()
+            }
+            .onChange(of: scaledChildMaxFont) { _, _ in
+                cachedFontSize = calculateOptimalFontSize()
+            }
     }
 
     private func accessibilityLabelText(for title: String) -> String {

@@ -919,7 +919,7 @@ struct EventRow: View {
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundColor(DesignSystem.Colors.textPrimary)
                 } else {
-                    Text("—")
+                    Text("-")
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundColor(DesignSystem.Colors.textPrimary)
                 }
@@ -1779,7 +1779,7 @@ struct UpcomingEventRow: View {
         if event.isAllDay {
             return "All Day"
         }
-        guard let start = event.startDate else { return "—" }
+        guard let start = event.startDate else { return "-" }
         return start.formatted(date: .omitted, time: .shortened)
     }
 

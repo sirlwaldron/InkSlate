@@ -978,8 +978,8 @@ private struct JournalPromptCard: View {
 
     private var subtitle: String {
         switch kind {
-        case .dailyReflection: return "Optional — tap to start writing"
-        case .deepExistential: return "Optional — if you want inspiration"
+        case .dailyReflection: return "Optional: tap to start writing"
+        case .deepExistential: return "Optional, if you want inspiration"
         }
     }
 

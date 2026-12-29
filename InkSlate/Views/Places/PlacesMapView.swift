@@ -651,7 +651,7 @@ struct PlacesMapView: View {
                 .font(DesignSystem.Typography.headline)
                 .foregroundColor(DesignSystem.Colors.textSecondary)
 
-            Text("Places appear here once they have a location. Add an address when creating or editing a place — existing addresses are located automatically in the background.")
+            Text("Places appear here once they have a location. Add an address when creating or editing a place. Existing addresses are located automatically in the background.")
                 .font(DesignSystem.Typography.caption)
                 .foregroundColor(DesignSystem.Colors.textTertiary)
                 .multilineTextAlignment(.center)

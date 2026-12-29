@@ -391,7 +391,7 @@ struct PaywallView: View {
             guard let product = subscription.yearlyProduct else { return nil }
             return subscription.subscriptionTrialSubtitle(for: product, fallbackPrice: "\(product.displayPrice)/year")
         case .lifetime:
-            return "One-time purchase — no subscription"
+            return "One-time purchase, no subscription"
         }
     }
 

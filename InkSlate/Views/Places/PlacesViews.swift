@@ -947,30 +947,6 @@ struct AllCategoriesView: View {
     @State private var showingNewCategory = false
     @State private var editingCategory: PlaceCategory?
     @State private var categoryToDelete: PlaceCategory?
-    @State private var selectedSearchPlace: Place?
-
-    private var trimmedSearchText: String {
-        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var globalSearchResults: [Place] {
-        let query = trimmedSearchText
-        guard !query.isEmpty else { return [] }
-        return allPlaces.filter { place in
-            guard !place.isDeleted, place.managedObjectContext != nil else { return false }
-            return (place.name ?? "").localizedCaseInsensitiveContains(query)
-                || (place.address ?? "").localizedCaseInsensitiveContains(query)
-                || (place.city ?? "").localizedCaseInsensitiveContains(query)
-                || (place.cuisineType ?? "").localizedCaseInsensitiveContains(query)
-                || (place.notes ?? "").localizedCaseInsensitiveContains(query)
-                || (place.category?.name ?? "").localizedCaseInsensitiveContains(query)
-        }
-    }
-
-    private func isUncategorized(_ category: PlaceCategory) -> Bool {
-        category.sortOrder == -1
-            || (category.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "uncategorized"
-    }
     
     @FetchRequest(
         sortDescriptors: [NSSortDescriptor(keyPath: \PlaceCategory.name, ascending: true)],

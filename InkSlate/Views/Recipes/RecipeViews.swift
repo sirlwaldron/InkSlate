@@ -670,14 +670,14 @@ struct RecipeStatsView: View {
 
     private var avgRatingDisplay: String {
         let rated = recipes.filter { $0.rating > 0 }
-        guard !rated.isEmpty else { return "—" }
+        guard !rated.isEmpty else { return "-" }
         let avg = rated.map { Double($0.rating) }.reduce(0, +) / Double(rated.count)
         return String(format: "%.1f", avg)
     }
 
     private var avgTimeDisplay: String {
         let timed = recipes.filter { $0.totalTime > 0 }
-        guard !timed.isEmpty else { return "—" }
+        guard !timed.isEmpty else { return "-" }
         let avg = Int((timed.map { Double($0.totalTime) }.reduce(0, +) / Double(timed.count)).rounded())
         return "\(avg)m"
     }
@@ -3212,7 +3212,7 @@ struct EnhancedCookModeView: View {
                                 Label("Ingredients", systemImage: "list.bullet")
                             }
                         }
-                        Text("\(viewModel.steps.isEmpty ? "—" : "\(min(viewModel.currentStepIndex + 1, viewModel.steps.count))/\(viewModel.steps.count)")")
+                        Text("\(viewModel.steps.isEmpty ? "-" : "\(min(viewModel.currentStepIndex + 1, viewModel.steps.count))/\(viewModel.steps.count)")")
                             .font(DesignSystem.Typography.headline)
                             .foregroundColor(DesignSystem.Colors.textSecondary)
                     }

@@ -441,6 +441,38 @@ final class BudgetLiveBudgetStore: ObservableObject {
             total + effectiveBudgetCents(for: sub)
         }
     }
+
+    /// Commits any in-flight subcategory budget edits directly into Core Data so
+    /// amounts are never lost if the app is backgrounded or terminated mid-edit.
+    func flushAllDrafts(in context: NSManagedObjectContext) {
+        guard !draftCentsBySubcategoryID.isEmpty else { return }
+        let pending = draftCentsBySubcategoryID
+        let now = Date()
+        var didMutate = false
+
+        for (objectID, cents) in pending {
+            guard let subcategory = try? context.existingObject(with: objectID) as? BudgetSubcategory,
+                  !subcategory.isDeleted,
+                  subcategory.managedObjectContext != nil else {
+                continue
+            }
+            let safeCents = max(0, cents)
+            let currentCents = BudgetMoney.nonNegativeCents(from: subcategory.budgetAmount)
+            if safeCents != currentCents {
+                subcategory.budgetAmount = BudgetMoney.double(fromCents: safeCents)
+                subcategory.modifiedDate = now
+                didMutate = true
+            }
+        }
+
+        if didMutate {
+            if context.inkSlateSave(module: "Budget") {
+                draftCentsBySubcategoryID.removeAll(keepingCapacity: true)
+            }
+        } else {
+            draftCentsBySubcategoryID.removeAll(keepingCapacity: true)
+        }
+    }
 }
 
 // MARK: - BudgetManager

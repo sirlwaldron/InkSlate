@@ -45,8 +45,8 @@
 		2F1AC05E2E8EE8CE00115C4A /* Exceptions for "InkSlate" folder in "InkSlate" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
-				Info.plist,
 				"cloudkit-production-updated.ckdb",
+				Info.plist,
 			);
 			target = 2F1AC03A2E8EE8CC00115C4A /* InkSlate */;
 		};

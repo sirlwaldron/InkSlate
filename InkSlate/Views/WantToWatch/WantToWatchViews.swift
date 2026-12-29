@@ -1427,7 +1427,7 @@ struct WatchStatsView: View {
 
     var body: some View {
         let summary = computeSummary()
-        let avgText = summary.ratedCount > 0 ? String(format: "%.1f", summary.averageTMDBRating) : "—"
+        let avgText = summary.ratedCount > 0 ? String(format: "%.1f", summary.averageTMDBRating) : "-"
 
         NavigationStack {
             ScrollView {

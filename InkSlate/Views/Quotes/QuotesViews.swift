@@ -122,7 +122,7 @@ private struct QuoteListSnapshot {
 private func formattedQuoteText(for quote: Quote) -> String {
     let text = (quote.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let author = (quote.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    return author.isEmpty ? "“\(text)”" : "“\(text)” — \(author)"
+    return author.isEmpty ? "“\(text)”" : "“\(text)” - \(author)"
 }
 
 private func copyTextToClipboard(_ string: String) {
@@ -501,7 +501,7 @@ struct ModernQuoteCard: View {
 
             HStack {
                 if !trimmedAuthor.isEmpty {
-                    Text("— \(trimmedAuthor)")
+                    Text("- \(trimmedAuthor)")
                         .font(DesignSystem.Typography.callout)
                         .fontWeight(.medium)
                         .foregroundColor(DesignSystem.Colors.textSecondary)

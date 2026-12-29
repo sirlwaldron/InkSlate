@@ -18,7 +18,7 @@ enum NavigationMenuStyle: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .radial: return "Circular dial launcher in corner"
-        case .drawer: return "Swipe from left edge or tap menu button"
+        case .drawer: return "Swipe from left edge to open"
         }
     }
 

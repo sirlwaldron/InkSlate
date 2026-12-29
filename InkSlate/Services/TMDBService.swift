@@ -335,12 +335,25 @@ struct TMDBItem: Codable, Identifiable {
 }
 
 // MARK: - TMDb Image Sizing
-enum TMDBImageSize: String {
-    case profile = "w185"
-    case posterSmall = "w185"
-    case posterThumbnail = "w342"
-    case posterDetail = "w500"
-    case backdrop = "w1280"
+enum TMDBImageSize {
+    case profile
+    case posterSmall
+    case posterThumbnail
+    case posterDetail
+    case backdrop
+
+    var pathSegment: String {
+        switch self {
+        case .profile, .posterSmall:
+            return "w185"
+        case .posterThumbnail:
+            return "w342"
+        case .posterDetail:
+            return "w500"
+        case .backdrop:
+            return "w1280"
+        }
+    }
 }
 
 // MARK: - TMDb Service
@@ -355,7 +368,7 @@ class TMDBService: ObservableObject {
         var components = URLComponents()
         components.scheme = "https"
         components.host = "image.tmdb.org"
-        components.path = "/t/p/\(size.rawValue)\(normalizedPath)"
+        components.path = "/t/p/\(size.pathSegment)\(normalizedPath)"
         return components.url
     }
 

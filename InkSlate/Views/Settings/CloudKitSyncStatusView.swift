@@ -85,10 +85,10 @@ struct CloudKitSyncStatusView: View {
         switch persistence.syncStatus {
         case .available:
             return persistence.isSyncing ? "Syncing with iCloud" : "Backed up to iCloud"
-        case .noAccount: return "Not signed in — changes may not be backed up"
-        case .temporarilyUnavailable: return "Offline — changes stay on this device until online"
-        case .restricted: return "iCloud restricted — data may not be backed up"
-        case .error: return "Sync error — data may not be backed up"
+        case .noAccount: return "Not signed in. Changes may not be backed up."
+        case .temporarilyUnavailable: return "Offline. Changes stay on this device until online."
+        case .restricted: return "iCloud restricted. Data may not be backed up."
+        case .error: return "Sync error. Data may not be backed up."
         case .unknown, .couldNotDetermine: return "Checking iCloud..."
         }
     }

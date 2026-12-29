@@ -139,15 +139,15 @@ struct ContentView: View {
                         SyncBackupWarningBanner(persistence: persistence)
                     }
                     .simultaneousGesture(
-                        DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                        DragGesture(minimumDistance: 12, coordinateSpace: .local)
                             .onChanged { value in
                                 guard sharedStateManager.navigationMenuStyle == .drawer,
                                       !sharedStateManager.isMenuOpen,
                                       !sharedStateManager.showSplashScreen else { return }
                                 if !isDraggingDrawer {
-                                    guard value.startLocation.x < 20,
-                                          value.startLocation.y > 100,
-                                          value.translation.width > 20,
+                                    guard value.startLocation.x < 36,
+                                          value.startLocation.y > 80,
+                                          value.translation.width > 12,
                                           abs(value.translation.width) > abs(value.translation.height) * 1.5 else {
                                         return
                                     }
@@ -231,41 +231,6 @@ struct ContentView: View {
 
     @ViewBuilder
     private func drawerNavigationOverlay(drawerWidth: CGFloat, safeAreaInsets: EdgeInsets) -> some View {
-        // Accessible corner button so VoiceOver / Switch Control users and pushed NavigationStack
-        // views can always open the side drawer without relying solely on an edge swipe.
-        if !sharedStateManager.isMenuOpen && !isDraggingDrawer {
-            VStack {
-                Spacer()
-                HStack {
-                    Button {
-                        lightHaptic()
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                            sharedStateManager.isMenuOpen = true
-                        }
-                    } label: {
-                        Image(systemName: "line.3.horizontal")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(DesignSystem.Colors.textPrimary)
-                            .frame(width: 44, height: 44)
-                            .background(.ultraThinMaterial, in: Circle())
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(DesignSystem.Colors.border, lineWidth: 0.8)
-                            )
-                            .shadow(color: DesignSystem.Shadows.medium, radius: 8, x: 0, y: 4)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Open menu")
-                    .accessibilityHint("Opens InkSlate navigation drawer")
-                    .padding(.leading, 16)
-                    .padding(.bottom, max(safeAreaInsets.bottom, 12) + 12)
-                    Spacer()
-                }
-            }
-            .ignoresSafeArea(edges: .bottom)
-            .transition(.opacity)
-        }
-
         // Backdrop dimming (always in view tree to maintain stable ZStack layout)
         let isDrawerActive = sharedStateManager.isMenuOpen || isDraggingDrawer
         let backdropOpacity: Double = {

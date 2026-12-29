@@ -1061,7 +1061,7 @@ extension NotesListView {
                 Text(showingDeletedNotes ? "Trash is empty" : (hasActiveListFilter ? "Nothing matches" : "No notes yet"))
                     .font(DesignSystem.Typography.title2)
                     .foregroundColor(DesignSystem.Colors.textPrimary)
-                Text(showingDeletedNotes ? "Deleted notes appear here." : (hasActiveListFilter ? "Try a different search, tag, or folder." : "Start with a new note — tap the + button above."))
+                Text(showingDeletedNotes ? "Deleted notes appear here." : (hasActiveListFilter ? "Try a different search, tag, or folder." : "Start with a new note. Tap the + button above."))
                     .font(DesignSystem.Typography.callout)
                     .foregroundColor(DesignSystem.Colors.textSecondary)
                     .multilineTextAlignment(.center)
@@ -2823,7 +2823,7 @@ struct TextEditorView: View {
                                 showingError = true
                                 if !PersistenceController.shared.syncStatus.isAvailable {
                                     ErrorHandlingService.shared.reportSyncWarning(
-                                        "This note was saved as a conflict copy, but iCloud isn't available — open Settings → iCloud Sync."
+                                        "This note was saved as a conflict copy, but iCloud isn't available. Open Settings → iCloud Sync."
                                     )
                                 }
                             }

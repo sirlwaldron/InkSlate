@@ -9,11 +9,12 @@ enum InkSlateNotificationPreferenceKeys {
     static let journalHour = "notifications.journal.hour"
     static let journalMinute = "notifications.journal.minute"
     static let nudgeEnabled = "notifications.nudge.enabled"
-    /// Legacy — random nudge no longer uses fixed time; keys kept for factory reset / migration
+    /// Legacy: random nudge no longer uses fixed time; keys kept for factory reset / migration
     static let nudgeHour = "notifications.nudge.hour"
     static let nudgeMinute = "notifications.nudge.minute"
     static let cookTimerEnabled = "notifications.cookTimer.enabled"
     static let nudgeLastScheduledFireTime = "notifications.nudge.lastScheduledFireTime"
+    static let budgetReminders = "notifications.budget.reminders"
 }
 
 enum InkSlateNotificationIdentifiers {
@@ -21,6 +22,7 @@ enum InkSlateNotificationIdentifiers {
     static let nudgeDaily = "inkslate.notification.nudge.daily"
     static let nudgeSlotPrefix = "inkslate.notification.nudge.slot."
     static let cookTimerPrefix = "inkslate.notification.recipeTimer."
+    static let budgetReminderPrefix = "inkslate.notification.budget."
 
     static func cookTimer(_ stepID: UUID) -> String {
         "\(cookTimerPrefix)\(stepID.uuidString)"
@@ -29,6 +31,51 @@ enum InkSlateNotificationIdentifiers {
     static func nudgeSlot(dayKey: String) -> String {
         "\(nudgeSlotPrefix)\(dayKey)"
     }
+
+    static func budgetReminder(_ id: UUID) -> String {
+        "\(budgetReminderPrefix)\(id.uuidString)"
+    }
+}
+
+enum BudgetReminderRepeat: String, CaseIterable, Identifiable, Codable {
+    case none = "none"
+    case weekly = "weekly"
+    case monthly = "monthly"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .none: return "Once"
+        case .weekly: return "Weekly"
+        case .monthly: return "Monthly"
+        }
+    }
+}
+
+struct BudgetReminderItem: Identifiable, Codable, Equatable {
+    let id: UUID
+    var title: String
+    var fireDate: Date
+    var repeatInterval: BudgetReminderRepeat
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        fireDate: Date,
+        repeatInterval: BudgetReminderRepeat = .none
+    ) {
+        self.id = id
+        self.title = title
+        self.fireDate = fireDate
+        self.repeatInterval = repeatInterval
+    }
+}
+
+enum BudgetReminderScheduleError: Error {
+    case permissionDenied
+    case dateInPast
+    case schedulingFailed
 }
 
 private enum InkSlateNotificationUserInfoKeys {
@@ -116,6 +163,7 @@ final class InkSlateNotificationService {
         let status = await authorizationStatus()
         guard status == .authorized || status == .provisional else { return }
         await scheduleJournalAndNudgeFromDefaults()
+        await refreshBudgetRemindersIfAuthorized()
     }
 
     private func enqueueSerializedSchedule(_ operation: @escaping @MainActor (UInt64) async -> Void) async {
@@ -260,7 +308,7 @@ final class InkSlateNotificationService {
 
             let content = UNMutableNotificationContent()
             content.title = "InkSlate"
-            content.body = "Come back to InkSlate — open the app and capture what’s on your mind."
+            content.body = "Come back to InkSlate. Open the app and capture what’s on your mind."
             content.sound = .default
             content.userInfo = [InkSlateNotificationUserInfoKeys.deepLink: "notes"]
 
@@ -324,12 +372,136 @@ final class InkSlateNotificationService {
         let center = UNUserNotificationCenter.current()
         center.removeAllPendingNotificationRequests()
         center.removeAllDeliveredNotifications()
+        defaults.removeObject(forKey: InkSlateNotificationPreferenceKeys.budgetReminders)
         Task {
             do {
                 try await center.setBadgeCount(0)
             } catch {
                 self.log.error("Failed to clear notification badge count: \(error.localizedDescription, privacy: .public)")
             }
+        }
+    }
+
+    // MARK: - Budget Reminders
+
+    func loadBudgetReminders() -> [BudgetReminderItem] {
+        guard let data = defaults.data(forKey: InkSlateNotificationPreferenceKeys.budgetReminders),
+              let decoded = try? JSONDecoder().decode([BudgetReminderItem].self, from: data) else {
+            return []
+        }
+        let now = Date()
+        let active = decoded
+            .filter { $0.repeatInterval != .none || $0.fireDate > now }
+            .sorted { $0.fireDate < $1.fireDate }
+        if active.count != decoded.count {
+            saveBudgetReminders(active)
+        }
+        return active
+    }
+
+    private func saveBudgetReminders(_ items: [BudgetReminderItem]) {
+        if let data = try? JSONEncoder().encode(items) {
+            defaults.set(data, forKey: InkSlateNotificationPreferenceKeys.budgetReminders)
+        }
+    }
+
+    @discardableResult
+    func scheduleBudgetReminder(
+        title: String,
+        fireDate: Date,
+        repeatInterval: BudgetReminderRepeat = .none
+    ) async -> Result<BudgetReminderItem, BudgetReminderScheduleError> {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeTitle = trimmedTitle.isEmpty ? "Budget Reminder" : trimmedTitle
+
+        if repeatInterval == .none && fireDate <= Date().addingTimeInterval(5) {
+            return .failure(.dateInPast)
+        }
+
+        var status = await authorizationStatus()
+        if status == .notDetermined {
+            _ = await requestAuthorization()
+            status = await authorizationStatus()
+        }
+        guard status == .authorized || status == .provisional else {
+            return .failure(.permissionDenied)
+        }
+
+        let item = BudgetReminderItem(
+            title: safeTitle,
+            fireDate: fireDate,
+            repeatInterval: repeatInterval
+        )
+
+        let scheduled = await addBudgetNotificationRequest(for: item)
+        guard scheduled else {
+            return .failure(.schedulingFailed)
+        }
+
+        var all = loadBudgetReminders()
+        all.append(item)
+        all.sort { $0.fireDate < $1.fireDate }
+        saveBudgetReminders(all)
+        return .success(item)
+    }
+
+    func cancelBudgetReminder(id: UUID) {
+        let identifier = InkSlateNotificationIdentifiers.budgetReminder(id)
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier])
+        var all = loadBudgetReminders()
+        all.removeAll { $0.id == id }
+        saveBudgetReminders(all)
+    }
+
+    func refreshBudgetRemindersIfAuthorized() async {
+        let status = await authorizationStatus()
+        guard status == .authorized || status == .provisional else { return }
+
+        let active = loadBudgetReminders()
+        guard !active.isEmpty else { return }
+
+        let center = UNUserNotificationCenter.current()
+        let pendingIDs = Set(await center.pendingNotificationRequests().map(\.identifier))
+        for item in active {
+            let id = InkSlateNotificationIdentifiers.budgetReminder(item.id)
+            if !pendingIDs.contains(id) {
+                _ = await addBudgetNotificationRequest(for: item)
+            }
+        }
+    }
+
+    private func addBudgetNotificationRequest(for item: BudgetReminderItem) async -> Bool {
+        let center = UNUserNotificationCenter.current()
+        let identifier = InkSlateNotificationIdentifiers.budgetReminder(item.id)
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+
+        let content = UNMutableNotificationContent()
+        content.title = item.title
+        content.body = "Time to check in on your InkSlate budget."
+        content.sound = .default
+        content.userInfo = [InkSlateNotificationUserInfoKeys.deepLink: "budget"]
+
+        let calendar = Calendar.autoupdatingCurrent
+        let trigger: UNCalendarNotificationTrigger
+        switch item.repeatInterval {
+        case .none:
+            let dc = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: item.fireDate)
+            trigger = UNCalendarNotificationTrigger(dateMatching: dc, repeats: false)
+        case .weekly:
+            let dc = calendar.dateComponents([.weekday, .hour, .minute], from: item.fireDate)
+            trigger = UNCalendarNotificationTrigger(dateMatching: dc, repeats: true)
+        case .monthly:
+            let dc = calendar.dateComponents([.day, .hour, .minute], from: item.fireDate)
+            trigger = UNCalendarNotificationTrigger(dateMatching: dc, repeats: true)
+        }
+
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
+        do {
+            try await center.add(request)
+            return true
+        } catch {
+            log.error("Failed to schedule budget reminder \(identifier, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 
@@ -444,6 +616,10 @@ final class InkSlateNotificationService {
             deepLink = "notes"
         } else if identifier.hasPrefix(InkSlateNotificationIdentifiers.cookTimerPrefix) {
             deepLink = "recipes"
+        } else if identifier.hasPrefix(InkSlateNotificationIdentifiers.budgetReminderPrefix) {
+            deepLink = "budget"
+        } else if identifier.hasPrefix("inkslate.todo.task.") {
+            deepLink = "todo"
         } else {
             deepLink = nil
         }
@@ -455,6 +631,9 @@ final class InkSlateNotificationService {
         case "journal": menu = .journal
         case "notes": menu = .notes
         case "recipes": menu = .recipes
+        case "budget": menu = .budget
+        case "todo": menu = .todo
+        case "calendar": menu = .calendar
         default: menu = nil
         }
 

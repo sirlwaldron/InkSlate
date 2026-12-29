@@ -108,12 +108,14 @@ struct InkSlateApp: App {
                         }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: PlatformLifecycle.willResignActive)) { _ in
+                        BudgetLiveBudgetStore.shared.flushAllDrafts(in: persistenceController.container.viewContext)
                         persistenceController.save()
                         #if os(iOS)
                         InkSlateAppDelegate.scheduleBackgroundCleanup()
                         #endif
                     }
                     .onReceive(NotificationCenter.default.publisher(for: PlatformLifecycle.willTerminate)) { _ in
+                        BudgetLiveBudgetStore.shared.flushAllDrafts(in: persistenceController.container.viewContext)
                         persistenceController.save()
                     }
                     #if os(macOS)

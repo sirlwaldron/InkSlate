@@ -39,7 +39,7 @@ struct PantryItemRowView: View {
     private var quantityDisplay: String {
         let unit = item.wrappedUnit.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedQuantity.isEmpty {
-            return unit.isEmpty ? "—" : unit
+            return unit.isEmpty ? "-" : unit
         }
         if unit.isEmpty {
             return trimmedQuantity

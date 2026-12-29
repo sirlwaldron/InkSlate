@@ -165,7 +165,7 @@ private struct ModernDailyQuoteCard: View {
                         .lineLimit(2)
 
                     HStack(spacing: 6) {
-                        Text("— \(quote.author)")
+                        Text("- \(quote.author)")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(DesignSystem.Colors.textSecondary)
                             .italic()
@@ -213,7 +213,7 @@ private struct ModernDailyQuoteCard: View {
     }
 
     private var accessibilitySummary: String {
-        "Daily thought for \(userName). \(quote.text) — \(quote.author)"
+        "Daily thought for \(userName). \(quote.text) - \(quote.author)"
     }
 }
 
@@ -249,7 +249,7 @@ private struct DailyQuoteDetailSheet: View {
                             .foregroundColor(DesignSystem.Colors.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Text("— \(quote.author)")
+                        Text("- \(quote.author)")
                             .font(DesignSystem.Typography.headline)
                             .foregroundColor(DesignSystem.Colors.textSecondary)
                             .italic()
@@ -307,7 +307,7 @@ private struct DailyQuoteDetailSheet: View {
     }
 
     private func copyQuote(_ quote: DailyQuote) {
-        let formatted = "“\(quote.text)” — \(quote.author)"
+        let formatted = "“\(quote.text)” - \(quote.author)"
         #if canImport(UIKit)
         UIPasteboard.general.string = formatted
         #elseif canImport(AppKit)

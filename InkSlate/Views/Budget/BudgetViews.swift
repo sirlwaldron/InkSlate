@@ -32,6 +32,7 @@ struct BudgetProgressBar: View {
                         .frame(width: max(height, proxy.size.width * ratio))
                 }
             }
+            .animation(.easeInOut(duration: 0.2), value: ratio)
         }
         .frame(height: height)
         .accessibilityHidden(true)
@@ -56,6 +57,9 @@ struct BudgetMainView: View {
     @State private var showingCreateCategory = false
     @State private var showingCategoryManagement = false
     @State private var showingIncomeInput = false
+    @State private var showingCircleGraph = false
+    @State private var showingRemindersSheet = false
+    @State private var hasActiveBudgetReminders = false
     @State private var showingResetAlert = false
     @State private var showingErrorAlert = false
     @State private var errorMessage = ""
@@ -119,8 +123,24 @@ struct BudgetMainView: View {
                     emptyStateView
                         .padding(.horizontal, DesignSystem.Spacing.lg)
                     Spacer(minLength: 0)
+                } else if showingCircleGraph {
+                    BudgetCircleGraphView(
+                        categories: Array(categories),
+                        subcategoriesByCategoryID: sortedSubcategoriesByCategoryObjectID,
+                        monthlyIncomeCents: monthlyIncomeCents,
+                        period: selectedPeriod,
+                        budgetManager: budgetManager,
+                        liveBudgetStore: BudgetLiveBudgetStore.shared,
+                        onTapIncome: { showingIncomeInput = true },
+                        onAddItem: { addItemSubcategory = $0 }
+                    )
+                    .transition(.asymmetric(
+                        insertion: .scale(scale: 0.94).combined(with: .opacity),
+                        removal: .scale(scale: 0.96).combined(with: .opacity)
+                    ))
                 } else {
                     budgetContent
+                        .transition(.opacity)
                 }
             }
         }
@@ -129,6 +149,7 @@ struct BudgetMainView: View {
                 _ = budgetManager.seedDefaultBudgetIfEmpty(with: viewContext)
             }
             rebuildSubcategoryCache()
+            hasActiveBudgetReminders = !InkSlateNotificationService.shared.loadBudgetReminders().isEmpty
             budgetManager.runSessionMaintenanceIfNeeded {
                 rebuildSubcategoryCache()
             }
@@ -182,6 +203,13 @@ struct BudgetMainView: View {
                 initialIncomeCents: monthlyIncomeCents,
                 onSave: { saveMonthlyIncome(cents: $0) }
             )
+        }
+        .inkSlateSheet(isPresented: $showingRemindersSheet) {
+            BudgetRemindersSheetView {
+                hasActiveBudgetReminders = !InkSlateNotificationService.shared.loadBudgetReminders().isEmpty
+            }
+            .inkSlateSheetDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .inkSlateSheet(item: $subcategoryManagementCategory) { category in
             SubcategoryManagementView(category: category)
@@ -259,6 +287,49 @@ struct BudgetMainView: View {
                 Spacer()
 
                 HStack(spacing: DesignSystem.Spacing.xs) {
+                    Button {
+                        lightHaptic()
+                        showingRemindersSheet = true
+                    } label: {
+                        Image(systemName: hasActiveBudgetReminders ? "bell.badge.fill" : "bell")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(hasActiveBudgetReminders ? DesignSystem.Colors.accent : DesignSystem.Colors.textPrimary)
+                            .frame(width: 36, height: 36)
+                            .background(DesignSystem.Colors.surface)
+                            .clipShape(Circle())
+                            .overlay(Circle().strokeBorder(DesignSystem.Colors.border.opacity(0.8), lineWidth: 0.5))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Budget Reminders")
+
+                    Button {
+                        lightHaptic()
+                        BudgetLiveBudgetStore.shared.flushAllDrafts(in: viewContext)
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+                            showingCircleGraph.toggle()
+                        }
+                    } label: {
+                        Image(systemName: showingCircleGraph ? "list.bullet.rectangle.portrait" : "chart.pie.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(showingCircleGraph ? DesignSystem.Colors.textInverse : DesignSystem.Colors.accent)
+                            .frame(width: 36, height: 36)
+                            .background(showingCircleGraph ? DesignSystem.Colors.accent : DesignSystem.Colors.surface)
+                            .clipShape(Circle())
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(
+                                        showingCircleGraph ? DesignSystem.Colors.accent : DesignSystem.Colors.border.opacity(0.8),
+                                        lineWidth: 0.5
+                                    )
+                            )
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showingCircleGraph ? "Show Budget List" : "Show Circle Graph")
+
                     Button {
                         lightHaptic()
                         showingCreateCategory = true
@@ -656,49 +727,90 @@ struct BudgetHeroSummaryView: View {
     let totalSpentCents: Int64
     let onTapIncome: () -> Void
 
-    private var cashFlowCents: Int64 {
-        monthlyIncomeCents - totalSpentCents
-    }
-
     private var budgetRemainingCents: Int64 {
-        totalBudgetCents - totalSpentCents
+        monthlyIncomeCents - totalBudgetCents
     }
 
-    private var spendingStatus: BalanceStatus {
-        BalanceStatus.evaluate(spentCents: totalSpentCents, budgetCents: totalBudgetCents)
+    private var budgetAllocationStatus: BalanceStatus {
+        BalanceStatus.evaluate(spentCents: totalBudgetCents, budgetCents: monthlyIncomeCents)
     }
 
-    private var cashFlowColor: Color {
+    private var budgetRemainingPercent: Int {
+        guard monthlyIncomeCents > 0 else { return 0 }
+        let raw = (Double(budgetRemainingCents) / Double(monthlyIncomeCents)) * 100.0
+        return Int(min(max(raw, 0.0), 100.0).rounded())
+    }
+
+    private var budgetUsedPercent: Int {
+        guard monthlyIncomeCents > 0 else { return totalBudgetCents > 0 ? 100 : 0 }
+        let raw = (Double(totalBudgetCents) / Double(monthlyIncomeCents)) * 100.0
+        return Int(max(raw, 0.0).rounded())
+    }
+
+    private var budgetBarLeftLabel: String {
         if monthlyIncomeCents <= 0 {
-            return totalSpentCents > 0 ? DesignSystem.Colors.warning : DesignSystem.Colors.textSecondary
+            return "\(BudgetMoney.formatCurrency(cents: totalBudgetCents)) budgeted"
         }
-        if cashFlowCents > 0 {
+        if budgetRemainingCents < 0 {
+            return "\(BudgetMoney.formatCurrency(cents: budgetRemainingCents)) left of \(BudgetMoney.formatCurrency(cents: monthlyIncomeCents))"
+        }
+        return "\(budgetRemainingPercent)% left · \(BudgetMoney.formatCurrency(cents: budgetRemainingCents)) remaining"
+    }
+
+    private var budgetBarRightLabel: String {
+        if monthlyIncomeCents <= 0 {
+            return "Set income"
+        }
+        if budgetRemainingCents < 0 {
+            return "Over budget"
+        }
+        return "\(budgetUsedPercent)% budgeted"
+    }
+
+    private var budgetBarRightColor: Color {
+        if monthlyIncomeCents <= 0 {
+            return DesignSystem.Colors.textSecondary
+        }
+        return budgetAllocationStatus.color
+    }
+
+    private var heroStatusColor: Color {
+        if monthlyIncomeCents <= 0 {
+            return totalBudgetCents > 0 ? DesignSystem.Colors.warning : DesignSystem.Colors.textSecondary
+        }
+        if budgetRemainingCents > 0 {
             return DesignSystem.Colors.success
-        } else if cashFlowCents == 0 {
+        } else if budgetRemainingCents == 0 {
             return DesignSystem.Colors.accent
         } else {
             return DesignSystem.Colors.error
         }
     }
 
-    private var cashFlowIcon: String {
+    private var heroStatusIcon: String {
         if monthlyIncomeCents <= 0 {
             return "banknote"
         }
-        if cashFlowCents > 0 {
+        if budgetRemainingCents > 0 {
             return "checkmark.circle.fill"
-        } else if cashFlowCents == 0 {
+        } else if budgetRemainingCents == 0 {
             return "equal.circle.fill"
         } else {
             return "exclamationmark.triangle.fill"
         }
     }
 
-    private var cashFlowSubtitle: String {
+    private var heroSubtitle: String {
         if monthlyIncomeCents <= 0 {
-            return totalSpentCents > 0 ? "Cash flow (income not set)" : "Set monthly income to track cash flow"
+            return "Set monthly income to track budget"
         }
-        return cashFlowCents >= 0 ? "Cash flow remaining" : "Over monthly income"
+        if budgetRemainingCents > 0 {
+            return "Budget left"
+        } else if budgetRemainingCents == 0 {
+            return "Fully budgeted"
+        } else {
+            return "Over budget"
+        }
     }
 
     private var budgetedTint: Color {
@@ -706,10 +818,6 @@ struct BudgetHeroSummaryView: View {
             return DesignSystem.Colors.error
         }
         return DesignSystem.Colors.accent
-    }
-
-    private var budgetLeftTint: Color {
-        budgetRemainingCents < 0 ? DesignSystem.Colors.error : DesignSystem.Colors.success
     }
 
     var body: some View {
@@ -720,17 +828,18 @@ struct BudgetHeroSummaryView: View {
                         .font(DesignSystem.Typography.caption)
                         .foregroundStyle(DesignSystem.Colors.textSecondary)
 
-                    Text(BudgetMoney.formatCurrency(cents: cashFlowCents))
+                    Text(BudgetMoney.formatCurrency(cents: budgetRemainingCents))
                         .font(.system(size: 32, weight: .bold, design: .rounded))
-                        .foregroundStyle(cashFlowCents < 0 ? DesignSystem.Colors.error : DesignSystem.Colors.textPrimary)
+                        .foregroundStyle(budgetRemainingCents < 0 ? DesignSystem.Colors.error : DesignSystem.Colors.textPrimary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
+                        .contentTransition(.numericText())
 
                     HStack(spacing: 6) {
-                        Image(systemName: cashFlowIcon)
+                        Image(systemName: heroStatusIcon)
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(cashFlowColor)
-                        Text(cashFlowSubtitle)
+                            .foregroundStyle(heroStatusColor)
+                        Text(heroSubtitle)
                             .font(DesignSystem.Typography.callout)
                             .foregroundStyle(DesignSystem.Colors.textSecondary)
                             .lineLimit(1)
@@ -762,16 +871,16 @@ struct BudgetHeroSummaryView: View {
                 .accessibilityLabel("Edit monthly income")
             }
 
-            if totalBudgetCents > 0 || totalSpentCents > 0 {
+            if monthlyIncomeCents > 0 || totalBudgetCents > 0 {
                 VStack(alignment: .leading, spacing: 6) {
                     BudgetProgressBar(
-                        spentCents: totalSpentCents,
-                        budgetCents: totalBudgetCents,
+                        spentCents: totalBudgetCents,
+                        budgetCents: monthlyIncomeCents,
                         height: 6
                     )
 
                     HStack {
-                        Text("\(BudgetMoney.formatCurrency(cents: totalSpentCents)) spent of \(BudgetMoney.formatCurrency(cents: totalBudgetCents)) budgeted")
+                        Text(budgetBarLeftLabel)
                             .font(DesignSystem.Typography.caption)
                             .foregroundStyle(DesignSystem.Colors.textSecondary)
                             .lineLimit(1)
@@ -779,10 +888,10 @@ struct BudgetHeroSummaryView: View {
 
                         Spacer()
 
-                        Text(spendingStatus.label)
+                        Text(budgetBarRightLabel)
                             .font(DesignSystem.Typography.caption)
                             .fontWeight(.semibold)
-                            .foregroundStyle(spendingStatus.color)
+                            .foregroundStyle(budgetBarRightColor)
                     }
                 }
             }
@@ -807,20 +916,6 @@ struct BudgetHeroSummaryView: View {
                     icon: "target",
                     tint: budgetedTint
                 )
-
-                BudgetHeroMetric(
-                    title: "Spent",
-                    value: BudgetMoney.formatCurrency(cents: totalSpentCents),
-                    icon: spendingStatus.icon,
-                    tint: spendingStatus.color
-                )
-
-                BudgetHeroMetric(
-                    title: "Budget Left",
-                    value: BudgetMoney.formatCurrency(cents: budgetRemainingCents),
-                    icon: budgetRemainingCents < 0 ? "exclamationmark.circle.fill" : "wallet.pass.fill",
-                    tint: budgetLeftTint
-                )
             }
         }
         .padding(DesignSystem.Spacing.lg)
@@ -838,6 +933,7 @@ struct BudgetHeroMetric: View {
     let value: String
     let icon: String
     let tint: Color
+    var valueColor: Color = DesignSystem.Colors.textPrimary
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -853,7 +949,7 @@ struct BudgetHeroMetric: View {
 
             Text(value)
                 .font(DesignSystem.Typography.headline)
-                .foregroundStyle(DesignSystem.Colors.textPrimary)
+                .foregroundStyle(valueColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
         }
@@ -1031,7 +1127,7 @@ private struct BudgetCategoryCardHeader: View {
                             .foregroundStyle(DesignSystem.Colors.textPrimary)
                             .lineLimit(1)
 
-                        Text("\(BudgetMoney.formatCurrency(cents: totalSpentCents)) spent")
+                        Text("\(subcategories.count) \(subcategories.count == 1 ? "subcategory" : "subcategories")")
                             .font(DesignSystem.Typography.caption)
                             .foregroundStyle(DesignSystem.Colors.textSecondary)
                             .lineLimit(1)
@@ -1043,9 +1139,6 @@ private struct BudgetCategoryCardHeader: View {
 
                 VStack(alignment: .trailing, spacing: 4) {
                     HStack(spacing: 6) {
-                        Image(systemName: status.icon)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(status.color)
                         Text(BudgetMoney.formatCurrency(cents: totalBudgetCents))
                             .font(DesignSystem.Typography.callout)
                             .fontWeight(.semibold)
@@ -1109,14 +1202,6 @@ private struct BudgetCategoryCardHeader: View {
                     }
                 }
             }
-
-            if totalBudgetCents > 0 || totalSpentCents > 0 {
-                BudgetProgressBar(
-                    spentCents: totalSpentCents,
-                    budgetCents: totalBudgetCents,
-                    height: 4
-                )
-            }
         }
         .contentShape(Rectangle())
         .onTapGesture {
@@ -1130,6 +1215,7 @@ private struct BudgetCategoryCardHeader: View {
 
 struct BudgetSubcategoryInlineCardRow: View {
     @Environment(\.managedObjectContext) private var viewContext
+    @Environment(\.scenePhase) private var scenePhase
 
     @ObservedObject var subcategory: BudgetSubcategory
     let categoryTint: Color
@@ -1226,19 +1312,14 @@ struct BudgetSubcategoryInlineCardRow: View {
                         .foregroundStyle(DesignSystem.Colors.textPrimary)
                         .lineLimit(1)
 
-                    if expenseCount == 0 {
-                        Text("\(BudgetMoney.formatCurrency(cents: spentCents)) spent")
-                            .font(DesignSystem.Typography.caption)
-                            .foregroundStyle(DesignSystem.Colors.textSecondary)
-                            .lineLimit(1)
-                    } else {
+                    if expenseCount > 0 {
                         Button {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 showingExpenses.toggle()
                             }
                         } label: {
                             HStack(spacing: 4) {
-                                Text("\(BudgetMoney.formatCurrency(cents: spentCents)) spent · \(expenseCount) \(expenseCount == 1 ? "item" : "items")")
+                                Text("\(expenseCount) \(expenseCount == 1 ? "item" : "items")")
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.85)
                                 Image(systemName: showingExpenses ? "chevron.up" : "chevron.down")
@@ -1252,8 +1333,8 @@ struct BudgetSubcategoryInlineCardRow: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel(
                             showingExpenses
-                                ? "Hide \(expenseCount) expenses for \(subcategory.displayName)"
-                                : "Show \(expenseCount) expenses for \(subcategory.displayName)"
+                                ? "Hide \(expenseCount) items for \(subcategory.displayName)"
+                                : "Show \(expenseCount) items for \(subcategory.displayName)"
                         )
                     }
                 }
@@ -1324,14 +1405,6 @@ struct BudgetSubcategoryInlineCardRow: View {
                 .accessibilityLabel("Add expense to \(subcategory.displayName)")
             }
 
-            if displayBudgetCents > 0 || spentCents > 0 {
-                BudgetProgressBar(
-                    spentCents: spentCents,
-                    budgetCents: displayBudgetCents,
-                    height: 3
-                )
-            }
-
             if showingExpenses && !monthlyExpenses.isEmpty {
                 VStack(spacing: DesignSystem.Spacing.xs) {
                     ForEach(monthlyExpenses, id: \.objectID) { item in
@@ -1346,6 +1419,14 @@ struct BudgetSubcategoryInlineCardRow: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
+        .onAppear {
+            guard !isFocused else { return }
+            let formatted = BudgetFieldParsing.formatForField(subcategory.budgetAmount)
+            if budgetText != formatted {
+                isSyncingFromModel = true
+                budgetText = formatted
+            }
+        }
         .onChange(of: subcategory.budgetAmount) { _, newAmount in
             guard !isFocused else { return }
             let formatted = BudgetFieldParsing.formatForField(newAmount)
@@ -1354,6 +1435,23 @@ struct BudgetSubcategoryInlineCardRow: View {
                 budgetText = formatted
             }
             liveBudgetStore.clearDraft(for: subcategory.objectID)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                budgetDebounceTask?.cancel()
+                budgetDebounceTask = nil
+                commitBudget(resetFieldOnInvalid: false)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PlatformLifecycle.willResignActive)) { _ in
+            budgetDebounceTask?.cancel()
+            budgetDebounceTask = nil
+            commitBudget(resetFieldOnInvalid: false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PlatformLifecycle.willTerminate)) { _ in
+            budgetDebounceTask?.cancel()
+            budgetDebounceTask = nil
+            commitBudget(resetFieldOnInvalid: false)
         }
         .onDisappear {
             budgetDebounceTask?.cancel()
