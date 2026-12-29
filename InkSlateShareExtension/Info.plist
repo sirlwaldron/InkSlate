@@ -22,10 +22,10 @@
     ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.flat-rtfd" OR
     ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.image" OR
     ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" OR
-    ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.notes.note"
+    ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf" OR
+    ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url"
   ).@count &gt; 0 OR
-  $extensionItem.attributedContentText != nil OR
-  $extensionItem.attributedTitle != nil
+  $extensionItem.attributedContentText != nil
 ).@count &gt; 0</string>
 		</dict>
 		<key>NSExtensionMainStoryboard</key>

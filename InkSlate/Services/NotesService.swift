@@ -15,9 +15,22 @@ enum SortBy: String, CaseIterable {
         default: return .modificationDate
         }
     }
+
+    var projectSettingsValue: String {
+        switch self {
+        case .modificationDate: return "modifiedDate"
+        case .creationDate: return "creationDate"
+        case .title: return "title"
+        case .pin: return "pin"
+        }
+    }
 }
 
 enum SortDirection: String, CaseIterable {
     case ascending = "ascending"
     case descending = "descending"
+
+    static func fromProjectSettings(_ raw: String?) -> SortDirection {
+        raw == "ascending" ? .ascending : .descending
+    }
 }

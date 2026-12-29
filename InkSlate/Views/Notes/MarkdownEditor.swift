@@ -53,10 +53,19 @@ private extension UIViewController {
     }
 }
 
-private func currentTopVC() -> UIViewController? {
-    guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-          let win = scene.windows.first(where: { $0.isKeyWindow }) else { return nil }
-    return win.rootViewController?.topMostViewController()
+private func currentTopVC(from view: UIView? = nil) -> UIViewController? {
+    if let root = view?.window?.rootViewController {
+        return root.topMostViewController()
+    }
+    if let scene = view?.window?.windowScene,
+       let win = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first,
+       let root = win.rootViewController {
+        return root.topMostViewController()
+    }
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    let win = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+    return win?.rootViewController?.topMostViewController()
 }
 
 // MARK: - UIViewRepresentable
@@ -127,7 +136,7 @@ struct MarkdownEditor: UIViewRepresentable {
     func updateUIView(_ uiView: EditorTextView, context: Context) {
         context.coordinator.parent = self
         context.coordinator.textView = uiView
-        guard !uiView.isFirstResponder else { return }
+        guard !uiView.isFirstResponder, !context.coordinator.hasUnpublishedTyping else { return }
 
         // Already applied this exact archive — don't re-deserialize (wipes hydrated photos).
         if context.coordinator.lastPublishedSerialized == text {
@@ -156,14 +165,20 @@ struct MarkdownEditor: UIViewRepresentable {
             }
         }
 
+        context.coordinator.updateGeneration &+= 1
+        let generation = context.coordinator.updateGeneration
+        let targetText = text
+
         DispatchQueue.main.async {
-            guard !uiView.isFirstResponder else { return }
-            if context.coordinator.lastPublishedSerialized == text { return }
+            guard !uiView.isFirstResponder,
+                  !context.coordinator.hasUnpublishedTyping,
+                  context.coordinator.updateGeneration == generation else { return }
+            if context.coordinator.lastPublishedSerialized == targetText { return }
             let range = uiView.selectedRange
-            let attributed = context.coordinator.deserializeContent(text)
+            let attributed = context.coordinator.deserializeContent(targetText)
             uiView.setAttributedStringForBindingSync(attributed)
             context.coordinator.refreshKnownPhotoRecordNames(from: uiView.attributedText)
-            context.coordinator.lastPublishedSerialized = text
+            context.coordinator.lastPublishedSerialized = targetText
             NotePhotoCloudHydrator.hydrate(textView: uiView)
             let len = uiView.attributedText.length
             let maxR = NSMaxRange(range)
@@ -227,12 +242,16 @@ struct MarkdownEditor: UIViewRepresentable {
         private(set) var hasUnpublishedTyping = false
         /// Monotonic token guarding background serialization
         private var serializeToken = 0
+        /// Monotonic token invalidating stale queued `updateUIView` async replacements.
+        fileprivate var updateGeneration = 0
         private var styleCalculationWorkItem: DispatchWorkItem?
         private var renumberListWorkItem: DispatchWorkItem?
         private var hydrateNotePhotosWorkItem: DispatchWorkItem?
         private(set) var lastKnownPhotoRecordNames: Set<String> = []
         private var pendingPhotoDeletions: Set<String> = []
         private var notePhotoCachesWarmedObserver: NSObjectProtocol?
+        private var keyboardChangeObserver: NSObjectProtocol?
+        private var keyboardHideObserver: NSObjectProtocol?
         private var lastSelectionForModeSync: NSRange?
         private var hasExplicitTypingModeOverride = false
         
@@ -248,11 +267,31 @@ struct MarkdownEditor: UIViewRepresentable {
             ) { [weak self] _ in
                 self?.scheduleHydrateNotePhotos()
             }
+            keyboardChangeObserver = NotificationCenter.default.addObserver(
+                forName: UIResponder.keyboardWillChangeFrameNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                self?.handleKeyboardNotification(notification)
+            }
+            keyboardHideObserver = NotificationCenter.default.addObserver(
+                forName: UIResponder.keyboardWillHideNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                self?.handleKeyboardNotification(notification)
+            }
         }
         
         deinit {
             if let notePhotoCachesWarmedObserver {
                 NotificationCenter.default.removeObserver(notePhotoCachesWarmedObserver)
+            }
+            if let keyboardChangeObserver {
+                NotificationCenter.default.removeObserver(keyboardChangeObserver)
+            }
+            if let keyboardHideObserver {
+                NotificationCenter.default.removeObserver(keyboardHideObserver)
             }
             saveWorkItem?.cancel()
             styleCalculationWorkItem?.cancel()
@@ -261,9 +300,36 @@ struct MarkdownEditor: UIViewRepresentable {
             fontCache.removeAll()
         }
 
+        private func handleKeyboardNotification(_ notification: Notification) {
+            guard let tv = textView, let window = tv.window else { return }
+            if notification.name == UIResponder.keyboardWillHideNotification {
+                if tv.contentInset.bottom != 0 {
+                    tv.contentInset.bottom = 0
+                    tv.verticalScrollIndicatorInsets.bottom = 0
+                }
+                return
+            }
+            guard let endFrameValue = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue else { return }
+            let kbFrameInWindow = window.convert(endFrameValue.cgRectValue, from: nil)
+            let tvFrameInWindow = tv.convert(tv.bounds, to: window)
+            let overlap = max(0, tvFrameInWindow.maxY - kbFrameInWindow.minY)
+            let bottomInset = max(0, overlap - tv.safeAreaInsets.bottom)
+            if abs(tv.contentInset.bottom - bottomInset) > 0.5 {
+                tv.contentInset.bottom = bottomInset
+                tv.verticalScrollIndicatorInsets.bottom = bottomInset
+            }
+            if tv.isFirstResponder && bottomInset > 0 {
+                tv.scrollRangeToVisible(tv.selectedRange)
+            }
+        }
+
         func applyExternalSerializedContent(_ text: String) {
             guard let tv = textView else { return }
             renumberListWorkItem?.cancel()
+            saveWorkItem?.cancel()
+            serializeToken &+= 1
+            updateGeneration &+= 1
+            hasUnpublishedTyping = false
             isProgrammaticChange = true
             defer { isProgrammaticChange = false }
             let attributed = deserializeContent(text)
@@ -274,7 +340,6 @@ struct MarkdownEditor: UIViewRepresentable {
             scheduleHydrateNotePhotos()
             lastPublishedSerialized = text
             parent.text = text
-            parent.selectedRange = tv.selectedRange
             applyTypingAttributes(in: tv)
             NotificationCenter.default.post(
                 name: .editorActiveStylesDidChange,
@@ -291,12 +356,12 @@ struct MarkdownEditor: UIViewRepresentable {
             guard let textView = textView else { return }
             syncRemovedNotePhotosFromCloud(currentAttributed: textView.attributedText)
             serializeToken &+= 1
+            updateGeneration &+= 1
             let serialized = serializeContent(from: textView.attributedText)
 
             hasUnpublishedTyping = false
             lastPublishedSerialized = serialized
             parent.text = serialized
-            parent.selectedRange = textView.selectedRange
         }
 
         /// Publishes the live text view into the binding after a toolbar action, undo or redo.
@@ -307,12 +372,12 @@ struct MarkdownEditor: UIViewRepresentable {
         fileprivate func publishAfterToolbarChange(from tv: UITextView) {
             saveWorkItem?.cancel()
             serializeToken &+= 1
+            updateGeneration &+= 1
             let serialized = serializeContent(from: tv.attributedText)
             let changed = serialized != parent.text
             hasUnpublishedTyping = false
             lastPublishedSerialized = serialized
             parent.text = serialized
-            parent.selectedRange = tv.selectedRange
             if changed { hasPendingUserEdit = true }
         }
         
@@ -342,8 +407,11 @@ struct MarkdownEditor: UIViewRepresentable {
         // MARK: Text changes
         
         func textViewDidChange(_ textView: UITextView) {
-            guard !isProgrammaticChange, !NotePhotoCloudHydrator.isHydrating(textView) else { return }
+            guard !isProgrammaticChange,
+                  !NotePhotoCloudHydrator.isHydrating(textView),
+                  textView.markedTextRange == nil else { return }
             hasPendingUserEdit = true
+            updateGeneration &+= 1
             saveWorkItem?.cancel()
 
             if textView.undoManager?.isUndoing == true || textView.undoManager?.isRedoing == true {
@@ -355,7 +423,7 @@ struct MarkdownEditor: UIViewRepresentable {
                 self.parent.text = serialized
             } else {
                 hasUnpublishedTyping = true
-// Debounced typing path: snapshot the attributed string on the main thread (cheap,
+                // Debounced typing path: snapshot stripped attributed string on main thread, archive off-main.
                 let item = DispatchWorkItem { [weak self] in
                     guard let self = self, let textView = self.textView else { return }
                     self.syncRemovedNotePhotosFromCloud(currentAttributed: textView.attributedText)
@@ -363,7 +431,7 @@ struct MarkdownEditor: UIViewRepresentable {
                     self.serializeToken &+= 1
                     let token = self.serializeToken
                     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                        let serialized = MarkdownSerialization.serialize(snapshot)
+                        let serialized = MarkdownSerialization.serialize(snapshot, alreadyStripped: true)
                         DispatchQueue.main.async { [weak self] in
                             guard let self = self, token == self.serializeToken else { return }
                             self.hasUnpublishedTyping = false
@@ -376,14 +444,14 @@ struct MarkdownEditor: UIViewRepresentable {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
             }
 
-            parent.selectedRange = textView.selectedRange
-            
-// Word-style: renumber "1. / 2." lists after edits; defer for undo; cancellable work item (not raw async).
+            // Word-style: renumber "1. / 2." lists after edits; defer cleanly via cancellable work item.
             renumberListWorkItem?.cancel()
             if textView.undoManager?.isUndoing != true, textView.undoManager?.isRedoing != true {
                 let item = DispatchWorkItem { [weak self, weak textView] in
                     guard let self, let textView else { return }
-                    guard textView.undoManager?.isUndoing != true, textView.undoManager?.isRedoing != true else { return }
+                    guard textView.markedTextRange == nil,
+                          textView.undoManager?.isUndoing != true,
+                          textView.undoManager?.isRedoing != true else { return }
                     self.maybeRenumberDecimalNumberedLists(in: textView)
                 }
                 renumberListWorkItem = item
@@ -405,7 +473,6 @@ struct MarkdownEditor: UIViewRepresentable {
         
         func textViewDidChangeSelection(_ textView: UITextView) {
             let sel = textView.selectedRange
-            parent.selectedRange = sel
             (textView as? EditorTextView)?.registerLinkMenuItems()
 
             if hasExplicitTypingModeOverride, sel == lastSelectionForModeSync {
@@ -425,10 +492,20 @@ struct MarkdownEditor: UIViewRepresentable {
                 let idx = max(0, min(caret, len - 1))
                 attrs = textView.attributedText.attributes(at: idx, effectiveRange: nil)
             } else if caret > 0 {
-                // Caret mid-document: inspect the character just before the caret (standard rich-text semantics)
-                // so newly typed formatted characters keep their active style instead of adopting the following run.
-                let idx = min(caret - 1, len - 1)
-                attrs = textView.attributedText.attributes(at: idx, effectiveRange: nil)
+                let ns = textView.attributedText.string as NSString
+                let prevIsNewline = ns.character(at: caret - 1) == 0x0A
+                let currIsNewline = caret < len && ns.character(at: caret) == 0x0A
+                if prevIsNewline && currIsNewline {
+                    // Empty line in the middle of the document: keep typingAttributes (e.g. after heading Return).
+                    attrs = textView.typingAttributes
+                } else if prevIsNewline && caret < len {
+                    // Caret at the start of a non-empty line: inspect the line's first character.
+                    attrs = textView.attributedText.attributes(at: caret, effectiveRange: nil)
+                } else {
+                    // Caret mid-line: inspect the character just before the caret (standard rich-text semantics).
+                    let idx = min(caret - 1, len - 1)
+                    attrs = textView.attributedText.attributes(at: idx, effectiveRange: nil)
+                }
             } else {
                 attrs = textView.attributedText.attributes(at: 0, effectiveRange: nil)
             }
@@ -439,8 +516,11 @@ struct MarkdownEditor: UIViewRepresentable {
         }
 
         func textView(_ tv: UITextView, shouldChangeTextIn range: NSRange, replacementText string: String) -> Bool {
+            // Never intercept IME / CJK / dictation composition while marked text is active.
+            if tv.markedTextRange != nil { return true }
+
             if string == "\n" {
-                if let etv = tv as? EditorTextView {
+                if range.length == 0, let etv = tv as? EditorTextView {
                     var handled = false
                     Self.withUndoGroup(in: tv) { handled = WysiwygActionHandler.handleReturn(in: etv) }
                     if handled {
@@ -461,6 +541,7 @@ struct MarkdownEditor: UIViewRepresentable {
                             ta[.paragraphStyle] = WysiwygActionHandler.bodyParagraphStyle(preservingAlignment: existingAlign)
                             ta[.underlineStyle] = nil
                             ta[.strikethroughStyle] = nil
+                            ta[.link] = nil
                             tv.typingAttributes = ta
                             setTypingModesFromAttributes(ta, in: tv)
                         }
@@ -472,12 +553,15 @@ struct MarkdownEditor: UIViewRepresentable {
                 if range.length == 0 {
                     let hasUnderline = (tv.typingAttributes[.underlineStyle] as? Int) == NSUnderlineStyle.single.rawValue
                     let hasStrike = (tv.typingAttributes[.strikethroughStyle] as? Int) == NSUnderlineStyle.single.rawValue
-                    if hasUnderline || hasStrike {
+                    let hasLink = tv.typingAttributes[.link] != nil
+                    if hasUnderline || hasStrike || hasLink {
                         Self.withUndoGroup(in: tv) {
                             tv.insertText("\n")
                             var ta = tv.typingAttributes
                             ta[.underlineStyle] = nil
                             ta[.strikethroughStyle] = nil
+                            ta[.link] = nil
+                            ta[.foregroundColor] = EditorTheme.textColor
                             tv.typingAttributes = ta
                             setTypingModesFromAttributes(ta, in: tv)
                         }
@@ -488,9 +572,14 @@ struct MarkdownEditor: UIViewRepresentable {
             }
             if string == "\t" {
                 if let etv = tv as? EditorTextView {
-                    Self.withUndoGroup(in: tv) { WysiwygActionHandler.apply(.indent, to: etv, coordinator: self) }
-                    serializeAfterAttributeChange(in: tv)
-                    return false
+                    let ns = tv.textStorage.string as NSString
+                    let lrs = WysiwygActionHandler.lineRangesCoveredBySelection(ns, range)
+                    let shouldIntercept = lrs.count > 1 || ListEditingLogic.isListLine(etv.currentLineString())
+                    if shouldIntercept {
+                        Self.withUndoGroup(in: tv) { WysiwygActionHandler.apply(.indent, to: etv, coordinator: self) }
+                        serializeAfterAttributeChange(in: tv)
+                        return false
+                    }
                 }
             }
             
@@ -508,16 +597,21 @@ struct MarkdownEditor: UIViewRepresentable {
                     } else {
                         matchedAction = nil
                     }
-                    if let action = matchedAction,
-                       let start = tv.position(from: tv.beginningOfDocument, offset: lineR.location),
-                       let end = tv.position(from: tv.beginningOfDocument, offset: range.location),
-                       let textRange = tv.textRange(from: start, to: end) {
-                        Self.withUndoGroup(in: tv) {
-                            tv.replace(textRange, withText: "")
-                            WysiwygActionHandler.apply(action, to: etv, coordinator: self)
+                    if let action = matchedAction {
+                        // Preserve any leading indent before the typed "-" / "1." trigger.
+                        let lead = WordListLineKind.leadingPrefix(textBeforeCursor)
+                        let markerStartOffset = lineR.location + (lead as NSString).length
+                        if markerStartOffset < range.location,
+                           let start = tv.position(from: tv.beginningOfDocument, offset: markerStartOffset),
+                           let end = tv.position(from: tv.beginningOfDocument, offset: range.location),
+                           let textRange = tv.textRange(from: start, to: end) {
+                            Self.withUndoGroup(in: tv) {
+                                tv.replace(textRange, withText: "")
+                                WysiwygActionHandler.apply(action, to: etv, coordinator: self)
+                            }
+                            serializeAfterAttributeChange(in: tv)
+                            return false
                         }
-                        serializeAfterAttributeChange(in: tv)
-                        return false
                     }
                 }
             }
@@ -532,9 +626,6 @@ struct MarkdownEditor: UIViewRepresentable {
                 if let pfx = WysiwygActionHandler.listMarkerPrefixUTF16Length(line), pfx > 0 {
                     let lineStart = lineR.location
                     let contentStart = lineStart + pfx
-                    // Backspace deletes the character *before* the caret, i.e. the marker's trailing space
-                    // when the caret sits at the start of the item text. Comparing range.location with
-                    // contentStart (as before) never matched that, and instead hijacked forward-delete.
                     if NSMaxRange(range) == contentStart {
                         let markerRange = NSRange(location: lineStart, length: pfx)
                         Self.withUndoGroup(in: tv) {
@@ -547,10 +638,13 @@ struct MarkdownEditor: UIViewRepresentable {
                 }
             }
 
-            if string.contains("\n"), let etv = tv as? EditorTextView {
+            if string.contains("\n") || string.contains("\r"), let etv = tv as? EditorTextView {
+                let normalized = string
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                    .replacingOccurrences(of: "\r", with: "\n")
                 let lineR = etv.currentLineRange()
                 let full = tv.attributedText.string as NSString
-                if lineR.location < full.length {
+                if normalized.contains("\n"), lineR.location < full.length {
                     let raw = full.substring(with: lineR)
                     let hadTrailingNewline = raw.hasSuffix("\n")
                     let line = hadTrailingNewline ? String(raw.dropLast()) : raw
@@ -583,14 +677,24 @@ struct MarkdownEditor: UIViewRepresentable {
                             nextDecimal += 1
                             return m
                         }
-                        let parts = string.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                        let parts = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
                         if parts.count > 1 {
-                            var rebuilt = parts[0]
+                            let existingPrefixLen = ListEditingLogic.listMarkerPrefixUTF16Length(line) ?? 0
+                            let caretAtMarkerEnd = (range.location == lineR.location + existingPrefixLen)
+                            var firstPart = parts[0]
+                            if caretAtMarkerEnd && ListEditingLogic.isListLine(firstPart) {
+                                firstPart = ListEditingLogic.removingListMarker(from: firstPart)
+                            }
+                            var rebuilt = firstPart
                             for i in 1..<parts.count {
-                                if i == parts.count - 1, parts[i].isEmpty {
+                                let part = parts[i]
+                                if i == parts.count - 1, part.isEmpty {
                                     rebuilt += "\n"
+                                } else if ListEditingLogic.isListLine(part) {
+                                    // Preserve incoming list markers instead of doubling them.
+                                    rebuilt += "\n\(part)"
                                 } else {
-                                    rebuilt += "\n\(lead)\(markerForNewLine())\(parts[i])"
+                                    rebuilt += "\n\(lead)\(markerForNewLine())\(part)"
                                 }
                             }
                             var pasteAttrs = tv.typingAttributes
@@ -599,6 +703,7 @@ struct MarkdownEditor: UIViewRepresentable {
                             pasteAttrs[.attachment] = nil
                             pasteAttrs[.inkSlateNotePhoto] = nil
                             pasteAttrs[.link] = nil
+                            pasteAttrs[.backgroundColor] = nil
                             let styled = NSAttributedString(string: rebuilt, attributes: pasteAttrs)
                             Self.withUndoGroup(in: tv) {
                                 WysiwygActionHandler.replaceRegisteringUndo(in: tv, range: range, with: styled)
@@ -609,6 +714,23 @@ struct MarkdownEditor: UIViewRepresentable {
                             return false
                         }
                     }
+                }
+                if normalized != string {
+                    var pasteAttrs = tv.typingAttributes
+                    if pasteAttrs[.font] == nil { pasteAttrs[.font] = EditorTheme.baseFont }
+                    if pasteAttrs[.foregroundColor] == nil { pasteAttrs[.foregroundColor] = EditorTheme.textColor }
+                    pasteAttrs[.attachment] = nil
+                    pasteAttrs[.inkSlateNotePhoto] = nil
+                    pasteAttrs[.link] = nil
+                    pasteAttrs[.backgroundColor] = nil
+                    let styled = NSAttributedString(string: normalized, attributes: pasteAttrs)
+                    Self.withUndoGroup(in: tv) {
+                        WysiwygActionHandler.replaceRegisteringUndo(in: tv, range: range, with: styled)
+                    }
+                    let endLoc = min(range.location + styled.length, tv.textStorage.length)
+                    tv.selectedRange = NSRange(location: endLoc, length: 0)
+                    serializeAfterAttributeChange(in: tv)
+                    return false
                 }
             }
             return true
@@ -632,12 +754,17 @@ struct MarkdownEditor: UIViewRepresentable {
 
             if textView.isEditable {
                 let loc = textItem.range.location
-                if loc != NSNotFound {
-                    textView.selectedRange = NSRange(location: loc, length: 0)
+                return UIAction { [weak self, weak textView] _ in
+                    guard let self, let textView else { return }
+                    if loc != NSNotFound, loc <= textView.textStorage.length {
+                        textView.selectedRange = NSRange(location: loc, length: 0)
+                    }
+                    NotificationCenter.default.post(
+                        name: .editorActiveStylesDidChange,
+                        object: self,
+                        userInfo: ["styles": self.currentActiveStyles(in: textView)]
+                    )
                 }
-                NotificationCenter.default.post(name: .editorActiveStylesDidChange, object: self,
-                                                userInfo: ["styles": currentActiveStyles(in: textView)])
-                return UIAction { _ in }
             }
 
             return defaultAction
@@ -669,16 +796,65 @@ struct MarkdownEditor: UIViewRepresentable {
 
         // MARK: Paste sanitization
         func textPasteConfigurationSupporting(_ textPasteConfigurationSupporting: UITextPasteConfigurationSupporting, transform item: UITextPasteItem) {
-            if item.itemProvider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-                item.setDefaultResult()
-            } else if item.itemProvider.hasItemConformingToTypeIdentifier(UTType.text.identifier) {
-                item.itemProvider.loadItem(forTypeIdentifier: UTType.text.identifier, options: nil) { obj, _ in
+            let provider = item.itemProvider
+            if provider.canLoadObject(ofClass: NSString.self) {
+                _ = provider.loadObject(ofClass: NSString.self) { obj, _ in
                     DispatchQueue.main.async {
-                        if let s = obj as? String { item.setResult(string: s) } else { item.setDefaultResult() }
+                        if let raw = obj as? String {
+                            let normalized = raw
+                                .replacingOccurrences(of: "\r\n", with: "\n")
+                                .replacingOccurrences(of: "\r", with: "\n")
+                            item.setResult(string: normalized)
+                        } else {
+                            item.setNoResult()
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { obj, _ in
+                    DispatchQueue.main.async {
+                        if let raw = obj as? String {
+                            let normalized = raw
+                                .replacingOccurrences(of: "\r\n", with: "\n")
+                                .replacingOccurrences(of: "\r", with: "\n")
+                            item.setResult(string: normalized)
+                        } else if let data = obj as? Data, let raw = String(data: data, encoding: .utf8) {
+                            let normalized = raw
+                                .replacingOccurrences(of: "\r\n", with: "\n")
+                                .replacingOccurrences(of: "\r", with: "\n")
+                            item.setResult(string: normalized)
+                        } else {
+                            item.setNoResult()
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.text.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.text.identifier, options: nil) { obj, _ in
+                    DispatchQueue.main.async {
+                        if let raw = obj as? String {
+                            let normalized = raw
+                                .replacingOccurrences(of: "\r\n", with: "\n")
+                                .replacingOccurrences(of: "\r", with: "\n")
+                            item.setResult(string: normalized)
+                        } else {
+                            item.setNoResult()
+                        }
+                    }
+                }
+            } else if provider.canLoadObject(ofClass: UIImage.self), canUseNotePhotos {
+                // Route pasted images through the CloudKit note-photo pipeline instead of letting raw UIImage
+                // attachments sneak into the archived attributed string.
+                _ = provider.loadObject(ofClass: UIImage.self) { [weak self] obj, _ in
+                    DispatchQueue.main.async {
+                        item.setNoResult()
+                        guard let self, let image = obj as? UIImage else { return }
+                        Task { @MainActor [weak self] in
+                            await self?.uploadAndInsertPhoto(image)
+                        }
                     }
                 }
             } else {
-                item.setDefaultResult()
+                item.setNoResult()
             }
         }
 
@@ -761,56 +937,11 @@ struct MarkdownEditor: UIViewRepresentable {
         }
         
         private func maybeRenumberDecimalNumberedLists(in tv: UITextView) {
-            guard tv.undoManager?.isUndoing != true, tv.undoManager?.isRedoing != true else { return }
+            guard tv.markedTextRange == nil,
+                  tv.undoManager?.isUndoing != true,
+                  tv.undoManager?.isRedoing != true else { return }
 
-            let s = tv.textStorage.string
-            guard s.range(of: #"(?m)^\s*\d+\. "#, options: .regularExpression) != nil else { return }
-
-            let lines = (s as NSString).components(separatedBy: "\n")
-            var nextByIndent: [String: Int] = [:]
-            var inBlockByIndent: Set<String> = []
-
-            func indentPrefix(_ line: String) -> String { String(line.prefix(while: { $0 == " " })) }
-
-            var changes: [(range: NSRange, newMarker: String)] = []
-            var currentPos = 0
-
-            for line in lines {
-                let lineLength = (line as NSString).length
-
-                if line.trimmingCharacters(in: .whitespaces).isEmpty {
-                    inBlockByIndent.removeAll()
-                } else {
-                    let ind = indentPrefix(line)
-                    inBlockByIndent = inBlockByIndent.filter { $0.count <= ind.count }
-                    let nsLine = line as NSString
-                    let markerRange = nsLine.range(of: #"^\s*\d+\. "#, options: .regularExpression)
-
-                    if markerRange.location != NSNotFound {
-                        if !inBlockByIndent.contains(ind) {
-                            inBlockByIndent.insert(ind)
-                            nextByIndent[ind] = 1
-                        }
-
-                        let n = nextByIndent[ind] ?? 1
-                        let correctMarker = ind + "\(n). "
-                        let existingMarker = nsLine.substring(with: markerRange)
-
-                        if correctMarker != existingMarker {
-                            let absoluteMarkerRange = NSRange(
-                                location: currentPos + markerRange.location,
-                                length: markerRange.length
-                            )
-                            changes.append((absoluteMarkerRange, correctMarker))
-                        }
-                        nextByIndent[ind] = n + 1
-                    } else {
-                        inBlockByIndent.remove(ind)
-                    }
-                }
-                currentPos += lineLength + 1
-            }
-
+            let changes = ListEditingLogic.decimalRenumberChanges(in: tv.textStorage.string)
             guard !changes.isEmpty else { return }
 
             let sel = tv.selectedRange
@@ -818,39 +949,47 @@ struct MarkdownEditor: UIViewRepresentable {
             isProgrammaticChange = true
             defer { isProgrammaticChange = false }
 
-            Self.withUndoGroup(in: tv) {
-                tv.textStorage.beginEditing()
-                for change in changes.reversed() where NSMaxRange(change.range) <= tv.textStorage.length {
-                    WysiwygActionHandler.replaceRegisteringUndo(in: tv, range: change.range, with: change.newMarker)
+            // Avoid creating an extra standalone undo step for automatic list renumbering.
+            let um = tv.undoManager
+            let hadUndoEnabled = um?.isUndoRegistrationEnabled ?? false
+            if hadUndoEnabled { um?.disableUndoRegistration() }
+            tv.textStorage.beginEditing()
+            for change in changes.reversed() where NSMaxRange(change.range) <= tv.textStorage.length {
+                tv.textStorage.replaceCharacters(in: change.range, with: change.newMarker)
+            }
+            tv.textStorage.endEditing()
+            if hadUndoEnabled { um?.enableUndoRegistration() }
+
+            func adjusted(_ position: Int) -> Int {
+                var shift = 0
+                for change in changes {
+                    let newLen = (change.newMarker as NSString).length
+                    if NSMaxRange(change.range) <= position {
+                        shift += newLen - change.range.length
+                    } else if change.range.location < position {
+                        return change.range.location + shift + newLen
+                    } else {
+                        break
+                    }
                 }
-                tv.textStorage.endEditing()
+                return position + shift
             }
 
-            var caretLoc = sel.location
-            for change in changes.reversed() {
-                let r = change.range
-                let newLen = (change.newMarker as NSString).length
-                let delta = newLen - r.length
-                if r.location + r.length <= caretLoc {
-                    caretLoc += delta
-                } else if r.location < caretLoc {
-                    caretLoc = r.location + newLen
-                }
-            }
             let maxLen = tv.attributedText.length
-            caretLoc = max(0, min(caretLoc, maxLen))
-            tv.selectedRange = NSRange(location: caretLoc, length: 0)
+            let newStart = max(0, min(adjusted(sel.location), maxLen))
+            let newEnd = max(newStart, min(adjusted(NSMaxRange(sel)), maxLen))
+            tv.selectedRange = NSRange(location: newStart, length: newEnd - newStart)
 
             saveWorkItem?.cancel()
             serializeToken &+= 1
+            updateGeneration &+= 1
             let serialized = serializeContent(from: tv.attributedText)
             hasUnpublishedTyping = false
             lastPublishedSerialized = serialized
             parent.text = serialized
-            parent.selectedRange = tv.selectedRange
         }
         
-        func topViewController() -> UIViewController? { currentTopVC() }
+        func topViewController() -> UIViewController? { currentTopVC(from: textView) }
 
         // MARK: Link prompt
 
@@ -902,9 +1041,17 @@ struct MarkdownEditor: UIViewRepresentable {
                         textView.selectedRange = sel
                     }
                 }
+                // Clear .link from typingAttributes so subsequent typing doesn't extend the link.
+                var ta = textView.typingAttributes
+                ta.removeValue(forKey: .link)
+                ta.removeValue(forKey: .underlineStyle)
+                ta[.foregroundColor] = EditorTheme.textColor
+                textView.typingAttributes = ta
+                strongSelf.typingModes.remove(.underline)
+                textView.scrollRangeToVisible(textView.selectedRange)
                 strongSelf.serializeAfterAttributeChange(in: textView)
             })
-            guard let topVC = currentTopVC() else {
+            guard let topVC = currentTopVC(from: textView) else {
                 return
             }
             topVC.present(alert, animated: true)
@@ -916,12 +1063,12 @@ struct MarkdownEditor: UIViewRepresentable {
         fileprivate func serializeAfterAttributeChange(in tv: UITextView) {
             saveWorkItem?.cancel()
             serializeToken &+= 1
+            updateGeneration &+= 1
             let serialized = serializeContent(from: tv.attributedText)
             hasPendingUserEdit = true
             hasUnpublishedTyping = false
             lastPublishedSerialized = serialized
             parent.text = serialized
-            parent.selectedRange = tv.selectedRange
             NotificationCenter.default.post(
                 name: .editorActiveStylesDidChange,
                 object: self,
@@ -995,7 +1142,7 @@ struct MarkdownEditor: UIViewRepresentable {
         }
 
         func presentNotePhotoPicker() {
-            guard canUseNotePhotos, let top = currentTopVC() else { return }
+            guard canUseNotePhotos, let top = currentTopVC(from: textView) else { return }
             var cfg = PHPickerConfiguration()
             cfg.filter = .images
             cfg.selectionLimit = 1
@@ -1011,10 +1158,15 @@ struct MarkdownEditor: UIViewRepresentable {
             guard tv.textStorage.length > 0 else { return nil }
             let layout = tv.layoutManager
             let container = tv.textContainer
+            let glyphCount = layout.numberOfGlyphs
+            guard glyphCount > 0 else { return nil }
             var loc = point
             loc.x -= tv.textContainerInset.left
             loc.y -= tv.textContainerInset.top
             let glyphIndex = layout.glyphIndex(for: loc, in: container, fractionOfDistanceThroughGlyph: nil)
+            guard glyphIndex < glyphCount else { return nil }
+            let boundingRect = layout.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: container)
+            guard boundingRect.insetBy(dx: -4, dy: -4).contains(loc) else { return nil }
             let charIndex = layout.characterIndexForGlyph(at: glyphIndex)
             guard charIndex < tv.textStorage.length else { return nil }
             var eff = NSRange()
@@ -1046,7 +1198,17 @@ struct MarkdownEditor: UIViewRepresentable {
                 onPick: { [weak self, weak tv] width in
                     guard let self, let tv else { return }
                     Self.withUndoGroup(in: tv) {
-                        NotePhotoAttachment.updateWidth(in: tv.textStorage, range: range, width: width)
+                        NotePhotoAttachment.updateWidth(
+                            in: tv.textStorage,
+                            range: range,
+                            width: width,
+                            textView: tv,
+                            undoManager: tv.undoManager,
+                            onUndoApplied: { [weak self, weak tv] in
+                                guard let self, let tv else { return }
+                                self.serializeAfterAttributeChange(in: tv)
+                            }
+                        )
                     }
                     self.serializeAfterAttributeChange(in: tv)
                 },
@@ -1063,13 +1225,14 @@ struct MarkdownEditor: UIViewRepresentable {
                 sheet.prefersGrabberVisible = true
                 sheet.preferredCornerRadius = DesignSystem.CornerRadius.xxl
             }
-            currentTopVC()?.present(hosting, animated: true)
+            currentTopVC(from: tv)?.present(hosting, animated: true)
         }
 
         @MainActor
         fileprivate func uploadAndInsertPhoto(_ image: UIImage) async {
             guard let tv = textView, let noteID = parent.noteCloudKitID else { return }
             guard !parent.notePhotosDisabled else { return }
+            weak var weakTV = tv
 
             let attachmentID = UUID()
             let recordName = "NotePhoto-\(attachmentID.uuidString)"
@@ -1083,12 +1246,18 @@ struct MarkdownEditor: UIViewRepresentable {
                 )
                 return
             }
-            let uploadImage = prepared.image
-            NotePhotoCloudHydrator.storeInMemoryCache(uploadImage, recordName: recordName)
 
-            let column = NotePhotoAttachment.textColumnWidth(for: tv)
+            // If the note/editor was dismissed while preparing, discard the local copy and do not upload an orphan.
+            guard let liveTV = weakTV, liveTV.window != nil, self.textView === liveTV else {
+                NotePhotoDiskCache.remove(recordName: recordName)
+                return
+            }
+
+            NotePhotoCloudHydrator.storeInMemoryCache(prepared.displayImage, recordName: recordName)
+
+            let column = NotePhotoAttachment.textColumnWidth(for: liveTV)
             let width = NotePhotoAttachment.preferredLayoutWidth(storedPoints: nil, columnWidth: column)
-            insertPhotoAttachment(image: uploadImage, recordName: recordName, width: width, in: tv)
+            insertPhotoAttachment(displayImage: prepared.displayImage, recordName: recordName, width: width, in: liveTV)
 
             do {
                 _ = try await CloudKitAssetService.shared.uploadNotePhoto(
@@ -1106,10 +1275,10 @@ struct MarkdownEditor: UIViewRepresentable {
             }
         }
 
-        private func insertPhotoAttachment(image: UIImage, recordName: String, width: CGFloat, in tv: UITextView) {
+        private func insertPhotoAttachment(displayImage: UIImage, recordName: String, width: CGFloat, in tv: UITextView) {
             let attachment = NSTextAttachment()
-            attachment.image = NotePhotoAttachment.displayImageForInlineEditor(image)
-            let sz = NotePhotoAttachment.displaySize(for: image, width: width)
+            attachment.image = displayImage
+            let sz = NotePhotoAttachment.displaySize(for: displayImage, width: width)
             attachment.bounds = CGRect(origin: .zero, size: sz)
             let insert = NSMutableAttributedString(attachment: attachment)
             let dict: [AnyHashable: Any] = [
@@ -1135,7 +1304,13 @@ struct MarkdownEditor: UIViewRepresentable {
             Self.withUndoGroup(in: tv) {
                 WysiwygActionHandler.replaceRegisteringUndo(in: tv, range: replaceRange, with: insert)
             }
-            tv.selectedRange = NSRange(location: min(replaceRange.location + insert.length, tv.textStorage.length), length: 0)
+            let newSel = NSRange(location: min(replaceRange.location + insert.length, tv.textStorage.length), length: 0)
+            tv.selectedRange = newSel
+            tv.scrollRangeToVisible(newSel)
+            DispatchQueue.main.async { [weak tv] in
+                guard let tv else { return }
+                tv.scrollRangeToVisible(tv.selectedRange)
+            }
             refreshKnownPhotoRecordNames(from: tv.attributedText)
             serializeAfterAttributeChange(in: tv)
             parent.onPhotoIndexChanged?(NotePhotoRefCollector.jsonIndex(for: tv.attributedText))
@@ -1261,16 +1436,41 @@ struct MarkdownEditor: UIViewRepresentable {
         func toolbarHeadingLevel() -> Int? {
             guard let tv = textView else { return nil }
             let len = tv.attributedText.length
-            guard len > 0 else { return nil }
-            let caret = min(tv.selectedRange.location, len - 1)
-            let attrs = tv.attributedText.attributes(at: max(0, caret), effectiveRange: nil)
-            guard let font = attrs[.font] as? UIFont else { return nil }
+            let sel = tv.selectedRange
+            let font: UIFont?
+            if len == 0 {
+                font = tv.typingAttributes[.font] as? UIFont
+            } else if sel.length > 0 {
+                let idx = max(0, min(sel.location, len - 1))
+                font = tv.attributedText.attribute(.font, at: idx, effectiveRange: nil) as? UIFont
+            } else {
+                let currentLine = (tv as? EditorTextView)?.currentLineString() ?? ""
+                let lineContent = currentLine.trimmingCharacters(in: .newlines)
+                if lineContent.isEmpty || sel.location >= len {
+                    font = tv.typingAttributes[.font] as? UIFont
+                } else if let taFont = tv.typingAttributes[.font] as? UIFont {
+                    font = taFont
+                } else {
+                    let idx = max(0, min(sel.location, len - 1))
+                    font = tv.attributedText.attribute(.font, at: idx, effectiveRange: nil) as? UIFont
+                }
+            }
+            guard let font else { return nil }
             let base = EditorTheme.baseFont.pointSize
             let pt = font.pointSize
-            if pt >= base * 1.45 { return 1 }
-            if pt >= base * 1.28 { return 2 }
-            if pt >= base * 1.12 { return 3 }
+            if pt >= base * 1.42 { return 1 }
+            if pt >= base * 1.22 { return 2 }
+            if pt >= base * 1.07 { return 3 }
             return nil
+        }
+
+        func syncToolbarActiveStyles() {
+            guard let tv = textView else { return }
+            NotificationCenter.default.post(
+                name: .editorActiveStylesDidChange,
+                object: self,
+                userInfo: ["styles": currentActiveStyles(in: tv)]
+            )
         }
     }
 }
@@ -1372,11 +1572,11 @@ final class EditorTextView: UITextView {
     }
 
     // MARK: - Hardware keyboard shortcuts (Word-style)
-    override var keyCommands: [UIKeyCommand]? {
-        guard isEditable else { return super.keyCommands }
+    private lazy var cachedBaseKeyCommands: [UIKeyCommand] = {
         func cmd(_ input: String, _ flags: UIKeyModifierFlags, _ action: Selector, _ title: String) -> UIKeyCommand {
             let c = UIKeyCommand(input: input, modifierFlags: flags, action: action)
             c.discoverabilityTitle = title
+            c.wantsPriorityOverSystemBehavior = true
             return c
         }
         return [
@@ -1384,16 +1584,39 @@ final class EditorTextView: UITextView {
             cmd("i", .command, #selector(cmdItalic), "Italic"),
             cmd("u", .command, #selector(cmdUnderline), "Underline"),
             cmd("k", .command, #selector(cmdLink), "Add Link"),
-
             cmd("8", [.command, .shift], #selector(cmdBulletList), "Bullet List"),
             cmd("7", [.command, .shift], #selector(cmdNumberedList), "Numbered List"),
-
-            cmd("\t", [], #selector(cmdIndent), "Indent"),
-            cmd("\t", .shift, #selector(cmdOutdent), "Outdent"),
-
             cmd("z", .command, #selector(undo(_:)), "Undo"),
-            cmd("Z", [.command, .shift], #selector(redo(_:)), "Redo")
+            cmd("z", [.command, .shift], #selector(redo(_:)), "Redo")
         ]
+    }()
+
+    private lazy var cachedListTabKeyCommands: [UIKeyCommand] = {
+        func cmd(_ input: String, _ flags: UIKeyModifierFlags, _ action: Selector, _ title: String) -> UIKeyCommand {
+            let c = UIKeyCommand(input: input, modifierFlags: flags, action: action)
+            c.discoverabilityTitle = title
+            c.wantsPriorityOverSystemBehavior = true
+            return c
+        }
+        return [
+            cmd("\t", [], #selector(cmdIndent), "Indent"),
+            cmd("\t", .shift, #selector(cmdOutdent), "Outdent")
+        ]
+    }()
+
+    private var shouldInterceptTabKeyCommands: Bool {
+        let ns = textStorage.string as NSString
+        let lrs = WysiwygActionHandler.lineRangesCoveredBySelection(ns, selectedRange)
+        if lrs.count > 1 { return true }
+        return ListEditingLogic.isListLine(currentLineString())
+    }
+
+    override var keyCommands: [UIKeyCommand]? {
+        guard isEditable else { return super.keyCommands }
+        if shouldInterceptTabKeyCommands {
+            return cachedBaseKeyCommands + cachedListTabKeyCommands
+        }
+        return cachedBaseKeyCommands
     }
 
     @objc private func cmdBold() { owningCoordinator?.handleMarkdownAction(.bold) }
@@ -1435,7 +1658,7 @@ final class EditorTextView: UITextView {
             strongSelf.textStorage.endEditing()
             strongSelf.owningCoordinator?.serializeAfterAttributeChange(in: strongSelf)
         })
-        currentTopVC()?.present(alert, animated: true)
+        currentTopVC(from: self)?.present(alert, animated: true)
     }
 
     @objc func removeLink() {
@@ -1536,12 +1759,28 @@ class WysiwygActionHandler {
             guard r.location < maxLen else { continue }
             let safeLen = min(r.length, maxLen - r.location)
             guard safeLen > 0 else { continue }
-            storage.setAttributes(attrs, range: NSRange(location: r.location, length: safeLen))
+            let safeRange = NSRange(location: r.location, length: safeLen)
+            // Preserve live hydrated photo attachments and their bounds/metadata so formatting undo
+            // never reverts a hydrated photo back to an unhydrated placeholder.
+            var livePhotos: [(range: NSRange, attachment: Any?, photoMeta: Any)] = []
+            storage.enumerateAttribute(.inkSlateNotePhoto, in: safeRange, options: []) { value, pr, _ in
+                guard let value, pr.length > 0 else { return }
+                let liveAtt = storage.attribute(.attachment, at: pr.location, effectiveRange: nil)
+                livePhotos.append((pr, liveAtt, value))
+            }
+            storage.setAttributes(attrs, range: safeRange)
+            for live in livePhotos {
+                storage.addAttribute(.inkSlateNotePhoto, value: live.photoMeta, range: live.range)
+                if let att = live.attachment {
+                    storage.addAttribute(.attachment, value: att, range: live.range)
+                }
+            }
         }
         storage.endEditing()
-        if selection.location <= storage.length {
-            textView.selectedRange = selection
-        }
+        let len = storage.length
+        let loc = min(max(0, selection.location), len)
+        let clampedLen = min(max(0, selection.length), len - loc)
+        textView.selectedRange = NSRange(location: loc, length: clampedLen)
     }
     
     static func registerAttributeUndo(in tv: UITextView, range: NSRange) {
@@ -1608,93 +1847,51 @@ class WysiwygActionHandler {
     }
 
     static func handleReturn(in textView: EditorTextView) -> Bool {
+        let caret = textView.selectedRange
+        guard caret.length == 0 else { return false }
         let lineR = textView.currentLineRange()
         let ns = textView.attributedText.string as NSString
-        let allText = String(ns)
+        guard caret.location <= ns.length else { return false }
         let line = ns.substring(with: lineR)
-        let lead = WordListLineKind.leadingPrefix(line)
-        let L = WordListLineKind.listLevel(leading: lead)
-        let cAfter = String(line.dropFirst(lead.count))
-        // Caret at the line start or inside the list marker: let the normal newline happen. Inserting
-        // "\n" + a fresh marker there produced a doubled marker ("• • item") on the pushed-down line.
-        let caret = textView.selectedRange
-        if caret.length == 0,
-           let markerMatch = (line as NSString).range(
-               of: #"^\s*([•◦▪] |\d+\. |\d+\) |[a-z]\) )"#, options: .regularExpression
-           ) as NSRange?,
-           markerMatch.location != NSNotFound,
-           caret.location - lineR.location < NSMaxRange(markerMatch) {
+        let lineIndex = ns.substring(to: min(lineR.location, ns.length)).filter { $0 == "\n" }.count
+        let docLines = ns.components(separatedBy: "\n")
+
+        let outcome = ListEditingLogic.returnOutcome(
+            line: line,
+            caretInLine: caret.location - lineR.location,
+            lineIndex: lineIndex,
+            docLines: docLines
+        )
+        let contentLength = line.hasSuffix("\n") ? lineR.length - 1 : lineR.length
+        switch outcome {
+        case .defaultBehavior:
             return false
-        }
-        let lineIndex = (allText as NSString).substring(to: min(lineR.location, (allText as NSString).length))
-            .filter { $0 == "\n" }.count
-        let docLines = (allText as NSString).components(separatedBy: "\n")
-        func clearEmptyListLine() {
-            // Remove only the list marker; keep the line break so the (now plain) empty line stays
-            // and following paragraphs don't move up.
-            let contentLength = line.hasSuffix("\n") ? lineR.length - 1 : lineR.length
+        case .insert(let text):
+            textView.insertText(text)
+            return true
+        case .clearMarker:
+            // Remove only the list marker; keep the line break so following paragraphs don't move up.
             replaceRegisteringUndo(in: textView, range: NSRange(location: lineR.location, length: contentLength), with: "")
             textView.selectedRange = NSRange(location: lineR.location, length: 0)
-        }
-        if (line as NSString).range(of: "^\\s*[•◦▪] ", options: .regularExpression).location != NSNotFound,
-           let match = try? NSRegularExpression(pattern: #"^[•◦▪] "#).firstMatch(in: cAfter, options: [], range: NSRange(location: 0, length: (cAfter as NSString).length)) {
-            let afterB = (cAfter as NSString).substring(from: match.range.length).trimmingCharacters(in: .whitespacesAndNewlines)
-            if afterB.isEmpty { clearEmptyListLine(); return true }
-            let mark = WordListLineKind.bulletMark(forLevel: L)
-            textView.insertText("\n\(lead)\(mark)"); return true
-        }
-        if (line as NSString).range(of: "^\\s*\\d+\\) ", options: .regularExpression).location != NSNotFound,
-           let re = try? NSRegularExpression(pattern: #"^(\d+)\)\s"#),
-           let m = re.firstMatch(in: cAfter, options: [], range: NSRange(location: 0, length: (cAfter as NSString).length)),
-           let dRange = Range(m.range(at: 1), in: cAfter),
-           let d = Int(String(cAfter[dRange])) {
-            let after = (cAfter as NSString).substring(from: m.range.length).trimmingCharacters(in: .whitespacesAndNewlines)
-            if after.isEmpty { clearEmptyListLine(); return true }
-            textView.insertText("\n\(lead)\(d + 1)) ")
+            return true
+        case .replaceLine(let outdented):
+            // Empty indented list item: outdent by one level instead of clearing the whole list.
+            var attrs = textView.typingAttributes
+            if attrs[.font] == nil { attrs[.font] = EditorTheme.baseFont }
+            if attrs[.foregroundColor] == nil { attrs[.foregroundColor] = EditorTheme.textColor }
+            attrs[.attachment] = nil
+            attrs[.inkSlateNotePhoto] = nil
+            attrs[.link] = nil
+            let styled = NSAttributedString(string: outdented, attributes: attrs)
+            replaceRegisteringUndo(
+                in: textView,
+                range: NSRange(location: lineR.location, length: contentLength),
+                with: styled
+            )
+            let newLoc = min(lineR.location + styled.length, textView.textStorage.length)
+            textView.selectedRange = NSRange(location: newLoc, length: 0)
             return true
         }
-        if (line as NSString).range(of: "^\\s*[a-z]\\) ", options: .regularExpression).location != NSNotFound,
-           let re = try? NSRegularExpression(pattern: #"^([a-z])\)\s"#),
-           let m = re.firstMatch(in: cAfter, options: [], range: NSRange(location: 0, length: (cAfter as NSString).length)),
-           let chRange = Range(m.range(at: 1), in: cAfter) {
-            let ch = cAfter[chRange].first ?? "a"
-            let after = (cAfter as NSString).substring(from: m.range.length).trimmingCharacters(in: .whitespacesAndNewlines)
-            if after.isEmpty { clearEmptyListLine(); return true }
-            if L == 0 {
-                let n = WordListLineKind.nextTopLevelDecimal(before: lineIndex, lines: docLines)
-                textView.insertText("\n\(n). ")
-                return true
-            }
-            let nch: Character
-            if ch < "z" {
-                nch = Character(UnicodeScalar(UInt32(ch.asciiValue! + 1))!)
-            } else {
-                nch = "a"
-            }
-            textView.insertText("\n\(lead)\(String(nch))" + ") ")
-            return true
-        }
-        if (line as NSString).range(of: "^\\s*\\d+\\. ", options: .regularExpression).location != NSNotFound,
-           let re = try? NSRegularExpression(pattern: #"^(\d+)\.\s"#),
-           let m = re.firstMatch(in: cAfter, options: [], range: NSRange(location: 0, length: (cAfter as NSString).length)),
-           let dRange = Range(m.range(at: 1), in: cAfter) {
-            let dStr = String(cAfter[dRange])
-            let after = (cAfter as NSString).substring(from: m.range.length).trimmingCharacters(in: .whitespacesAndNewlines)
-            if L == 0, let n = Int(dStr) {
-                if after.isEmpty { clearEmptyListLine(); return true }
-                textView.insertText("\n\(lead)\(n + 1). ")
-                return true
-            }
-            if L > 0, after.isEmpty { clearEmptyListLine(); return true }
-            if L > 0, let n0 = Int(dStr) {
-                let u = (n0 - 1) % 26
-                let nextCode = 97 + (u + 1) % 26
-                let nextCh = Character(UnicodeScalar(nextCode)!)
-                textView.insertText("\n\(lead)\(nextCh)) ")
-                return true
-            }
-        }
-        return false
     }
     
     static func apply(_ action: MarkdownAction, to textView: UITextView, coordinator coord: MarkdownEditor.Coordinator) {
@@ -1858,25 +2055,12 @@ class WysiwygActionHandler {
     private static func indentOrOutdentLineString(
         _ line: String, outdent: Bool, allDocumentLines: [String], lineIndex: Int
     ) -> String {
-        if outdent {
-            let lead = line.prefix(while: { $0 == " " })
-            let remove = min(4, lead.count)
-            if remove == 0 {
-                let asNSString = line as NSString
-                let r = NSRange(line.startIndex..<line.endIndex, in: line)
-                let isBullet = asNSString.range(of: "^\\s*[•◦▪] ", options: .regularExpression, range: r).location != NSNotFound
-                let isNumber = asNSString.range(of: "^\\s*\\d+\\. ", options: .regularExpression, range: r).location != NSNotFound
-                    || asNSString.range(of: "^\\s*\\d+\\) ", options: .regularExpression, range: r).location != NSNotFound
-                    || asNSString.range(of: "^\\s*[a-z]\\) ", options: .regularExpression, range: r).location != NSNotFound
-                if isBullet { return removeListMarkerForToggle(line, bullet: true) }
-                if isNumber { return removeListMarkerForToggle(line, bullet: false) }
-                return line
-            }
-            let t = String(line.dropFirst(remove))
-            return WordListLineKind.relevelLineAfterOutdent(t, allLines: allDocumentLines, myIndex: lineIndex) ?? t
-        }
-        let t = String(repeating: " ", count: 4) + line
-        return WordListLineKind.relevelLineAfterIndent(t) ?? t
+        ListEditingLogic.indentOrOutdent(
+            line,
+            outdent: outdent,
+            allDocumentLines: allDocumentLines,
+            lineIndex: lineIndex
+        )
     }
     
     private static func setTextAlignmentForAllLinesCovered(
@@ -1920,7 +2104,7 @@ class WysiwygActionHandler {
         switch action {
         case .header1: return (round(base * 1.55), .bold)
         case .header2: return (round(base * 1.30), .semibold)
-        case .header3: return (round(base * 1.10), .semibold)
+        case .header3: return (round(base * 1.12), .semibold)
         default: return (base, .regular)
         }
     }
@@ -1966,16 +2150,25 @@ class WysiwygActionHandler {
 
         let nonEmptyLines = lrs.filter { $0.length > 0 && $0.location < storage.length }
 
-        // Empty document or trailing newline with no characters on the line: update typingAttributes only.
+        // Empty document or trailing newline with no characters on the line: toggle typingAttributes only.
         guard storage.length > 0, !nonEmptyLines.isEmpty else {
             var attrs = tv.typingAttributes
-            attrs[.font] = UIFont.systemFont(ofSize: spec.size, weight: spec.weight)
+            let existingFont = attrs[.font] as? UIFont
             let existingStyle = attrs[.paragraphStyle] as? NSParagraphStyle
-            let style = (existingStyle?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
-            style.lineSpacing = headerLineSpacing
-            style.paragraphSpacingBefore = headerParagraphBefore
-            style.paragraphSpacing = headerParagraphAfter
-            attrs[.paragraphStyle] = style
+            let alreadySameHeading = existingFont.map { abs($0.pointSize - spec.size) < 0.85 } == true
+                && (existingStyle?.paragraphSpacingBefore ?? 0) >= 2
+            if alreadySameHeading {
+                let align = existingStyle?.alignment ?? .natural
+                attrs[.font] = EditorTheme.baseFont
+                attrs[.paragraphStyle] = bodyParagraphStyle(preservingAlignment: align)
+            } else {
+                attrs[.font] = UIFont.systemFont(ofSize: spec.size, weight: spec.weight)
+                let style = (existingStyle?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                style.lineSpacing = headerLineSpacing
+                style.paragraphSpacingBefore = headerParagraphBefore
+                style.paragraphSpacing = headerParagraphAfter
+                attrs[.paragraphStyle] = style
+            }
             tv.typingAttributes = attrs
             return
         }
@@ -2041,73 +2234,64 @@ class WysiwygActionHandler {
                 tv.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
             }
         } else {
-            tv.selectedRange = NSRange(location: min(lrs[0].location, storage.length), length: 0)
+            // Preserve the caret position on single-line heading toggle instead of jumping to line start.
+            let clampedLoc = min(max(0, sel.location), storage.length)
+            tv.selectedRange = NSRange(location: clampedLoc, length: 0)
         }
     }
 
     // MARK: Lists (Word-style: same control swaps list type or toggles; never stack markers)
     
     static func listMarkerPrefixUTF16Length(_ line: String) -> Int? {
-        let n = line as NSString
-        let paren = n.range(of: "^\\s*\\d+\\) ", options: .regularExpression)
-        if paren.location != NSNotFound { return paren.length }
-        let letter = n.range(of: "^\\s*[a-z]\\) ", options: .regularExpression)
-        if letter.location != NSNotFound { return letter.length }
-        let numbered = n.range(of: "^\\s*\\d+\\. ", options: .regularExpression)
-        if numbered.location != NSNotFound { return numbered.length }
-        let bullet = n.range(of: "^\\s*[•◦▪] ", options: .regularExpression)
-        if bullet.location != NSNotFound { return bullet.length }
-        return nil
+        ListEditingLogic.listMarkerPrefixUTF16Length(line)
     }
     
     static func leadingSpacePrefix(_ line: String) -> String {
-        String(line.prefix(while: { $0 == " " }))
+        WordListLineKind.leadingPrefix(line)
     }
     
     static func removeListMarkerForToggle(_ line: String, bullet: Bool) -> String {
-        let n = line as NSString
-        if bullet {
-            for p in ["^\\s*• ", "^\\s*◦ ", "^\\s*▪ "] {
-                let r = n.range(of: p, options: .regularExpression)
-                if r.location != NSNotFound { return n.replacingCharacters(in: r, with: "") }
-            }
-            return line
-        } else {
-            for p in ["^\\s*\\d+\\. ", "^\\s*\\d+\\) ", "^\\s*[a-z]\\) "] {
-                let r = n.range(of: p, options: .regularExpression)
-                if r.location != NSNotFound { return n.replacingCharacters(in: r, with: "") }
-            }
-            return line
-        }
+        ListEditingLogic.removingListMarker(from: line, bullet: bullet)
     }
     
     static func addListMarkerToPlainLine(_ line: String, numbered: Bool) -> String {
         let indent = leadingSpacePrefix(line)
+        let level = WordListLineKind.listLevel(leading: indent)
         let indLen = indent.count
         let rest = indLen > 0 ? String(line.dropFirst(indLen)) : line
-        let marker = numbered ? "1. " : "• "
+        let marker: String
+        if numbered {
+            marker = level == 0 ? "1. " : (level == 1 ? "a) " : "1) ")
+        } else {
+            marker = WordListLineKind.bulletMark(forLevel: level)
+        }
         if rest.isEmpty { return indent + marker }
         return indent + marker + rest
     }
     
     static func convertNumberedLineToBulletLine(_ line: String) -> String {
         let indent = leadingSpacePrefix(line)
+        let level = WordListLineKind.listLevel(leading: indent)
         let indLen = indent.count
         let after = indLen > 0 ? String(line.dropFirst(indLen)) : line
         let a = after as NSString
         for p in ["^\\d+\\. ", "^\\d+\\) ", "^[a-z]\\) "] {
             let m = a.range(of: p, options: .regularExpression)
-            if m.location != NSNotFound { return indent + "• " + a.substring(from: m.location + m.length) }
+            if m.location != NSNotFound {
+                return indent + WordListLineKind.bulletMark(forLevel: level) + a.substring(from: m.location + m.length)
+            }
         }
         return line
     }
     
     static func convertBulletLineToNumberedLine(_ line: String) -> String {
         let indent = leadingSpacePrefix(line)
+        let level = WordListLineKind.listLevel(leading: indent)
         let indLen = indent.count
         let rest = indLen > 0 ? String(line.dropFirst(indLen)) : line
         if let b = rest.range(of: "^[•◦▪] ", options: .regularExpression) {
-            return indent + "1. " + String(rest[b.upperBound...])
+            let marker = level == 0 ? "1. " : (level == 1 ? "a) " : "1) ")
+            return indent + marker + String(rest[b.upperBound...])
         }
         return line
     }
@@ -2119,12 +2303,13 @@ class WysiwygActionHandler {
         pOld: Int,
         pNew: Int
     ) -> Int {
-        let oLen = (oldLine as NSString).length
-        let nLen = (newLine as NSString).length
-        if cursorInLine <= pOld {
-            return pNew
-        }
-        return cursorInLine + (nLen - oLen)
+        ListEditingLogic.newCursorInLineAfterListEdit(
+            oldLine: oldLine,
+            newLine: newLine,
+            cursorInLine: cursorInLine,
+            pOld: pOld,
+            pNew: pNew
+        )
     }
 
     /// Computes per-line prefix edits (without touching trailing newlines or line bodies) and applies
@@ -2599,7 +2784,18 @@ struct MarkdownToolbarView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Formatting toolbar")
         .accessibilityHint("Use to format text with bold, italic, lists, and more")
-        .onAppear { refreshToolbarChrome() }
+        .onAppear {
+            refreshToolbarChrome()
+            DispatchQueue.main.async {
+                coordinator?.syncToolbarActiveStyles()
+            }
+        }
+        .onChange(of: coordinator.map { ObjectIdentifier($0 as AnyObject) }) { _, _ in
+            refreshToolbarChrome()
+            DispatchQueue.main.async {
+                coordinator?.syncToolbarActiveStyles()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .editorActiveStylesDidChange)) { output in
             guard let c = coordinator, (output.object as AnyObject?) === (c as AnyObject?) else { return }
             refreshToolbarChrome()
@@ -2711,15 +2907,16 @@ extension MarkdownEditor.Coordinator: PHPickerViewControllerDelegate, UIGestureR
     }
 
     nonisolated func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-        let coord = self
         let firstResult = results.first
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
             picker.dismiss(animated: true)
-            guard let r = firstResult else { return }
+            guard let self, let r = firstResult else { return }
             if r.itemProvider.canLoadObject(ofClass: UIImage.self) {
-                r.itemProvider.loadObject(ofClass: UIImage.self) { object, _ in
+                r.itemProvider.loadObject(ofClass: UIImage.self) { [weak self] object, _ in
+                    guard let self else { return }
                     guard let image = object as? UIImage else {
-                        Self.loadPickerImageData(from: r.itemProvider) { image in
+                        Self.loadPickerImageData(from: r.itemProvider) { [weak self] image in
+                            guard let self else { return }
                             guard let image else {
                                 ErrorHandlingService.shared.reportOperationFailure(
                                     module: "Notes",
@@ -2727,18 +2924,19 @@ extension MarkdownEditor.Coordinator: PHPickerViewControllerDelegate, UIGestureR
                                 )
                                 return
                             }
-                            Task { @MainActor in
-                                await coord.uploadAndInsertPhoto(image)
+                            Task { @MainActor [weak self] in
+                                await self?.uploadAndInsertPhoto(image)
                             }
                         }
                         return
                     }
-                    Task { @MainActor in
-                        await coord.uploadAndInsertPhoto(image)
+                    Task { @MainActor [weak self] in
+                        await self?.uploadAndInsertPhoto(image)
                     }
                 }
             } else {
-                Self.loadPickerImageData(from: r.itemProvider) { image in
+                Self.loadPickerImageData(from: r.itemProvider) { [weak self] image in
+                    guard let self else { return }
                     guard let image else {
                         ErrorHandlingService.shared.reportOperationFailure(
                             module: "Notes",
@@ -2746,8 +2944,8 @@ extension MarkdownEditor.Coordinator: PHPickerViewControllerDelegate, UIGestureR
                         )
                         return
                     }
-                    Task { @MainActor in
-                        await coord.uploadAndInsertPhoto(image)
+                    Task { @MainActor [weak self] in
+                        await self?.uploadAndInsertPhoto(image)
                     }
                 }
             }

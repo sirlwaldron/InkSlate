@@ -87,18 +87,42 @@ private struct MarkdownPreviewTextView: UIViewRepresentable {
         textView.textContainer.lineFragmentPadding = 0
         textView.textContainer.widthTracksTextView = true
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        context.coordinator.textView = textView
         return textView
     }
 
-    /// Remembers what is currently shown so unrelated SwiftUI updates don't re-deserialize and re-layout the note.
+    /// Remembers what is currently shown so unrelated SwiftUI updates don't re-deserialize and re-layout the note,
+    /// and re-hydrates automatically when background photo caches finish warming.
     final class Coordinator {
+        weak var textView: UITextView?
         var lastContent: String?
         var lastColumn: CGFloat = 0
+        private var cacheWarmedObserver: NSObjectProtocol?
+
+        init() {
+            cacheWarmedObserver = NotificationCenter.default.addObserver(
+                forName: .inkSlateNotePhotoCachesWarmed,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, let tv = self.textView else { return }
+                let col = self.lastColumn > 0 ? self.lastColumn : NotePhotoAttachment.textColumnWidth(for: tv)
+                NotePhotoCloudHydrator.hydrate(textView: tv, overrideColumnWidth: col)
+                tv.invalidateIntrinsicContentSize()
+            }
+        }
+
+        deinit {
+            if let cacheWarmedObserver {
+                NotificationCenter.default.removeObserver(cacheWarmedObserver)
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.textView = uiView
         let column = max(60, preferredColumnWidth)
         let width = max(column, 60)
         if context.coordinator.lastContent == content, context.coordinator.lastColumn == column {
@@ -112,13 +136,25 @@ private struct MarkdownPreviewTextView: UIViewRepresentable {
             let m = NSMutableAttributedString(attributedString: attributed)
             NotePhotoAttachment.repairAttachmentBounds(in: m, columnWidth: column)
             uiView.attributedText = m
+            let fullRange = NSRange(location: 0, length: uiView.textStorage.length)
+            if fullRange.length > 0 {
+                NotePhotoAttachment.invalidateLayout(
+                    for: fullRange,
+                    in: uiView.textStorage,
+                    textLayoutManager: uiView.textLayoutManager
+                )
+            }
+            uiView.invalidateIntrinsicContentSize()
             uiView.layoutIfNeeded()
             NotePhotoCloudHydrator.hydrate(textView: uiView, overrideColumnWidth: column)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak uiView] in
+                guard let uiView else { return }
                 NotePhotoCloudHydrator.hydrate(textView: uiView, overrideColumnWidth: column)
+                uiView.invalidateIntrinsicContentSize()
             }
         } else {
             uiView.attributedText = EditorContentParser.deserialize(content, maxWidth: width)
+            uiView.invalidateIntrinsicContentSize()
         }
     }
 }

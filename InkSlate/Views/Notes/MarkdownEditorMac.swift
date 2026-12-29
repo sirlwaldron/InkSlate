@@ -32,6 +32,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
+        textView.postsFrameChangedNotifications = true
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(width: scrollView.contentSize.width, height: .greatestFiniteMagnitude)
         textView.linkTextAttributes = [
@@ -42,7 +43,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
         textView.owningCoordinator = context.coordinator
 
         scrollView.documentView = textView
-        context.coordinator.textView = textView
+        context.coordinator.attachTextView(textView)
 
         let attributed = context.coordinator.deserializeContent(text)
         textView.textStorage?.setAttributedString(attributed)
@@ -50,6 +51,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
         context.coordinator.lastPublishedSerialized = text
         NotePhotoCloudHydrator.hydrate(textView: textView)
         context.coordinator.applyTypingAttributes(in: textView)
+        context.coordinator.syncToolbarActiveStyles()
 
         if autoFocusOnAppear {
             DispatchQueue.main.async { textView.window?.makeFirstResponder(textView) }
@@ -61,8 +63,9 @@ struct MarkdownEditorMac: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? MacEditorTextView else { return }
         context.coordinator.parent = self
-        context.coordinator.textView = textView
-        guard textView.window?.firstResponder !== textView else { return }
+        context.coordinator.attachTextView(textView)
+        guard textView.window?.firstResponder !== textView,
+              !context.coordinator.hasUnpublishedTyping else { return }
 
         if context.coordinator.lastPublishedSerialized == text {
             return
@@ -85,14 +88,21 @@ struct MarkdownEditorMac: NSViewRepresentable {
             }
         }
 
+        context.coordinator.updateGeneration &+= 1
+        let generation = context.coordinator.updateGeneration
+        let targetText = text
+
         DispatchQueue.main.async {
-            guard textView.window?.firstResponder !== textView else { return }
-            if context.coordinator.lastPublishedSerialized == text { return }
+            guard textView.window?.firstResponder !== textView,
+                  !context.coordinator.hasUnpublishedTyping,
+                  context.coordinator.updateGeneration == generation else { return }
+            if context.coordinator.lastPublishedSerialized == targetText { return }
             let range = textView.selectedRange()
-            let attributed = context.coordinator.deserializeContent(text)
+            let attributed = context.coordinator.deserializeContent(targetText)
+            context.coordinator.clearUndoHistory()
             textView.textStorage?.setAttributedString(attributed)
             context.coordinator.refreshKnownPhotoRecordNames(from: textView.attributedString())
-            context.coordinator.lastPublishedSerialized = text
+            context.coordinator.lastPublishedSerialized = targetText
             NotePhotoCloudHydrator.hydrate(textView: textView)
             let len = textView.attributedString().length
             if len == 0 {
@@ -107,6 +117,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
                     textView.setSelectedRange(NSRange(location: loc, length: max(0, end - loc)))
                 }
             }
+            context.coordinator.syncToolbarActiveStyles()
         }
     }
 
@@ -114,6 +125,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
         if coordinator.hasUnpublishedTyping {
             coordinator.flushPendingEditsToParent()
         }
+        coordinator.clearUndoHistory()
     }
 
     func makeCoordinator() -> Coordinator {
@@ -125,6 +137,8 @@ struct MarkdownEditorMac: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate, MarkdownEditorCoordinating {
         var parent: MarkdownEditorMac
         weak var textView: MacEditorTextView?
+        /// Isolated undo manager so note undo history never leaks across window fields or other notes.
+        private let editorUndo = UndoManager()
         private var isProgrammaticChange = false
         var lastPublishedSerialized: String?
         private var hasPendingUserEdit = false
@@ -132,6 +146,8 @@ struct MarkdownEditorMac: NSViewRepresentable {
         private(set) var hasUnpublishedTyping = false
         private var saveWorkItem: DispatchWorkItem?
         private var serializeToken = 0
+        /// Monotonic token invalidating stale queued `updateNSView` async replacements.
+        fileprivate var updateGeneration = 0
         /// True while this coordinator itself is editing the storage through shouldChangeText/didChangeText
         /// (list helpers), so its own delegate hooks don't react to those edits again.
         private var isPerformingEdit = false
@@ -140,6 +156,10 @@ struct MarkdownEditorMac: NSViewRepresentable {
         private(set) var lastKnownPhotoRecordNames: Set<String> = []
         private var pendingPhotoDeletions: Set<String> = []
         private var notePhotoCachesWarmedObserver: NSObjectProtocol?
+        private var frameChangeObserver: NSObjectProtocol?
+        private var lastObservedColumnWidth: CGFloat = 0
+        private var lastSelectionForModeSync: NSRange?
+        private var hasExplicitTypingModeOverride = false
         fileprivate var typingModes = Set<MarkdownAction>()
 
         init(_ parent: MarkdownEditorMac) {
@@ -159,8 +179,58 @@ struct MarkdownEditorMac: NSViewRepresentable {
             if let notePhotoCachesWarmedObserver {
                 NotificationCenter.default.removeObserver(notePhotoCachesWarmedObserver)
             }
+            if let frameChangeObserver {
+                NotificationCenter.default.removeObserver(frameChangeObserver)
+            }
             saveWorkItem?.cancel()
             renumberWorkItem?.cancel()
+        }
+
+        func attachTextView(_ tv: MacEditorTextView) {
+            if textView === tv && frameChangeObserver != nil { return }
+            if let frameChangeObserver {
+                NotificationCenter.default.removeObserver(frameChangeObserver)
+                self.frameChangeObserver = nil
+            }
+            textView = tv
+            lastObservedColumnWidth = NotePhotoAttachment.textColumnWidth(for: tv)
+            frameChangeObserver = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: tv,
+                queue: .main
+            ) { [weak self, weak tv] _ in
+                guard let self, let tv, let storage = tv.textStorage else { return }
+                let col = NotePhotoAttachment.textColumnWidth(for: tv)
+                guard abs(col - self.lastObservedColumnWidth) > 4 else { return }
+                self.lastObservedColumnWidth = col
+                guard storage.length > 0 else { return }
+                let hasPhotos = !NotePhotoRefCollector.recordNames(in: storage).isEmpty
+                guard hasPhotos else { return }
+                let fullRange = NSRange(location: 0, length: storage.length)
+                let prevProg = self.isProgrammaticChange
+                self.isProgrammaticChange = true
+                storage.beginEditing()
+                NotePhotoAttachment.repairAttachmentBounds(in: storage, columnWidth: col)
+                storage.edited(.editedAttributes, range: fullRange, changeInLength: 0)
+                storage.endEditing()
+                self.isProgrammaticChange = prevProg
+                NotePhotoAttachment.invalidateLayout(
+                    for: fullRange,
+                    in: storage,
+                    textLayoutManager: tv.textLayoutManager
+                )
+                tv.needsLayout = true
+                tv.needsDisplay = true
+                NotePhotoCloudHydrator.hydrate(textView: tv, overrideColumnWidth: col)
+            }
+        }
+
+        func undoManager(for view: NSTextView) -> UndoManager? {
+            editorUndo
+        }
+
+        func clearUndoHistory() {
+            editorUndo.removeAllActions()
         }
 
         fileprivate func withPerformingEdit(_ work: () -> Void) {
@@ -174,7 +244,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
             (textView?.attributedString().length ?? 0) > 0
         }
 
-        var editorUndoManager: UndoManager? { textView?.undoManager }
+        var editorUndoManager: UndoManager? { editorUndo }
 
         var canUseNotePhotos: Bool {
             parent.noteCloudKitID != nil && !parent.notePhotosDisabled
@@ -207,10 +277,10 @@ struct MarkdownEditorMac: NSViewRepresentable {
         func flushPendingEditsToParent() {
             guard let tv = textView else { return }
             cancelPendingPublish()
+            updateGeneration &+= 1
             let serialized = serializeContent(from: tv.attributedString())
             lastPublishedSerialized = serialized
             parent.text = serialized
-            parent.selectedRange = tv.selectedRange()
             trackRemovedPhotos(in: tv.attributedString())
         }
 
@@ -224,14 +294,18 @@ struct MarkdownEditorMac: NSViewRepresentable {
 
         func applyExternalSerializedContent(_ text: String) {
             guard let tv = textView else { return }
+            renumberWorkItem?.cancel()
             isProgrammaticChange = true
             defer { isProgrammaticChange = false }
             cancelPendingPublish()
+            updateGeneration &+= 1
+            clearUndoHistory()
             let attributed = deserializeContent(text)
             tv.textStorage?.setAttributedString(attributed)
             refreshKnownPhotoRecordNames(from: tv.attributedString())
             pendingPhotoDeletions.subtract(lastKnownPhotoRecordNames)
             lastPublishedSerialized = text
+            parent.text = text
             NotePhotoCloudHydrator.hydrate(textView: tv)
             applyTypingAttributes(in: tv)
             postStyleChange(in: tv)
@@ -281,12 +355,20 @@ struct MarkdownEditorMac: NSViewRepresentable {
             return NotePhotoRefCollector.jsonIndex(for: tv.attributedString())
         }
 
-        func textDidChange(_ notification: Notification) {
-            guard !isProgrammaticChange, let tv = textView, !NotePhotoCloudHydrator.isHydrating(tv) else { return }
-            hasPendingUserEdit = true
-            parent.selectedRange = tv.selectedRange()
+        func syncToolbarActiveStyles() {
+            guard let tv = textView else { return }
+            postStyleChange(in: tv)
+        }
 
-            if tv.undoManager?.isUndoing == true || tv.undoManager?.isRedoing == true {
+        func textDidChange(_ notification: Notification) {
+            guard !isProgrammaticChange,
+                  let tv = textView,
+                  !NotePhotoCloudHydrator.isHydrating(tv),
+                  !tv.hasMarkedText() else { return }
+            hasPendingUserEdit = true
+            updateGeneration &+= 1
+
+            if editorUndo.isUndoing || editorUndo.isRedoing {
                 flushPendingEditsToParent()
             } else {
                 hasUnpublishedTyping = true
@@ -298,7 +380,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
                     self.serializeToken &+= 1
                     let token = self.serializeToken
                     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                        let serialized = MarkdownSerialization.serialize(snapshot)
+                        let serialized = MarkdownSerialization.serialize(snapshot, alreadyStripped: true)
                         DispatchQueue.main.async { [weak self] in
                             guard let self = self, token == self.serializeToken else { return }
                             self.hasUnpublishedTyping = false
@@ -316,8 +398,66 @@ struct MarkdownEditorMac: NSViewRepresentable {
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let tv = textView else { return }
-            parent.selectedRange = tv.selectedRange()
+            let sel = tv.selectedRange()
+
+            if hasExplicitTypingModeOverride, sel == lastSelectionForModeSync {
+                postStyleChange(in: tv)
+                return
+            }
+            hasExplicitTypingModeOverride = false
+            lastSelectionForModeSync = sel
+
+            let attrs = inspectionAttributes(in: tv)
+            setTypingModesFromAttributes(attrs, in: tv)
             postStyleChange(in: tv)
+        }
+
+        private func inspectionAttributes(in tv: NSTextView) -> [NSAttributedString.Key: Any] {
+            let attrStr = tv.attributedString()
+            let len = attrStr.length
+            let sel = tv.selectedRange()
+            let caret = sel.location
+
+            if len == 0 || (sel.length == 0 && caret >= len) {
+                return tv.typingAttributes
+            }
+            if sel.length > 0 {
+                let idx = max(0, min(caret, len - 1))
+                return attrStr.attributes(at: idx, effectiveRange: nil)
+            }
+            if caret > 0 {
+                let ns = attrStr.string as NSString
+                let prevIsNewline = ns.character(at: caret - 1) == 0x0A
+                let currIsNewline = caret < len && ns.character(at: caret) == 0x0A
+                if prevIsNewline && currIsNewline {
+                    return tv.typingAttributes
+                } else if prevIsNewline && caret < len {
+                    return attrStr.attributes(at: caret, effectiveRange: nil)
+                }
+                let idx = max(0, min(caret - 1, len - 1))
+                return attrStr.attributes(at: idx, effectiveRange: nil)
+            }
+            return attrStr.attributes(at: 0, effectiveRange: nil)
+        }
+
+        func setTypingModesFromAttributes(_ attrs: [NSAttributedString.Key: Any], in tv: NSTextView) {
+            var newModes = Set<MarkdownAction>()
+            if let f = attrs[.font] as? NSFont {
+                var ta = tv.typingAttributes
+                ta[.font] = f
+                ta.removeValue(forKey: .link)
+                tv.typingAttributes = ta
+                let traits = f.fontDescriptor.symbolicTraits
+                if traits.contains(.bold) { newModes.insert(.bold) }
+                if traits.contains(.italic) { newModes.insert(.italic) }
+            }
+            if (attrs[.underlineStyle] as? Int) == NSUnderlineStyle.single.rawValue {
+                newModes.insert(.underline)
+            }
+            if (attrs[.strikethroughStyle] as? Int) == NSUnderlineStyle.single.rawValue {
+                newModes.insert(.strikethrough)
+            }
+            typingModes = newModes
         }
 
         func handleMarkdownAction(_ action: MarkdownAction) {
@@ -325,11 +465,23 @@ struct MarkdownEditorMac: NSViewRepresentable {
 
             switch action {
             case .undo:
-                tv.undoManager?.undo()
+                guard editorUndo.canUndo else { return }
+                renumberWorkItem?.cancel()
+                flushPendingEditsToParent()
+                isProgrammaticChange = true
+                defer { isProgrammaticChange = false }
+                editorUndo.undo()
+                setTypingModesFromAttributes(inspectionAttributes(in: tv), in: tv)
                 syncFromTextView(tv)
                 return
             case .redo:
-                tv.undoManager?.redo()
+                guard editorUndo.canRedo else { return }
+                renumberWorkItem?.cancel()
+                flushPendingEditsToParent()
+                isProgrammaticChange = true
+                defer { isProgrammaticChange = false }
+                editorUndo.redo()
+                setTypingModesFromAttributes(inspectionAttributes(in: tv), in: tv)
                 syncFromTextView(tv)
                 return
             default:
@@ -345,15 +497,71 @@ struct MarkdownEditorMac: NSViewRepresentable {
                 promptForLink(tv)
             }
         }
-        
+
+        private func isHeadingLine(_ tv: NSTextView, lineRange: NSRange) -> Bool {
+            let attrStr = tv.attributedString()
+            guard attrStr.length > 0, lineRange.location < attrStr.length else { return false }
+            let idx = max(0, min(lineRange.location, attrStr.length - 1))
+            let attrs = attrStr.attributes(at: idx, effectiveRange: nil)
+            guard let font = attrs[.font] as? NSFont else { return false }
+            let base = EditorTheme.baseFont.pointSize
+            guard font.pointSize >= base * 1.07 else { return false }
+            guard let p = attrs[.paragraphStyle] as? NSParagraphStyle else { return false }
+            return p.paragraphSpacingBefore >= 2 && p.lineSpacing > 0
+        }
+
         func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
             guard let string = replacementString else { return true }
             if isPerformingEdit || isRenumbering || textView.hasMarkedText() { return true }
 
-            // Return: continue the list (or end it on an empty item), like iOS.
-            if string == "\n", affectedCharRange.length == 0, handleListReturn(in: textView) {
-                return false
+            // Return: continue/outdent/end list, or exit heading / underline / strikethrough / link.
+            if string == "\n", affectedCharRange.length == 0 {
+                if handleListReturn(in: textView) {
+                    return false
+                }
+                let ns = textView.string as NSString
+                let clampedLoc = min(max(0, affectedCharRange.location), ns.length)
+                let lineR = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
+                if isHeadingLine(textView, lineRange: lineR) {
+                    editorUndo.beginUndoGrouping()
+                    isPerformingEdit = true
+                    textView.insertText("\n", replacementRange: affectedCharRange)
+                    isPerformingEdit = false
+                    var ta = textView.typingAttributes
+                    let existingAlign = (ta[.paragraphStyle] as? NSParagraphStyle)?.alignment ?? .natural
+                    ta[.font] = EditorTheme.baseFont
+                    ta[.foregroundColor] = EditorTheme.textColor
+                    ta[.paragraphStyle] = MacWysiwygActionHandler.bodyParagraphStyle(preservingAlignment: existingAlign)
+                    ta.removeValue(forKey: .underlineStyle)
+                    ta.removeValue(forKey: .strikethroughStyle)
+                    ta.removeValue(forKey: .link)
+                    textView.typingAttributes = ta
+                    setTypingModesFromAttributes(ta, in: textView)
+                    editorUndo.endUndoGrouping()
+                    syncFromTextView(textView)
+                    return false
+                }
+                let hasUnderline = (textView.typingAttributes[.underlineStyle] as? Int) == NSUnderlineStyle.single.rawValue
+                let hasStrike = (textView.typingAttributes[.strikethroughStyle] as? Int) == NSUnderlineStyle.single.rawValue
+                let hasLink = textView.typingAttributes[.link] != nil
+                if hasUnderline || hasStrike || hasLink {
+                    editorUndo.beginUndoGrouping()
+                    isPerformingEdit = true
+                    textView.insertText("\n", replacementRange: affectedCharRange)
+                    isPerformingEdit = false
+                    var ta = textView.typingAttributes
+                    ta.removeValue(forKey: .underlineStyle)
+                    ta.removeValue(forKey: .strikethroughStyle)
+                    ta.removeValue(forKey: .link)
+                    ta[.foregroundColor] = EditorTheme.textColor
+                    textView.typingAttributes = ta
+                    setTypingModesFromAttributes(ta, in: textView)
+                    editorUndo.endUndoGrouping()
+                    syncFromTextView(textView)
+                    return false
+                }
             }
+
             // Backspace at the start of an item's text removes the marker, like iOS.
             if string.isEmpty, affectedCharRange.length == 1, handleListBackspace(in: textView, deleting: affectedCharRange) {
                 return false
@@ -364,28 +572,25 @@ struct MarkdownEditorMac: NSViewRepresentable {
                 if affectedCharRange.location <= full.length {
                     let lineR = full.lineRange(for: NSRange(location: affectedCharRange.location, length: 0))
                     let textBeforeCursor = full.substring(with: NSRange(location: lineR.location, length: affectedCharRange.location - lineR.location))
+                    let matchedAction: MarkdownAction?
                     if textBeforeCursor.range(of: "^[ \t]*[-*+]$", options: .regularExpression) != nil {
-                        let action: MarkdownAction = .bulletList
-                        let prefixRange = NSRange(location: lineR.location, length: affectedCharRange.location - lineR.location)
-                        isProgrammaticChange = true
-                        defer { isProgrammaticChange = false }
-                        let um = textView.undoManager
-                        um?.beginUndoGrouping()
-                        performEdit(in: textView, range: prefixRange, with: "", selection: NSRange(location: lineR.location, length: 0))
-                        MacWysiwygActionHandler.apply(action, to: textView, coordinator: self)
-                        um?.endUndoGrouping()
-                        syncFromTextView(textView)
-                        return false
+                        matchedAction = .bulletList
                     } else if textBeforeCursor.range(of: "^[ \t]*\\d+\\.$", options: .regularExpression) != nil {
-                        let action: MarkdownAction = .numberedList
-                        let prefixRange = NSRange(location: lineR.location, length: affectedCharRange.location - lineR.location)
+                        matchedAction = .numberedList
+                    } else {
+                        matchedAction = nil
+                    }
+                    if let action = matchedAction {
+                        // Preserve leading indent before the typed trigger ("-", "*", "+", "1.").
+                        let lead = WordListLineKind.leadingPrefix(textBeforeCursor)
+                        let markerStart = lineR.location + (lead as NSString).length
+                        let triggerRange = NSRange(location: markerStart, length: max(0, affectedCharRange.location - markerStart))
                         isProgrammaticChange = true
                         defer { isProgrammaticChange = false }
-                        let um = textView.undoManager
-                        um?.beginUndoGrouping()
-                        performEdit(in: textView, range: prefixRange, with: "", selection: NSRange(location: lineR.location, length: 0))
+                        editorUndo.beginUndoGrouping()
+                        performEdit(in: textView, range: triggerRange, with: "", selection: NSRange(location: markerStart, length: 0))
                         MacWysiwygActionHandler.apply(action, to: textView, coordinator: self)
-                        um?.endUndoGrouping()
+                        editorUndo.endUndoGrouping()
                         syncFromTextView(textView)
                         return false
                     }
@@ -403,7 +608,9 @@ struct MarkdownEditorMac: NSViewRepresentable {
             isPerformingEdit = true
             defer { isPerformingEdit = false }
             guard tv.shouldChangeText(in: range, replacementString: string) else { return }
+            storage.beginEditing()
             storage.replaceCharacters(in: range, with: string)
+            storage.endEditing()
             tv.setSelectedRange(NSRange(location: min(selection.location, storage.length), length: 0))
             tv.didChangeText()
         }
@@ -432,6 +639,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
                 lineIndex: lineIndex(of: lineR.location, in: ns),
                 docLines: ns.components(separatedBy: "\n")
             )
+            let contentLength = line.hasSuffix("\n") ? lineR.length - 1 : lineR.length
             switch outcome {
             case .defaultBehavior:
                 return false
@@ -442,12 +650,21 @@ struct MarkdownEditorMac: NSViewRepresentable {
                 return true
             case .clearMarker:
                 // Remove only the marker/indent; keep the line break so following paragraphs don't move up.
-                let contentLength = line.hasSuffix("\n") ? lineR.length - 1 : lineR.length
                 performEdit(
                     in: tv,
                     range: NSRange(location: lineR.location, length: contentLength),
                     with: "",
                     selection: NSRange(location: lineR.location, length: 0)
+                )
+                return true
+            case .replaceLine(let outdented):
+                // Empty indented list item: outdent one level instead of clearing the whole list.
+                let newCaret = lineR.location + (outdented as NSString).length
+                performEdit(
+                    in: tv,
+                    range: NSRange(location: lineR.location, length: contentLength),
+                    with: outdented,
+                    selection: NSRange(location: newCaret, length: 0)
                 )
                 return true
             }
@@ -491,7 +708,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
         }
 
         /// Indent/outdent every selected line by one level (4 spaces), re-leveling list markers.
-        /// Only the changed line heads are replaced, so formatting inside the lines is kept.
+        /// Wrapped in a single `beginEditing`/`endEditing` with a single `didChangeText()` after the loop.
         fileprivate func applyIndent(outdent: Bool, in tv: NSTextView) {
             guard let storage = tv.textStorage else { return }
             let sel = tv.selectedRange()
@@ -522,17 +739,25 @@ struct MarkdownEditorMac: NSViewRepresentable {
             }
             guard !edits.isEmpty else { return }
 
-            let um = tv.undoManager
-            um?.beginUndoGrouping()
+            let prevProg = isProgrammaticChange
+            isProgrammaticChange = true
             isPerformingEdit = true
+            editorUndo.beginUndoGrouping()
+            storage.beginEditing()
+            var didModify = false
             for edit in edits.reversed() where NSMaxRange(edit.range) <= storage.length {
                 if tv.shouldChangeText(in: edit.range, replacementString: edit.text) {
                     storage.replaceCharacters(in: edit.range, with: edit.text)
-                    tv.didChangeText()
+                    didModify = true
                 }
             }
+            storage.endEditing()
+            editorUndo.endUndoGrouping()
             isPerformingEdit = false
-            um?.endUndoGrouping()
+            isProgrammaticChange = prevProg
+            if didModify {
+                tv.didChangeText()
+            }
 
             let newSel: NSRange
             if lrs.count > 1, let last = lrs.last {
@@ -552,7 +777,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
 
         private func scheduleRenumber(in tv: NSTextView) {
             guard !isRenumbering else { return }
-            if tv.undoManager?.isUndoing == true || tv.undoManager?.isRedoing == true { return }
+            if editorUndo.isUndoing || editorUndo.isRedoing { return }
             renumberWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
                 guard let self = self, let tv = self.textView else { return }
@@ -562,27 +787,33 @@ struct MarkdownEditorMac: NSViewRepresentable {
             DispatchQueue.main.async(execute: item)
         }
 
-        /// Keeps "1. 2. 3." blocks consecutive after edits (insert/delete/move of items).
+        /// Keeps "1. 2. 3." blocks consecutive after edits (insert/delete/move of items)
+        /// in a single editing transaction without adding an extra undo step.
         private func renumberDecimalLists(in tv: NSTextView) {
-            guard tv.undoManager?.isUndoing != true, tv.undoManager?.isRedoing != true,
+            guard !editorUndo.isUndoing, !editorUndo.isRedoing,
                   !tv.hasMarkedText(), let storage = tv.textStorage else { return }
             let changes = ListEditingLogic.decimalRenumberChanges(in: storage.string)
             guard !changes.isEmpty else { return }
             let sel = tv.selectedRange()
 
+            let prevProg = isProgrammaticChange
+            isProgrammaticChange = true
             isRenumbering = true
-            defer { isRenumbering = false }
-            let um = tv.undoManager
-            um?.beginUndoGrouping()
-            for change in changes.reversed() where NSMaxRange(change.range) <= storage.length {
-                if tv.shouldChangeText(in: change.range, replacementString: change.newMarker) {
-                    storage.replaceCharacters(in: change.range, with: change.newMarker)
-                    tv.didChangeText()
-                }
+            defer {
+                isRenumbering = false
+                isProgrammaticChange = prevProg
             }
-            um?.endUndoGrouping()
 
-            /// Maps an offset in the old text to the new text (changes are ascending, in old coordinates).
+            let hadUndoEnabled = editorUndo.isUndoRegistrationEnabled
+            if hadUndoEnabled { editorUndo.disableUndoRegistration() }
+            storage.beginEditing()
+            for change in changes.reversed() where NSMaxRange(change.range) <= storage.length {
+                storage.replaceCharacters(in: change.range, with: change.newMarker)
+            }
+            storage.endEditing()
+            if hadUndoEnabled { editorUndo.enableUndoRegistration() }
+            tv.didChangeText()
+
             func adjusted(_ position: Int) -> Int {
                 var shift = 0
                 for change in changes {
@@ -590,7 +821,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
                     if NSMaxRange(change.range) <= position {
                         shift += newLen - change.range.length
                     } else if change.range.location < position {
-                        return change.range.location + shift + newLen   // caret was inside the marker
+                        return change.range.location + shift + newLen
                     } else {
                         break
                     }
@@ -601,17 +832,21 @@ struct MarkdownEditorMac: NSViewRepresentable {
             let start = max(0, min(adjusted(sel.location), len))
             let end = max(start, min(adjusted(NSMaxRange(sel)), len))
             tv.setSelectedRange(NSRange(location: start, length: end - start))
+
+            cancelPendingPublish()
+            updateGeneration &+= 1
+            let serialized = serializeContent(from: tv.attributedString())
+            lastPublishedSerialized = serialized
+            parent.text = serialized
         }
 
-        private func syncFromTextView(_ tv: NSTextView) {
+        fileprivate func syncFromTextView(_ tv: NSTextView) {
             cancelPendingPublish()
+            updateGeneration &+= 1
             let serialized = serializeContent(from: tv.attributedString())
-            // Keep lastPublishedSerialized in sync (else this looks like a remote change) and note a
-            // pending user edit only if the content really changed.
             if serialized != parent.text { hasPendingUserEdit = true }
             lastPublishedSerialized = serialized
             parent.text = serialized
-            parent.selectedRange = tv.selectedRange()
             postStyleChange(in: tv)
         }
 
@@ -626,52 +861,106 @@ struct MarkdownEditorMac: NSViewRepresentable {
         func currentActiveStyles(in tv: NSTextView) -> Set<MarkdownAction> {
             var styles = typingModes
             let range = tv.selectedRange()
-            guard tv.attributedString().length > 0 else { return styles }
-            let idx = max(0, min(range.location, tv.attributedString().length - 1))
-            let attrs = tv.attributedString().attributes(at: idx, effectiveRange: nil)
+            let attrStr = tv.attributedString()
+            let attrs: [NSAttributedString.Key: Any] = (attrStr.length == 0 || range.length == 0)
+                ? tv.typingAttributes
+                : inspectionAttributes(in: tv)
+
             if let font = attrs[.font] as? NSFont {
                 let traits = font.fontDescriptor.symbolicTraits
-                if traits.contains(.bold) { styles.insert(.bold) }
-                if traits.contains(.italic) { styles.insert(.italic) }
+                if traits.contains(.bold) { styles.insert(.bold) } else { styles.remove(.bold) }
+                if traits.contains(.italic) { styles.insert(.italic) } else { styles.remove(.italic) }
             }
-            if let ul = attrs[.underlineStyle] as? Int, ul == NSUnderlineStyle.single.rawValue {
+            if (attrs[.underlineStyle] as? Int) == NSUnderlineStyle.single.rawValue {
                 styles.insert(.underline)
+            } else {
+                styles.remove(.underline)
             }
-            if let st = attrs[.strikethroughStyle] as? Int, st == NSUnderlineStyle.single.rawValue {
+            if (attrs[.strikethroughStyle] as? Int) == NSUnderlineStyle.single.rawValue {
                 styles.insert(.strikethrough)
+            } else {
+                styles.remove(.strikethrough)
             }
+
+            let paragraphStyle: NSParagraphStyle? = {
+                if let p = attrs[.paragraphStyle] as? NSParagraphStyle { return p }
+                guard attrStr.length > 0 else { return nil }
+                let rawIdx = (range.length == 0 && range.location > 0) ? range.location - 1 : range.location
+                let idx = max(0, min(rawIdx, attrStr.length - 1))
+                return attrStr.attribute(.paragraphStyle, at: idx, effectiveRange: nil) as? NSParagraphStyle
+            }()
+
+            switch paragraphStyle?.alignment {
+            case .center:
+                styles.insert(.alignCenter)
+                styles.remove(.alignLeft)
+                styles.remove(.alignRight)
+            case .right:
+                styles.insert(.alignRight)
+                styles.remove(.alignLeft)
+                styles.remove(.alignCenter)
+            default:
+                styles.insert(.alignLeft)
+                styles.remove(.alignCenter)
+                styles.remove(.alignRight)
+            }
+
+            let ns = attrStr.string as NSString
+            let clampedLoc = min(max(0, range.location), ns.length)
+            let lineR = ns.length > 0 ? ns.lineRange(for: NSRange(location: clampedLoc, length: 0)) : NSRange(location: 0, length: 0)
+            let currentLine = lineR.length > 0 ? ns.substring(with: lineR) : ""
+            let lineNSRange = NSRange(currentLine.startIndex..., in: currentLine)
+            if WordListLineKind.detectBullet(in: currentLine, lineNSRange) != nil {
+                styles.insert(.bulletList)
+            } else {
+                styles.remove(.bulletList)
+            }
+            if WordListLineKind.detectNumbered(in: currentLine, lineNSRange) != nil {
+                styles.insert(.numberedList)
+            } else {
+                styles.remove(.numberedList)
+            }
+
             return styles
         }
 
         func toggleTypingMode(_ action: MarkdownAction) {
             typingModes.formSymmetricDifference([action])
+            hasExplicitTypingModeOverride = true
+            lastSelectionForModeSync = textView?.selectedRange()
             if let tv = textView { applyTypingAttributes(in: tv) }
         }
 
         func clearTypingModes() {
             typingModes.removeAll()
+            hasExplicitTypingModeOverride = true
+            lastSelectionForModeSync = textView?.selectedRange()
             if let tv = textView { applyTypingAttributes(in: tv) }
         }
 
         func applyTypingAttributes(in tv: NSTextView) {
-            // Keep the size of the text at the caret (e.g. a heading). Rebuilding from the body font made
-            // bold/italic toggled inside a heading type at body size.
-            let caretSize = (tv.typingAttributes[.font] as? NSFont)?.pointSize ?? EditorTheme.baseFont.pointSize
+            let currentFont = (tv.typingAttributes[.font] as? NSFont) ?? EditorTheme.baseFont
+            let caretSize = currentFont.pointSize
+            let traitsDict = currentFont.fontDescriptor.object(forKey: .traits) as? [NSFontDescriptor.TraitKey: Any]
+            let rawWeight = (traitsDict?[.weight] as? CGFloat) ?? NSFont.Weight.regular.rawValue
+            let wantBold = typingModes.contains(.bold)
+            let wantItalic = typingModes.contains(.italic)
+
+            let effectiveWeight: NSFont.Weight
+            if wantBold {
+                effectiveWeight = .bold
+            } else if currentFont.fontDescriptor.symbolicTraits.contains(.bold) || rawWeight >= NSFont.Weight.bold.rawValue {
+                effectiveWeight = .regular
+            } else {
+                effectiveWeight = NSFont.Weight(rawValue: rawWeight)
+            }
+
             var attrs: [NSAttributedString.Key: Any] = [
-                .font: EditorTheme.font(size: caretSize, weight: .regular),
+                .font: EditorTheme.font(size: caretSize, weight: effectiveWeight, italic: wantItalic),
                 .foregroundColor: EditorTheme.textColor
             ]
-            // Preserve the paragraph style (alignment) of the caret's paragraph as well.
             if let style = tv.typingAttributes[.paragraphStyle] {
                 attrs[.paragraphStyle] = style
-            }
-            if typingModes.contains(.bold) {
-                attrs[.font] = EditorTheme.font(size: caretSize, weight: .bold)
-            }
-            if typingModes.contains(.italic), let f = attrs[.font] as? NSFont {
-                let traits = f.fontDescriptor.symbolicTraits.union(.italic)
-                let d = f.fontDescriptor.withSymbolicTraits(traits)
-                attrs[.font] = NSFont(descriptor: d, size: f.pointSize) ?? f
             }
             if typingModes.contains(.underline) {
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
@@ -684,29 +973,71 @@ struct MarkdownEditorMac: NSViewRepresentable {
 
         func toolbarAlignmentSystemImage() -> String {
             guard let tv = textView else { return "text.alignleft" }
-            let range = tv.selectedRange()
-            guard tv.attributedString().length > 0 else { return "text.alignleft" }
-            let idx = max(0, min(range.location, tv.attributedString().length - 1))
-            let ps = tv.attributedString().attribute(.paragraphStyle, at: idx, effectiveRange: nil) as? NSParagraphStyle
-            switch ps?.alignment {
-            case .center: return "text.aligncenter"
-            case .right: return "text.alignright"
-            default: return "text.alignleft"
-            }
+            let styles = currentActiveStyles(in: tv)
+            if styles.contains(.alignCenter) { return "text.aligncenter" }
+            if styles.contains(.alignRight) { return "text.alignright" }
+            return "text.alignleft"
         }
 
         func toolbarHeadingLevel() -> Int? {
             guard let tv = textView else { return nil }
-            let range = tv.selectedRange()
-            guard tv.attributedString().length > 0 else { return nil }
-            let idx = max(0, min(range.location, tv.attributedString().length - 1))
-            guard let font = tv.attributedString().attribute(.font, at: idx, effectiveRange: nil) as? NSFont else { return nil }
+            let attrStr = tv.attributedString()
+            let len = attrStr.length
+            let sel = tv.selectedRange()
+            let font: NSFont?
+            if len == 0 {
+                font = tv.typingAttributes[.font] as? NSFont
+            } else if sel.length > 0 {
+                let idx = max(0, min(sel.location, len - 1))
+                font = attrStr.attribute(.font, at: idx, effectiveRange: nil) as? NSFont
+            } else {
+                let ns = attrStr.string as NSString
+                let clampedLoc = min(max(0, sel.location), ns.length)
+                let lineR = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
+                let lineContent = ns.substring(with: lineR).trimmingCharacters(in: .newlines)
+                if lineContent.isEmpty || sel.location >= len {
+                    font = tv.typingAttributes[.font] as? NSFont
+                } else if let taFont = tv.typingAttributes[.font] as? NSFont {
+                    font = taFont
+                } else {
+                    font = inspectionAttributes(in: tv)[.font] as? NSFont
+                }
+            }
+            guard let font else { return nil }
             let base = EditorTheme.baseFont.pointSize
             let size = font.pointSize
-            if size >= base * 1.45 { return 1 }
-            if size >= base * 1.25 { return 2 }
-            if size >= base * 1.1 { return 3 }
+            if size >= base * 1.42 { return 1 }
+            if size >= base * 1.22 { return 2 }
+            if size >= base * 1.07 { return 3 }
             return nil
+        }
+
+        func resizeNotePhoto(at range: NSRange, width: CGFloat) {
+            guard let tv = textView, let storage = tv.textStorage, !parent.notePhotosDisabled else { return }
+            isProgrammaticChange = true
+            editorUndo.beginUndoGrouping()
+            NotePhotoAttachment.updateWidth(
+                in: storage,
+                range: range,
+                width: width,
+                textView: tv,
+                undoManager: editorUndo,
+                onUndoApplied: { [weak self, weak tv] in
+                    guard let self, let tv else { return }
+                    self.syncFromTextView(tv)
+                }
+            )
+            editorUndo.endUndoGrouping()
+            isProgrammaticChange = false
+            syncFromTextView(tv)
+        }
+
+        func handlePastedImage(_ image: NSImage) {
+            guard canUseNotePhotos, let tv = textView else { return }
+            Task { @MainActor [weak self, weak tv] in
+                guard let self, let tv else { return }
+                await self.uploadAndInsertPhoto(image, in: tv)
+            }
         }
 
         func presentNotePhotoPicker() {
@@ -715,10 +1046,11 @@ struct MarkdownEditorMac: NSViewRepresentable {
             panel.allowedContentTypes = [.image]
             panel.allowsMultipleSelection = false
             panel.canChooseDirectories = false
-            panel.begin { response in
+            panel.begin { [weak self, weak tv] response in
                 guard response == .OK, let url = panel.url,
                       let image = NSImage(contentsOf: url) else { return }
-                Task { @MainActor in
+                Task { @MainActor [weak self, weak tv] in
+                    guard let self, let tv else { return }
                     await self.uploadAndInsertPhoto(image, in: tv)
                 }
             }
@@ -726,7 +1058,8 @@ struct MarkdownEditorMac: NSViewRepresentable {
 
         @MainActor
         private func uploadAndInsertPhoto(_ image: NSImage, in tv: NSTextView) async {
-            guard let noteID = parent.noteCloudKitID else { return }
+            guard let noteID = parent.noteCloudKitID, !parent.notePhotosDisabled else { return }
+            weak var weakTV = tv
 
             let attachmentID = UUID()
             let recordName = "NotePhoto-\(attachmentID.uuidString)"
@@ -737,39 +1070,58 @@ struct MarkdownEditorMac: NSViewRepresentable {
                 )
                 return
             }
-            let uploadImage = prepared.image
-            NotePhotoCloudHydrator.storeInMemoryCache(uploadImage, recordName: recordName)
 
-            let width = NotePhotoAttachment.textColumnWidth(for: tv)
-            let sz = NotePhotoAttachment.displaySize(for: uploadImage, width: width)
+            // If the note/editor was dismissed while preparing, discard the local copy and avoid uploading an orphan.
+            guard let liveTV = weakTV, liveTV.window != nil, self.textView === liveTV else {
+                NotePhotoDiskCache.remove(recordName: recordName)
+                return
+            }
+
+            NotePhotoCloudHydrator.storeInMemoryCache(prepared.displayImage, recordName: recordName)
+
+            let column = NotePhotoAttachment.textColumnWidth(for: liveTV)
+            let width = NotePhotoAttachment.preferredLayoutWidth(storedPoints: nil, columnWidth: column)
+            let sz = NotePhotoAttachment.displaySize(for: prepared.displayImage, width: width)
             let att = NSTextAttachment()
-            att.image = NotePhotoAttachment.displayImageForInlineEditor(uploadImage)
+            att.image = prepared.displayImage
             att.bounds = CGRect(origin: .zero, size: sz)
             let meta: [AnyHashable: Any] = [
                 NotePhotoAttachment.dictRecordKey: recordName,
                 NotePhotoAttachment.dictWidthKey: NSNumber(value: Double(width))
             ]
-            let attachmentString = NSAttributedString(attachment: att)
-            let mutable = NSMutableAttributedString(attributedString: attachmentString)
+            let mutable = NSMutableAttributedString(attachment: att)
             mutable.addAttribute(.inkSlateNotePhoto, value: meta, range: NSRange(location: 0, length: mutable.length))
-            let storageLen = tv.textStorage?.length ?? 0
-            let insertLoc = min(max(0, tv.selectedRange().location), storageLen)
-            let insertRange = NSRange(location: insertLoc, length: 0)
+            let ps = NSMutableParagraphStyle()
+            ps.paragraphSpacing = 10
+            mutable.addAttribute(.paragraphStyle, value: ps, range: NSRange(location: 0, length: mutable.length))
+            mutable.append(NSAttributedString(string: "\n", attributes: [
+                .font: EditorTheme.baseFont,
+                .foregroundColor: EditorTheme.textColor
+            ]))
+
+            let storageLen = liveTV.textStorage?.length ?? 0
+            let rawRange = liveTV.selectedRange()
+            let insertLoc = min(max(0, rawRange.location), storageLen)
+            let insertLen = min(max(0, rawRange.length), storageLen - insertLoc)
+            let insertRange = NSRange(location: insertLoc, length: insertLen)
+
             isProgrammaticChange = true
             withPerformingEdit {
-                if tv.shouldChangeText(in: insertRange, replacementString: mutable.string) {
-                    tv.textStorage?.beginEditing()
-                    tv.textStorage?.replaceCharacters(in: insertRange, with: mutable)
-                    tv.textStorage?.endEditing()
-                    let newLoc = min(insertLoc + mutable.length, tv.textStorage?.length ?? 0)
-                    tv.setSelectedRange(NSRange(location: newLoc, length: 0))
-                    tv.didChangeText()
+                if liveTV.shouldChangeText(in: insertRange, replacementString: mutable.string) {
+                    liveTV.textStorage?.beginEditing()
+                    liveTV.textStorage?.replaceCharacters(in: insertRange, with: mutable)
+                    liveTV.textStorage?.endEditing()
+                    let newLoc = min(insertLoc + mutable.length, liveTV.textStorage?.length ?? 0)
+                    let newSel = NSRange(location: newLoc, length: 0)
+                    liveTV.setSelectedRange(newSel)
+                    liveTV.scrollRangeToVisible(newSel)
+                    liveTV.didChangeText()
                 }
             }
             isProgrammaticChange = false
-            refreshKnownPhotoRecordNames(from: tv.attributedString())
-            syncFromTextView(tv)
-            parent.onPhotoIndexChanged?(NotePhotoRefCollector.jsonIndex(for: tv.attributedString()))
+            refreshKnownPhotoRecordNames(from: liveTV.attributedString())
+            syncFromTextView(liveTV)
+            parent.onPhotoIndexChanged?(NotePhotoRefCollector.jsonIndex(for: liveTV.attributedString()))
 
             do {
                 _ = try await CloudKitAssetService.shared.uploadNotePhoto(
@@ -807,6 +1159,7 @@ struct MarkdownEditorMac: NSViewRepresentable {
                     .foregroundColor: EditorTheme.linkColor,
                     .underlineStyle: NSUnderlineStyle.single.rawValue
                 ]
+                isProgrammaticChange = true
                 withPerformingEdit {
                     if range.length > 0, NSMaxRange(range) <= storageLen {
                         if tv.shouldChangeText(in: range, replacementString: nil) {
@@ -816,7 +1169,6 @@ struct MarkdownEditorMac: NSViewRepresentable {
                             tv.didChangeText()
                         }
                     } else {
-                        // No selection: insert the host (or the URL itself) as linked text, like iOS.
                         let linkText = URLComponents(url: url, resolvingAgainstBaseURL: false)?.host ?? urlString
                         var insertionAttrs = baseLinkAttributes
                         insertionAttrs[.font] = (tv.typingAttributes[.font] as? NSFont) ?? EditorTheme.baseFont
@@ -828,11 +1180,21 @@ struct MarkdownEditorMac: NSViewRepresentable {
                             tv.textStorage?.replaceCharacters(in: insertRange, with: insertion)
                             tv.textStorage?.endEditing()
                             let newLoc = min(insertLoc + insertion.length, tv.textStorage?.length ?? 0)
-                            tv.setSelectedRange(NSRange(location: newLoc, length: 0))
+                            let newSel = NSRange(location: newLoc, length: 0)
+                            tv.setSelectedRange(newSel)
+                            tv.scrollRangeToVisible(newSel)
                             tv.didChangeText()
                         }
                     }
                 }
+                isProgrammaticChange = false
+                // Clear .link from typingAttributes so subsequent typing doesn't extend the link.
+                var ta = tv.typingAttributes
+                ta.removeValue(forKey: .link)
+                ta.removeValue(forKey: .underlineStyle)
+                ta[.foregroundColor] = EditorTheme.textColor
+                tv.typingAttributes = ta
+                typingModes.remove(.underline)
                 syncFromTextView(tv)
             }
         }
@@ -841,13 +1203,250 @@ struct MarkdownEditorMac: NSViewRepresentable {
 
 final class MacEditorTextView: NSTextView {
     weak var owningCoordinator: MarkdownEditorMac.Coordinator?
+
+    private struct PhotoResizeTarget {
+        let range: NSRange
+        let width: CGFloat
+    }
+
+    private var pendingResizeTargets: [PhotoResizeTarget] = []
+
+    // MARK: - Paste sanitization (strip RTF colors/fonts/raw images)
+
+    override func paste(_ sender: Any?) {
+        let pboard = NSPasteboard.general
+        if let raw = pboard.string(forType: .string) {
+            let normalized = raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            let sel = selectedRange()
+            var attrs = typingAttributes
+            if attrs[.font] == nil { attrs[.font] = EditorTheme.baseFont }
+            if attrs[.foregroundColor] == nil { attrs[.foregroundColor] = EditorTheme.textColor }
+            attrs.removeValue(forKey: .attachment)
+            attrs.removeValue(forKey: .inkSlateNotePhoto)
+            attrs.removeValue(forKey: .link)
+            attrs.removeValue(forKey: .backgroundColor)
+            let styled = NSAttributedString(string: normalized, attributes: attrs)
+            if shouldChangeText(in: sel, replacementString: normalized) {
+                textStorage?.beginEditing()
+                textStorage?.replaceCharacters(in: sel, with: styled)
+                textStorage?.endEditing()
+                let newLoc = min(sel.location + styled.length, textStorage?.length ?? 0)
+                setSelectedRange(NSRange(location: newLoc, length: 0))
+                didChangeText()
+            }
+            return
+        }
+        if let image = NSImage(pasteboard: pboard), owningCoordinator?.canUseNotePhotos == true {
+            owningCoordinator?.handlePastedImage(image)
+            return
+        }
+        // Ignore raw binary / unsupported pasteboard formats so un-uploaded attachments never enter storage.
+    }
+
+    override func pasteAsRichText(_ sender: Any?) {
+        paste(sender)
+    }
+
+    // MARK: - Keyboard shortcuts (Cmd+B/I/U/K, Cmd+Shift+8/7)
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard isEditable, window?.firstResponder === self else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        if flags == [.command] {
+            switch key {
+            case "b":
+                owningCoordinator?.handleMarkdownAction(.bold)
+                return true
+            case "i":
+                owningCoordinator?.handleMarkdownAction(.italic)
+                return true
+            case "u":
+                owningCoordinator?.handleMarkdownAction(.underline)
+                return true
+            case "k":
+                owningCoordinator?.handleMarkdownAction(.link)
+                return true
+            default:
+                break
+            }
+        } else if flags == [.command, .shift] {
+            switch key {
+            case "8", "*":
+                owningCoordinator?.handleMarkdownAction(.bulletList)
+                return true
+            case "7", "&":
+                owningCoordinator?.handleMarkdownAction(.numberedList)
+                return true
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    // MARK: - Photo resize context menu
+
+    private func photoAttachmentRange(at viewPoint: NSPoint) -> NSRange? {
+        guard let storage = textStorage, storage.length > 0 else { return nil }
+        let containerPoint = NSPoint(
+            x: viewPoint.x - textContainerOrigin.x,
+            y: viewPoint.y - textContainerOrigin.y
+        )
+
+        var candidateCharIndex: Int?
+        if let tlm = textLayoutManager, let contentManager = tlm.textContentManager {
+            if let fragment = tlm.textLayoutFragment(for: containerPoint),
+               fragment.layoutFragmentFrame.insetBy(dx: -4, dy: -4).contains(containerPoint) {
+                let targetRange = fragment.textElement?.elementRange ?? fragment.rangeInElement
+                let fragOffset = contentManager.offset(from: contentManager.documentRange.location, to: targetRange.location)
+                let fragLen = contentManager.offset(from: targetRange.location, to: targetRange.endLocation)
+                let safeLoc = max(0, min(fragOffset, storage.length))
+                let safeLen = max(0, min(fragLen, storage.length - safeLoc))
+                if safeLen > 0 {
+                    storage.enumerateAttribute(.inkSlateNotePhoto, in: NSRange(location: safeLoc, length: safeLen), options: []) { value, range, stop in
+                        guard value != nil, range.length > 0 else { return }
+                        candidateCharIndex = range.location
+                        stop.pointee = true
+                    }
+                }
+            }
+        } else if let lm = layoutManager, let tc = textContainer, lm.numberOfGlyphs > 0 {
+            let glyphIndex = lm.glyphIndex(for: containerPoint, in: tc, fractionOfDistanceThroughGlyph: nil)
+            if glyphIndex < lm.numberOfGlyphs {
+                let rect = lm.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: tc)
+                if rect.insetBy(dx: -4, dy: -4).contains(containerPoint) {
+                    candidateCharIndex = lm.characterIndexForGlyph(at: glyphIndex)
+                }
+            }
+        }
+
+        guard let charIndex = candidateCharIndex, charIndex < storage.length else { return nil }
+        var eff = NSRange()
+        guard storage.attribute(.inkSlateNotePhoto, at: charIndex, effectiveRange: &eff) != nil, eff.length > 0 else {
+            return nil
+        }
+        return eff
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let baseMenu = super.menu(for: event) ?? NSMenu()
+        guard isEditable,
+              let coord = owningCoordinator,
+              !coord.parent.notePhotosDisabled else {
+            return baseMenu
+        }
+        let localPt = convert(event.locationInWindow, from: nil)
+        guard let photoRange = photoAttachmentRange(at: localPt),
+              let storage = textStorage,
+              photoRange.location < storage.length else {
+            return baseMenu
+        }
+
+        let maxW = max(80, min(900, NotePhotoAttachment.textColumnWidth(for: self)))
+        let meta = storage.attribute(.inkSlateNotePhoto, at: photoRange.location, effectiveRange: nil) as? [AnyHashable: Any]
+        let currentW = max(80, min(900, CGFloat((meta?[NotePhotoAttachment.dictWidthKey] as? NSNumber)?.doubleValue ?? 280)))
+
+        let presets: [(title: String, width: CGFloat)] = [
+            ("Extra Small", min(maxW, max(80, min(100, (maxW * 0.30).rounded())))),
+            ("Small", min(maxW, max(80, min(160, (maxW * 0.46).rounded())))),
+            ("Medium", min(maxW, max(80, min(240, (maxW * 0.66).rounded())))),
+            ("Large", maxW.rounded())
+        ]
+        let nearestIdx = presets.enumerated().min(by: {
+            abs($0.element.width - currentW) < abs($1.element.width - currentW)
+        })?.offset
+
+        pendingResizeTargets = presets.map { PhotoResizeTarget(range: photoRange, width: $0.width) }
+        let submenu = NSMenu(title: "Image Size")
+        for (idx, preset) in presets.enumerated() {
+            let item = NSMenuItem(title: preset.title, action: #selector(handlePhotoResizeMenuItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = idx
+            item.state = (idx == nearestIdx) ? .on : .off
+            submenu.addItem(item)
+        }
+
+        let parentItem = NSMenuItem(title: "Image Size", action: nil, keyEquivalent: "")
+        parentItem.submenu = submenu
+        baseMenu.insertItem(NSMenuItem.separator(), at: 0)
+        baseMenu.insertItem(parentItem, at: 0)
+        return baseMenu
+    }
+
+    @objc private func handlePhotoResizeMenuItem(_ sender: NSMenuItem) {
+        let idx = sender.tag
+        guard idx >= 0, idx < pendingResizeTargets.count else { return }
+        let target = pendingResizeTargets[idx]
+        owningCoordinator?.resizeNotePhoto(at: target.range, width: target.width)
+    }
 }
 
 enum MacWysiwygActionHandler {
+    private static let headerLineSpacing: CGFloat = 6
+    private static let headerParagraphBefore: CGFloat = 8
+    private static let headerParagraphAfter: CGFloat = 8
+
+    static func bodyParagraphStyle(preservingAlignment align: NSTextAlignment = .natural) -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 0
+        style.paragraphSpacingBefore = 0
+        style.paragraphSpacing = 0
+        style.alignment = align
+        return style
+    }
+
+    private static func headerSpec(_ action: MarkdownAction) -> (size: CGFloat, weight: NSFont.Weight) {
+        let base = EditorTheme.baseFont.pointSize
+        switch action {
+        case .header1: return (round(base * 1.55), .bold)
+        case .header2: return (round(base * 1.30), .semibold)
+        case .header3: return (round(base * 1.12), .semibold)
+        default: return (base, .regular)
+        }
+    }
+
+    private static func isSameHeadingLine(storage: NSTextStorage, lineR: NSRange, as action: MarkdownAction) -> Bool {
+        guard lineR.length > 0, NSMaxRange(lineR) <= storage.length else { return false }
+        let s = headerSpec(action)
+        guard let font = storage.attribute(.font, at: lineR.location, effectiveRange: nil) as? NSFont,
+              abs(font.pointSize - s.size) < 0.85 else { return false }
+        guard let p = storage.attribute(.paragraphStyle, at: lineR.location, effectiveRange: nil) as? NSParagraphStyle,
+              p.paragraphSpacingBefore >= 2, p.lineSpacing > 0 else { return false }
+        return true
+    }
+
+    private static func allRunsHaveFontTrait(_ storage: NSTextStorage, range: NSRange, trait: NSFontDescriptor.SymbolicTraits) -> Bool {
+        var all = true
+        var saw = false
+        storage.enumerateAttribute(.font, in: range, options: []) { value, r, _ in
+            guard r.length > 0 else { return }
+            saw = true
+            let font = (value as? NSFont) ?? EditorTheme.baseFont
+            if !font.fontDescriptor.symbolicTraits.contains(trait) { all = false }
+        }
+        return saw && all
+    }
+
+    private static func allRunsHaveStyleKey(_ storage: NSTextStorage, range: NSRange, key: NSAttributedString.Key) -> Bool {
+        var all = true
+        var saw = false
+        storage.enumerateAttribute(key, in: range, options: []) { value, r, _ in
+            guard r.length > 0 else { return }
+            saw = true
+            if (value as? Int) != NSUnderlineStyle.single.rawValue { all = false }
+        }
+        return saw && all
+    }
+
     static func apply(_ action: MarkdownAction, to textView: NSTextView, coordinator: MarkdownEditorMac.Coordinator) {
         let range = textView.selectedRange()
-        let storage = textView.textStorage
-        guard let storage else { return }
+        guard let storage = textView.textStorage else { return }
 
         switch action {
         case .bold, .italic, .underline, .strikethrough:
@@ -858,44 +1457,63 @@ enum MacWysiwygActionHandler {
             coordinator.withPerformingEdit {
                 guard textView.shouldChangeText(in: range, replacementString: nil) else { return }
                 storage.beginEditing()
-                storage.enumerateAttributes(in: range, options: []) { attrs, r, _ in
-                    var newAttrs = attrs
-                    switch action {
-                    case .bold:
-                        if let font = attrs[.font] as? NSFont {
-                            var traits = font.fontDescriptor.symbolicTraits
-                            if traits.contains(.bold) { traits.remove(.bold) } else { traits.insert(.bold) }
-                            let d = font.fontDescriptor.withSymbolicTraits(traits)
-                            newAttrs[.font] = NSFont(descriptor: d, size: font.pointSize) ?? font
-                        }
-                    case .italic:
-                        if let font = attrs[.font] as? NSFont {
-                            var traits = font.fontDescriptor.symbolicTraits
-                            if traits.contains(.italic) { traits.remove(.italic) } else { traits.insert(.italic) }
-                            let d = font.fontDescriptor.withSymbolicTraits(traits)
-                            newAttrs[.font] = NSFont(descriptor: d, size: font.pointSize) ?? font
-                        }
-                    case .underline:
-                        let current = (attrs[.underlineStyle] as? Int) == NSUnderlineStyle.single.rawValue
-                        newAttrs[.underlineStyle] = current ? 0 : NSUnderlineStyle.single.rawValue
-                    case .strikethrough:
-                        let current = (attrs[.strikethroughStyle] as? Int) == NSUnderlineStyle.single.rawValue
-                        newAttrs[.strikethroughStyle] = current ? 0 : NSUnderlineStyle.single.rawValue
-                    default: break
+                switch action {
+                case .bold:
+                    let enable = !allRunsHaveFontTrait(storage, range: range, trait: .bold)
+                    storage.enumerateAttribute(.font, in: range, options: []) { value, r, _ in
+                        guard r.length > 0 else { return }
+                        let base = (value as? NSFont) ?? EditorTheme.baseFont
+                        let isItalic = base.fontDescriptor.symbolicTraits.contains(.italic)
+                        let newFont = EditorTheme.font(size: base.pointSize, weight: enable ? .bold : .regular, italic: isItalic)
+                        storage.addAttribute(.font, value: newFont, range: r)
                     }
-                    storage.setAttributes(newAttrs, range: r)
+                case .italic:
+                    let enable = !allRunsHaveFontTrait(storage, range: range, trait: .italic)
+                    storage.enumerateAttribute(.font, in: range, options: []) { value, r, _ in
+                        guard r.length > 0 else { return }
+                        let base = (value as? NSFont) ?? EditorTheme.baseFont
+                        let traitsDict = base.fontDescriptor.object(forKey: .traits) as? [NSFontDescriptor.TraitKey: Any]
+                        let rawWeight = (traitsDict?[.weight] as? CGFloat) ?? NSFont.Weight.regular.rawValue
+                        let weight: NSFont.Weight = base.fontDescriptor.symbolicTraits.contains(.bold)
+                            ? .bold
+                            : (rawWeight >= 0.23 ? .semibold : NSFont.Weight(rawValue: rawWeight))
+                        let newFont = EditorTheme.font(size: base.pointSize, weight: weight, italic: enable)
+                        storage.addAttribute(.font, value: newFont, range: r)
+                    }
+                case .underline:
+                    if allRunsHaveStyleKey(storage, range: range, key: .underlineStyle) {
+                        storage.removeAttribute(.underlineStyle, range: range)
+                    } else {
+                        storage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+                    }
+                case .strikethrough:
+                    if allRunsHaveStyleKey(storage, range: range, key: .strikethroughStyle) {
+                        storage.removeAttribute(.strikethroughStyle, range: range)
+                    } else {
+                        storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+                    }
+                default:
+                    break
                 }
                 storage.endEditing()
                 textView.didChangeText()
             }
+            let len = storage.length
+            if len > 0 {
+                let idx = max(0, min(NSMaxRange(range) - 1, len - 1))
+                coordinator.setTypingModesFromAttributes(storage.attributes(at: idx, effectiveRange: nil), in: textView)
+            }
+
         case .removeFormat:
             // With no selection, only reset typing attributes (matches iOS; never wipe the whole note).
             if range.length > 0, NSMaxRange(range) <= storage.length {
+                let ns = storage.string as NSString
+                let paraRange = ns.paragraphRange(for: range)
                 coordinator.withPerformingEdit {
-                    guard textView.shouldChangeText(in: range, replacementString: nil) else { return }
+                    guard textView.shouldChangeText(in: paraRange, replacementString: nil) else { return }
                     var preserved: [(range: NSRange, attrs: [NSAttributedString.Key: Any])] = []
                     let keepKeys: [NSAttributedString.Key] = [.attachment, .inkSlateNotePhoto, .link]
-                    storage.enumerateAttributes(in: range, options: []) { attrs, r, _ in
+                    storage.enumerateAttributes(in: paraRange, options: []) { attrs, r, _ in
                         var kept: [NSAttributedString.Key: Any] = [:]
                         for k in keepKeys { if let v = attrs[k] { kept[k] = v } }
                         if !kept.isEmpty { preserved.append((r, kept)) }
@@ -903,54 +1521,130 @@ enum MacWysiwygActionHandler {
                     storage.beginEditing()
                     storage.setAttributes([
                         .font: EditorTheme.baseFont,
-                        .foregroundColor: EditorTheme.textColor
-                    ], range: range)
+                        .foregroundColor: EditorTheme.textColor,
+                        .paragraphStyle: bodyParagraphStyle()
+                    ], range: paraRange)
                     for run in preserved { storage.addAttributes(run.attrs, range: run.range) }
                     storage.endEditing()
                     textView.didChangeText()
                 }
             }
+            var ta = textView.typingAttributes
+            ta[.font] = EditorTheme.baseFont
+            ta[.foregroundColor] = EditorTheme.textColor
+            ta[.paragraphStyle] = bodyParagraphStyle()
+            ta.removeValue(forKey: .underlineStyle)
+            ta.removeValue(forKey: .strikethroughStyle)
+            ta.removeValue(forKey: .link)
+            textView.typingAttributes = ta
             coordinator.clearTypingModes()
+
         case .header1, .header2, .header3:
-            let size: CGFloat
-            switch action {
-            case .header1: size = EditorTheme.baseFont.pointSize * 1.5
-            case .header2: size = EditorTheme.baseFont.pointSize * 1.3
-            case .header3: size = EditorTheme.baseFont.pointSize * 1.15
-            default: size = EditorTheme.baseFont.pointSize
+            let spec = headerSpec(action)
+            let headingFont = EditorTheme.font(size: spec.size, weight: spec.weight)
+            let full = storage.string as NSString
+            let lrs = WysiwygActionHandler.lineRangesCoveredBySelection(full, range)
+            let nonEmptyLines = lrs.filter { $0.length > 0 && $0.location < storage.length }
+
+            guard storage.length > 0, !nonEmptyLines.isEmpty else {
+                var ta = textView.typingAttributes
+                let existingFont = ta[.font] as? NSFont
+                let existingStyle = ta[.paragraphStyle] as? NSParagraphStyle
+                let alreadySame = existingFont.map { abs($0.pointSize - spec.size) < 0.85 } == true
+                    && (existingStyle?.paragraphSpacingBefore ?? 0) >= 2
+                if alreadySame {
+                    let align = existingStyle?.alignment ?? .natural
+                    ta[.font] = EditorTheme.baseFont
+                    ta[.paragraphStyle] = bodyParagraphStyle(preservingAlignment: align)
+                } else {
+                    ta[.font] = headingFont
+                    let style = (existingStyle?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                    style.lineSpacing = headerLineSpacing
+                    style.paragraphSpacingBefore = headerParagraphBefore
+                    style.paragraphSpacing = headerParagraphAfter
+                    ta[.paragraphStyle] = style
+                }
+                textView.typingAttributes = ta
+                return
             }
-            let headingFont = EditorTheme.font(size: size, weight: .bold)
-            let clampedLoc = min(max(0, range.location), storage.length)
-            let clampedLen = min(range.length, storage.length - clampedLoc)
-            let para = (storage.string as NSString).paragraphRange(for: NSRange(location: clampedLoc, length: clampedLen))
-            if para.length > 0, NSMaxRange(para) <= storage.length {
+
+            let turnToBody = nonEmptyLines.allSatisfy { isSameHeadingLine(storage: storage, lineR: $0, as: action) }
+            if let br = WysiwygActionHandler.blockRangeForLineRanges(nonEmptyLines), NSMaxRange(br) <= storage.length {
                 coordinator.withPerformingEdit {
-                    guard textView.shouldChangeText(in: para, replacementString: nil) else { return }
+                    guard textView.shouldChangeText(in: br, replacementString: nil) else { return }
                     storage.beginEditing()
-                    storage.addAttribute(.font, value: headingFont, range: para)
+                    for lr in nonEmptyLines {
+                        let safeRange = NSRange(location: lr.location, length: min(lr.length, storage.length - lr.location))
+                        guard safeRange.length > 0 else { continue }
+                        let existingStyle = storage.attribute(.paragraphStyle, at: safeRange.location, effectiveRange: nil) as? NSParagraphStyle
+                        if turnToBody {
+                            let align = existingStyle?.alignment ?? .natural
+                            storage.addAttributes([
+                                .font: EditorTheme.baseFont,
+                                .paragraphStyle: bodyParagraphStyle(preservingAlignment: align)
+                            ], range: safeRange)
+                        } else {
+                            let style = (existingStyle?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                            style.lineSpacing = headerLineSpacing
+                            style.paragraphSpacingBefore = headerParagraphBefore
+                            style.paragraphSpacing = headerParagraphAfter
+                            storage.addAttributes([
+                                .font: headingFont,
+                                .paragraphStyle: style
+                            ], range: safeRange)
+                        }
+                    }
                     storage.endEditing()
                     textView.didChangeText()
                 }
-            } else {
-                var ta = textView.typingAttributes
-                ta[.font] = headingFont
-                textView.typingAttributes = ta
             }
+
+            var ta = textView.typingAttributes
+            let existingAlign = (ta[.paragraphStyle] as? NSParagraphStyle)?.alignment ?? .natural
+            if turnToBody {
+                ta[.font] = EditorTheme.baseFont
+                ta[.paragraphStyle] = bodyParagraphStyle(preservingAlignment: existingAlign)
+            } else {
+                ta[.font] = headingFont
+                let style = (ta[.paragraphStyle] as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
+                style.lineSpacing = headerLineSpacing
+                style.paragraphSpacingBefore = headerParagraphBefore
+                style.paragraphSpacing = headerParagraphAfter
+                ta[.paragraphStyle] = style
+            }
+            textView.typingAttributes = ta
+
         case .alignLeft, .alignCenter, .alignRight:
             let alignment: NSTextAlignment = action == .alignLeft ? .left : (action == .alignCenter ? .center : .right)
-            let clampedLoc = min(max(0, range.location), storage.length)
-            let clampedLen = min(range.length, storage.length - clampedLoc)
-            let para = (storage.string as NSString).paragraphRange(for: NSRange(location: clampedLoc, length: clampedLen))
-            if para.length > 0, para.location < storage.length, NSMaxRange(para) <= storage.length {
-                let existing = storage.attribute(.paragraphStyle, at: para.location, effectiveRange: nil) as? NSParagraphStyle
-                let style = (existing?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
-                style.alignment = alignment
-                coordinator.withPerformingEdit {
-                    guard textView.shouldChangeText(in: para, replacementString: nil) else { return }
-                    storage.beginEditing()
-                    storage.addAttribute(.paragraphStyle, value: style, range: para)
-                    storage.endEditing()
-                    textView.didChangeText()
+            if storage.length > 0 {
+                let ns = storage.string as NSString
+                let lrs = WysiwygActionHandler.lineRangesCoveredBySelection(ns, range)
+                var uniqueParas: [NSRange] = []
+                var seen = Set<String>()
+                for lr in lrs {
+                    let loc = min(lr.location, max(0, storage.length - 1))
+                    let pr = ns.paragraphRange(for: NSRange(location: loc, length: 0))
+                    if pr.length > 0, NSMaxRange(pr) <= storage.length {
+                        let key = "\(pr.location)|\(pr.length)"
+                        if seen.insert(key).inserted {
+                            uniqueParas.append(pr)
+                        }
+                    }
+                }
+                if let first = uniqueParas.first, let last = uniqueParas.last {
+                    let unionRange = NSRange(location: first.location, length: NSMaxRange(last) - first.location)
+                    coordinator.withPerformingEdit {
+                        guard textView.shouldChangeText(in: unionRange, replacementString: nil) else { return }
+                        storage.beginEditing()
+                        for pr in uniqueParas {
+                            let existing = storage.attribute(.paragraphStyle, at: pr.location, effectiveRange: nil) as? NSParagraphStyle
+                            let style = (existing?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                            style.alignment = alignment
+                            storage.addAttribute(.paragraphStyle, value: style, range: pr)
+                        }
+                        storage.endEditing()
+                        textView.didChangeText()
+                    }
                 }
             }
             var ta = textView.typingAttributes
@@ -959,10 +1653,12 @@ enum MacWysiwygActionHandler {
             taStyle.alignment = alignment
             ta[.paragraphStyle] = taStyle
             textView.typingAttributes = ta
+
         case .indent:
             coordinator.applyIndent(outdent: false, in: textView)
         case .outdent:
             coordinator.applyIndent(outdent: true, in: textView)
+
         case .bulletList, .numberedList:
             let full = storage.string as NSString
             let lrs = WysiwygActionHandler.lineRangesCoveredBySelection(full, range)
@@ -990,8 +1686,8 @@ enum MacWysiwygActionHandler {
                 newLines = newLines.map(renumberDecimalLineIfNeeded)
             }
 
-            // Replace only the changed prefix of each line (in reverse order) so trailing newlines,
-            // inline formatting (bold/italic/links/headings), and inline photos are preserved.
+            // Replace only the changed prefix of each line (in reverse order) in a single editing transaction
+            // so trailing newlines, inline formatting, and inline photos are preserved.
             var edits: [(range: NSRange, text: String)] = []
             var totalDelta = 0
             for (lr, pair) in zip(lrs, zip(rawLines, newLines)) {
@@ -1010,10 +1706,11 @@ enum MacWysiwygActionHandler {
 
             let um = textView.undoManager
             um?.beginUndoGrouping()
+            var didModify = false
             coordinator.withPerformingEdit {
+                storage.beginEditing()
                 for edit in edits.reversed() where NSMaxRange(edit.range) <= storage.length {
                     if textView.shouldChangeText(in: edit.range, replacementString: edit.text) {
-                        storage.beginEditing()
                         storage.replaceCharacters(in: edit.range, with: edit.text)
                         let insertedLen = (edit.text as NSString).length
                         if insertedLen > 0, edit.range.location + insertedLen <= storage.length {
@@ -1026,9 +1723,12 @@ enum MacWysiwygActionHandler {
                                 storage.addAttribute(.foregroundColor, value: EditorTheme.textColor, range: insertedRange)
                             }
                         }
-                        storage.endEditing()
-                        textView.didChangeText()
+                        didModify = true
                     }
+                }
+                storage.endEditing()
+                if didModify {
+                    textView.didChangeText()
                 }
             }
             um?.endUndoGrouping()
@@ -1079,36 +1779,72 @@ struct MarkdownPreviewTextViewMac: NSViewRepresentable {
         textView.isEditable = false
         textView.isSelectable = true
         textView.drawsBackground = false
-        textView.textContainer?.containerSize = NSSize(width: preferredColumnWidth, height: .greatestFiniteMagnitude)
-        textView.textContainer?.widthTracksTextView = false
         let column = max(60, preferredColumnWidth)
+        textView.textContainer?.containerSize = NSSize(width: column, height: .greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = false
+        context.coordinator.textView = textView
         context.coordinator.lastContent = content
         context.coordinator.lastWidth = column
+        applyContent(content, column: column, to: textView)
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    private func applyContent(_ content: String, column: CGFloat, to textView: NSTextView) {
+        textView.textContainer?.containerSize = NSSize(width: column, height: .greatestFiniteMagnitude)
         if let (attr, _) = MarkdownSerialization.deserialize(content, maxWidth: column) {
             let mutable = NSMutableAttributedString(attributedString: attr)
             NotePhotoAttachment.repairAttachmentBounds(in: mutable, columnWidth: column)
             textView.textStorage?.setAttributedString(mutable)
+            if let storage = textView.textStorage, storage.length > 0 {
+                NotePhotoAttachment.invalidateLayout(
+                    for: NSRange(location: 0, length: storage.length),
+                    in: storage,
+                    textLayoutManager: textView.textLayoutManager
+                )
+            }
             NotePhotoCloudHydrator.hydrate(textView: textView, overrideColumnWidth: column)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView else { return }
                 NotePhotoCloudHydrator.hydrate(textView: textView, overrideColumnWidth: column)
             }
         } else {
             textView.string = content
         }
-        scrollView.documentView = textView
-        return scrollView
     }
 
-    /// Remembers what is currently shown so unrelated SwiftUI updates don't rebuild the whole note.
+    /// Remembers what is currently shown so unrelated SwiftUI updates don't rebuild the whole note,
+    /// and re-hydrates automatically when photo caches finish warming.
     final class Coordinator {
+        weak var textView: NSTextView?
         var lastContent: String?
         var lastWidth: CGFloat = 0
+        private var cacheWarmedObserver: NSObjectProtocol?
+
+        init() {
+            cacheWarmedObserver = NotificationCenter.default.addObserver(
+                forName: .inkSlateNotePhotoCachesWarmed,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, let tv = self.textView else { return }
+                let col = self.lastWidth > 0 ? self.lastWidth : NotePhotoAttachment.textColumnWidth(for: tv)
+                NotePhotoCloudHydrator.hydrate(textView: tv, overrideColumnWidth: col)
+            }
+        }
+
+        deinit {
+            if let cacheWarmedObserver {
+                NotificationCenter.default.removeObserver(cacheWarmedObserver)
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         guard let textView = nsView.documentView as? NSTextView else { return }
+        context.coordinator.textView = textView
         let column = max(60, preferredColumnWidth)
         if context.coordinator.lastContent == content, context.coordinator.lastWidth == column {
             NotePhotoCloudHydrator.hydrate(textView: textView, overrideColumnWidth: column)
@@ -1116,32 +1852,13 @@ struct MarkdownPreviewTextViewMac: NSViewRepresentable {
         }
         context.coordinator.lastContent = content
         context.coordinator.lastWidth = column
-        if let (attr, _) = MarkdownSerialization.deserialize(content, maxWidth: column) {
-            let mutable = NSMutableAttributedString(attributedString: attr)
-            NotePhotoAttachment.repairAttachmentBounds(in: mutable, columnWidth: column)
-            textView.textStorage?.setAttributedString(mutable)
-            NotePhotoCloudHydrator.hydrate(textView: textView, overrideColumnWidth: column)
-            DispatchQueue.main.async {
-                NotePhotoCloudHydrator.hydrate(textView: textView, overrideColumnWidth: column)
-            }
-        } else {
-            textView.string = content
-        }
+        applyContent(content, column: column, to: textView)
     }
 }
 
 enum WysiwygActionHandler {
     static func nextTopLevelDecimal(before lineIndex: Int, lines: [String]) -> Int {
-        let upper = min(lineIndex - 1, lines.count - 1)
-        guard upper >= 0 else { return 1 }
-        for i in stride(from: upper, through: 0, by: -1) {
-            let raw = lines[i]
-            if raw.first == " " { continue }
-            if let r = raw.range(of: "^\\d+\\. ", options: .regularExpression) {
-                if let n = Int(String(raw[r].dropLast(2))) { return n + 1 }
-            }
-        }
-        return 1
+        WordListLineKind.nextTopLevelDecimal(before: lineIndex, lines: lines)
     }
 
     static func lineRangesCoveredBySelection(_ full: NSString, _ sel: NSRange) -> [NSRange] {
@@ -1183,42 +1900,45 @@ enum WysiwygActionHandler {
     }
 
     static func convertNumberedLineToBulletLine(_ line: String) -> String {
-        let n = line as NSString
-        let r1 = n.range(of: "^\\s*\\d+\\. ", options: .regularExpression)
-        if r1.location != NSNotFound { return n.replacingCharacters(in: r1, with: leadingSpacePrefix(line) + "• ") }
-        let r2 = n.range(of: "^\\s*\\d+\\) ", options: .regularExpression)
-        if r2.location != NSNotFound { return n.replacingCharacters(in: r2, with: leadingSpacePrefix(line) + "• ") }
-        let r3 = n.range(of: "^\\s*[a-z]\\) ", options: .regularExpression)
-        if r3.location != NSNotFound { return n.replacingCharacters(in: r3, with: leadingSpacePrefix(line) + "◦ ") }
+        let sp = leadingSpacePrefix(line)
+        let level = WordListLineKind.listLevel(leading: sp)
+        let after = String(line.dropFirst(sp.count))
+        let a = after as NSString
+        for p in ["^\\d+\\. ", "^\\d+\\) ", "^[a-z]\\) "] {
+            let r = a.range(of: p, options: .regularExpression)
+            if r.location != NSNotFound {
+                return sp + WordListLineKind.bulletMark(forLevel: level) + a.substring(from: r.location + r.length)
+            }
+        }
         return line
     }
 
     static func convertBulletLineToNumberedLine(_ line: String) -> String {
-        let n = line as NSString
-        let r1 = n.range(of: "^\\s*• ", options: .regularExpression)
-        if r1.location != NSNotFound { return n.replacingCharacters(in: r1, with: leadingSpacePrefix(line) + "1. ") }
-        let r2 = n.range(of: "^\\s*◦ ", options: .regularExpression)
-        if r2.location != NSNotFound { return n.replacingCharacters(in: r2, with: leadingSpacePrefix(line) + "a) ") }
-        let r3 = n.range(of: "^\\s*▪ ", options: .regularExpression)
-        if r3.location != NSNotFound { return n.replacingCharacters(in: r3, with: leadingSpacePrefix(line) + "1) ") }
+        let sp = leadingSpacePrefix(line)
+        let level = WordListLineKind.listLevel(leading: sp)
+        let rest = String(line.dropFirst(sp.count))
+        if let b = rest.range(of: "^[•◦▪] ", options: .regularExpression) {
+            let marker = level == 0 ? "1. " : (level == 1 ? "a) " : "1) ")
+            return sp + marker + String(rest[b.upperBound...])
+        }
         return line
     }
 
     static func addListMarkerToPlainLine(_ line: String, numbered: Bool) -> String {
         let sp = leadingSpacePrefix(line)
+        let level = WordListLineKind.listLevel(leading: sp)
         let core = String(line.dropFirst(sp.count))
-        if numbered { return sp + "1. " + core }
-        return sp + "• " + core
+        if numbered {
+            let marker = level == 0 ? "1. " : (level == 1 ? "a) " : "1) ")
+            return sp + marker + core
+        }
+        return sp + WordListLineKind.bulletMark(forLevel: level) + core
     }
 
     static func transformListLine(_ line: String, action: MarkdownAction) -> String {
-        let n = line as NSString
-        let r = line.startIndex..<line.endIndex
-        let rNS = NSRange(r, in: line)
-        let hasNumber = n.range(of: "^\\s*\\d+\\. ", options: .regularExpression, range: rNS).location != NSNotFound
-            || n.range(of: "^\\s*\\d+\\) ", options: .regularExpression, range: rNS).location != NSNotFound
-            || n.range(of: "^\\s*[a-z]\\) ", options: .regularExpression, range: rNS).location != NSNotFound
-        let hasBullet = n.range(of: "^\\s*[•◦▪] ", options: .regularExpression, range: rNS).location != NSNotFound
+        let rNS = NSRange(line.startIndex..<line.endIndex, in: line)
+        let hasNumber = WordListLineKind.detectNumbered(in: line, rNS) != nil
+        let hasBullet = WordListLineKind.detectBullet(in: line, rNS) != nil
         switch action {
         case .bulletList:
             if hasNumber { return convertNumberedLineToBulletLine(line) }
@@ -1233,45 +1953,25 @@ enum WysiwygActionHandler {
     }
 
     static func listMarkerPrefixUTF16Length(_ line: String) -> Int? {
-        let n = line as NSString
-        let paren = n.range(of: "^\\s*\\d+\\) ", options: .regularExpression)
-        if paren.location != NSNotFound { return paren.length }
-        let letter = n.range(of: "^\\s*[a-z]\\) ", options: .regularExpression)
-        if letter.location != NSNotFound { return letter.length }
-        let numbered = n.range(of: "^\\s*\\d+\\. ", options: .regularExpression)
-        if numbered.location != NSNotFound { return numbered.length }
-        let bullet = n.range(of: "^\\s*[•◦▪] ", options: .regularExpression)
-        if bullet.location != NSNotFound { return bullet.length }
-        return nil
+        ListEditingLogic.listMarkerPrefixUTF16Length(line)
     }
 
     static func leadingSpacePrefix(_ line: String) -> String {
-        String(line.prefix(while: { $0 == " " }))
+        WordListLineKind.leadingPrefix(line)
     }
 
     static func removeListMarkerForToggle(_ line: String, bullet: Bool) -> String {
-        let n = line as NSString
-        if bullet {
-            for p in ["^\\s*• ", "^\\s*◦ ", "^\\s*▪ "] {
-                let r = n.range(of: p, options: .regularExpression)
-                if r.location != NSNotFound { return n.replacingCharacters(in: r, with: "") }
-            }
-            return line
-        } else {
-            for p in ["^\\s*\\d+\\. ", "^\\s*\\d+\\) ", "^\\s*[a-z]\\) "] {
-                let r = n.range(of: p, options: .regularExpression)
-                if r.location != NSNotFound { return n.replacingCharacters(in: r, with: "") }
-            }
-            return line
-        }
+        ListEditingLogic.removingListMarker(from: line, bullet: bullet)
     }
 
     static func newCursorInLineAfterListEdit(oldLine: String, newLine: String, cursorInLine: Int, pOld: Int, pNew: Int) -> Int {
-        if cursorInLine < pOld {
-            return min(cursorInLine, pNew)
-        }
-        let diff = pNew - pOld
-        return cursorInLine + diff
+        ListEditingLogic.newCursorInLineAfterListEdit(
+            oldLine: oldLine,
+            newLine: newLine,
+            cursorInLine: cursorInLine,
+            pOld: pOld,
+            pNew: pNew
+        )
     }
 }
 #endif

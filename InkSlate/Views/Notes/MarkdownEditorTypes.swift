@@ -33,4 +33,9 @@ protocol MarkdownEditorCoordinating: AnyObject {
     func serializeContent(from attributed: NSAttributedString) -> String
     func currentSerializedContent() -> String?
     func currentImageUrlsJSON() -> String?
+    func syncToolbarActiveStyles()
+}
+
+extension MarkdownEditorCoordinating {
+    func syncToolbarActiveStyles() {}
 }

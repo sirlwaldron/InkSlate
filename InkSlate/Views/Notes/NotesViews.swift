@@ -7,10 +7,48 @@ import UIKit
 #endif
 import CoreData
 
-// MARK: - Sort Options
+// MARK: - Lightweight Folder Counts (No Full Notes Fetch / Faulting)
+private enum NotesFolderCountQuery {
+    static func fetchCounts(in context: NSManagedObjectContext) -> (totalActive: Int, byProjectID: [NSManagedObjectID: Int]) {
+        let activePredicate = NSPredicate(format: "isMarkedDeleted == NO")
+
+        let totalRequest = NSFetchRequest<NSFetchRequestResult>(entityName: "Notes")
+        totalRequest.predicate = activePredicate
+        let totalActive = (try? context.count(for: totalRequest)) ?? 0
+
+        let groupRequest = NSFetchRequest<NSDictionary>(entityName: "Notes")
+        groupRequest.resultType = .dictionaryResultType
+        groupRequest.predicate = NSPredicate(format: "isMarkedDeleted == NO AND project != nil")
+
+        let countExpression = NSExpression(
+            forFunction: "count:",
+            arguments: [NSExpression(forKeyPath: "isMarkedDeleted")]
+        )
+        let countDesc = NSExpressionDescription()
+        countDesc.name = "noteCount"
+        countDesc.expression = countExpression
+        countDesc.expressionResultType = .integer64AttributeType
+
+        groupRequest.propertiesToFetch = ["project", countDesc]
+        groupRequest.propertiesToGroupBy = ["project"]
+
+        var byProjectID: [NSManagedObjectID: Int] = [:]
+        if let rows = try? context.fetch(groupRequest) {
+            for row in rows {
+                if let projectID = row["project"] as? NSManagedObjectID,
+                   let count = (row["noteCount"] as? NSNumber)?.intValue {
+                    byProjectID[projectID] = count
+                }
+            }
+        }
+        return (totalActive, byProjectID)
+    }
+}
 
 // MARK: - Main Notes List View
 struct NotesListView: View {
+    static let allNotesFolderSentinel = "__ALL_NOTES__"
+
     @Environment(\.managedObjectContext) private var viewContext
 
     @FetchRequest(
@@ -23,10 +61,12 @@ struct NotesListView: View {
 
     @StateObject private var searchDebouncer = SearchDebouncer(delay: 0.4)
     @State private var searchQuery: String = ""
+    @FocusState private var isSearchFocused: Bool
 
     @State private var showingNewNoteSheet = false
     @State private var selectedNote: Notes?
     @State private var selectedProject: FSProject?
+    @State private var selectedTagFilter: String?
     @State private var showingFoldersSheet = false
     @State private var showingNewProjectSheet = false
     @State private var showingProjectSettings = false
@@ -34,7 +74,8 @@ struct NotesListView: View {
     @State private var noteToMove: Notes?
     @State private var noteForDetails: Notes?
     @State private var showingNoteDetails = false
-    
+    @State private var noteToPermanentlyDelete: Notes?
+
     @AppStorage("lastSelectedFolderID") private var lastSelectedFolderID: String?
 
     @State private var sortBy: SortBy = .modificationDate
@@ -53,32 +94,47 @@ struct NotesListView: View {
     @State private var didLoadNoteList = false
     @State private var filterGeneration = 0
     @State private var refreshWorkItem: DispatchWorkItem?
-    
+
     private var defaultProject: FSProject? {
-        projects.first { $0.isDefault } ?? projects.first
+        projects.first { $0.isDefault }
     }
-    
+
     private func loadLastSelectedFolder() {
-        guard let folderIDString = lastSelectedFolderID,
-              let folderID = UUID(uuidString: folderIDString) else {
+        if lastSelectedFolderID == Self.allNotesFolderSentinel {
             selectedProject = nil
             return
         }
-        
-        if let savedFolder = projects.first(where: { $0.id == folderID }) {
-            selectedProject = savedFolder
-        } else {
-            selectedProject = nil
+        if let folderIDString = lastSelectedFolderID,
+           let folderID = UUID(uuidString: folderIDString) {
+            if let savedFolder = projects.first(where: { $0.id == folderID }) {
+                selectedProject = savedFolder
+                syncToolbarFiltersFromSelectedProject()
+                return
+            }
             lastSelectedFolderID = nil
         }
+
+        if let fallbackDefault = defaultProject {
+            selectedProject = fallbackDefault
+            syncToolbarFiltersFromSelectedProject()
+        } else {
+            selectedProject = nil
+        }
     }
-    
+
     private func saveLastSelectedFolder(_ folder: FSProject?) {
         if let folder = folder {
             lastSelectedFolderID = folder.id?.uuidString
         } else {
-            lastSelectedFolderID = nil
+            lastSelectedFolderID = Self.allNotesFolderSentinel
         }
+    }
+
+    private func syncToolbarFiltersFromSelectedProject() {
+        guard let settings = selectedProject?.settings else { return }
+        sortBy = SortBy.fromProjectSettings(settings.sortBy)
+        sortDirection = SortDirection.fromProjectSettings(settings.sortOrder)
+        showPinnedOnly = (settings.filterBy == "pinned")
     }
 
     private var tagColorByLowercasedName: [String: String] {
@@ -106,8 +162,10 @@ struct NotesListView: View {
                 showingError: $showingError,
                 showingNoteDetails: $showingNoteDetails,
                 noteForDetails: $noteForDetails,
+                noteToPermanentlyDelete: $noteToPermanentlyDelete,
                 errorMessage: errorMessage,
-                tagColorByLowercasedName: tagColorByLowercasedName
+                tagColorByLowercasedName: tagColorByLowercasedName,
+                onConfirmPermanentDelete: permanentlyDelete
             ))
             .modifier(NotesListLifecycleModifier(
                 viewContext: viewContext,
@@ -116,10 +174,14 @@ struct NotesListView: View {
                 selectedProject: $selectedProject,
                 showingDeletedNotes: showingDeletedNotes,
                 showPinnedOnly: showPinnedOnly,
+                selectedTagFilter: selectedTagFilter,
                 sortBy: sortBy,
                 sortDirection: sortDirection,
+                isEditorPresented: selectedNote != nil || showingNewNoteSheet,
+                showingProjectSettings: showingProjectSettings,
                 onLoadFolder: loadLastSelectedFolder,
                 onSaveFolder: saveLastSelectedFolder,
+                onSyncFolderSettings: syncToolbarFiltersFromSelectedProject,
                 onPurgeTrash: purgeOldDeletedNotes,
                 onRefresh: refreshFilteredNotes,
                 onScheduleRefresh: { scheduleRefreshFilteredNotes(debounce: $0) }
@@ -153,7 +215,7 @@ struct NotesListView: View {
                 showingNewNoteSheet = true
             }
             .onReceive(NotificationCenter.default.publisher(for: .inkSlateSearchNotes)) { _ in
-                // Focus is handled by the search field when Notes is active.
+                isSearchFocused = true
             }
             .onReceive(
                 SharedStateManager.shared.$pendingOpenNoteID
@@ -190,8 +252,10 @@ private struct NotesListPresentationModifier: ViewModifier {
     @Binding var showingError: Bool
     @Binding var showingNoteDetails: Bool
     @Binding var noteForDetails: Notes?
+    @Binding var noteToPermanentlyDelete: Notes?
     let errorMessage: String
     let tagColorByLowercasedName: [String: String]
+    let onConfirmPermanentDelete: (Notes) -> Void
 
     private var noteDetailsMessage: String {
         let created = (noteForDetails?.createdDate ?? Date()).formatted(.dateTime.month(.abbreviated).day().year(.defaultDigits))
@@ -248,6 +312,25 @@ private struct NotesListPresentationModifier: ViewModifier {
             } message: {
                 Text(noteDetailsMessage)
             }
+            .alert(
+                "Delete Note Permanently?",
+                isPresented: Binding(
+                    get: { noteToPermanentlyDelete != nil },
+                    set: { if !$0 { noteToPermanentlyDelete = nil } }
+                )
+            ) {
+                Button("Cancel", role: .cancel) {
+                    noteToPermanentlyDelete = nil
+                }
+                Button("Delete Permanently", role: .destructive) {
+                    if let doomed = noteToPermanentlyDelete {
+                        noteToPermanentlyDelete = nil
+                        onConfirmPermanentDelete(doomed)
+                    }
+                }
+            } message: {
+                Text("This note and its attachments will be permanently removed and cannot be recovered.")
+            }
     }
 }
 
@@ -258,13 +341,19 @@ private struct NotesListLifecycleModifier: ViewModifier {
     @Binding var selectedProject: FSProject?
     let showingDeletedNotes: Bool
     let showPinnedOnly: Bool
+    let selectedTagFilter: String?
     let sortBy: SortBy
     let sortDirection: SortDirection
+    let isEditorPresented: Bool
+    let showingProjectSettings: Bool
     let onLoadFolder: () -> Void
     let onSaveFolder: (FSProject?) -> Void
+    let onSyncFolderSettings: () -> Void
     let onPurgeTrash: () -> Void
     let onRefresh: () -> Void
     let onScheduleRefresh: (TimeInterval) -> Void
+
+    @State private var pendingRefreshAfterEditorDismiss = false
 
     private static func changeAffectsNotesList(_ notification: Notification) -> Bool {
         let keys = [NSInsertedObjectsKey, NSUpdatedObjectsKey, NSDeletedObjectsKey, NSRefreshedObjectsKey, NSInvalidatedObjectsKey]
@@ -279,7 +368,7 @@ private struct NotesListLifecycleModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onAppear {
-                NotesEncryptionRemoval.migrateIfNeeded(in: viewContext)
+                NotesEncryptionRemoval.scheduleMigrationIfNeeded()
                 onPurgeTrash()
                 onLoadFolder()
                 onRefresh()
@@ -294,20 +383,44 @@ private struct NotesListLifecycleModifier: ViewModifier {
                 onSaveFolder(newValue)
             }
             .onChange(of: showingDeletedNotes) { _, _ in onRefresh() }
-            .onChange(of: selectedProject?.objectID) { _, _ in onRefresh() }
+            .onChange(of: selectedProject?.objectID) { _, _ in
+                onSyncFolderSettings()
+                onRefresh()
+            }
+            .onChange(of: showingProjectSettings) { oldValue, newValue in
+                if oldValue && !newValue {
+                    onSyncFolderSettings()
+                    onRefresh()
+                }
+            }
             .onChange(of: showPinnedOnly) { _, _ in onRefresh() }
+            .onChange(of: selectedTagFilter) { _, _ in onRefresh() }
             .onChange(of: sortBy) { _, _ in onRefresh() }
             .onChange(of: sortDirection) { _, _ in onRefresh() }
             .onChange(of: searchDebouncer.debouncedText) { _, _ in onRefresh() }
-            // ObjectsDidChange also fires for changes merged in from background contexts and CloudKit
-            // imports (DidSave on viewContext only covers the view context's own saves).
+            .onChange(of: isEditorPresented) { oldValue, newValue in
+                if oldValue && !newValue {
+                    pendingRefreshAfterEditorDismiss = false
+                    onRefresh()
+                }
+            }
+            // Pause background list refreshes while the note editor or new note sheet is open so
+            // auto-saves don't trigger redundant fetches and list diffs; refresh cleanly on dismiss.
             .onReceive(NotificationCenter.default.publisher(for: .NSManagedObjectContextObjectsDidChange, object: viewContext)) { notification in
                 if Self.changeAffectsNotesList(notification) {
-                    onScheduleRefresh(0.35)
+                    if isEditorPresented {
+                        pendingRefreshAfterEditorDismiss = true
+                    } else {
+                        onScheduleRefresh(0.35)
+                    }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .cloudKitDataRefreshed)) { _ in
-                onScheduleRefresh(0.35)
+                if isEditorPresented {
+                    pendingRefreshAfterEditorDismiss = true
+                } else {
+                    onScheduleRefresh(0.35)
+                }
             }
     }
 }
@@ -316,26 +429,26 @@ private struct NotesListLifecycleModifier: ViewModifier {
 struct FoldersListView: View {
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.dismiss) private var dismiss
-    
-    @FetchRequest(
-        sortDescriptors: [NSSortDescriptor(keyPath: \Notes.modifiedDate, ascending: false)],
-        predicate: NSPredicate(format: "isMarkedDeleted == NO")
-    ) private var normalNotes: FetchedResults<Notes>
-    
+
     @FetchRequest(
         sortDescriptors: [NSSortDescriptor(keyPath: \FSProject.name, ascending: true)]
     ) private var projects: FetchedResults<FSProject>
-    
+
     @Binding var selectedProject: FSProject?
-    
+
     @AppStorage("lastSelectedFolderID") private var lastSelectedFolderID: String?
-    
+
+    @State private var totalActiveNotesCount: Int = 0
+    @State private var folderCountsByID: [NSManagedObjectID: Int] = [:]
     @State private var showingLocalNewFolder = false
     @State private var projectToDelete: FSProject?
     @State private var showingDeleteAlert = false
+    @State private var projectToRename: FSProject?
+    @State private var renameFolderText: String = ""
+    @State private var showingRenameAlert = false
     @State private var showingFolderSaveError = false
     @State private var folderSaveErrorMessage = ""
-    
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -347,10 +460,10 @@ struct FoldersListView: View {
                             .foregroundColor(DesignSystem.Colors.textPrimary)
                             .padding(.horizontal, DesignSystem.Spacing.lg)
                             .padding(.top, DesignSystem.Spacing.sm)
-                        
+
                         folderSelectCard(
                             title: "All notes",
-                            subtitle: "\(normalNotes.count) notes",
+                            subtitle: formattedNoteCount(totalActiveNotesCount),
                             isSelected: selectedProject == nil,
                             systemImage: "square.grid.2x2"
                         ) {
@@ -361,17 +474,17 @@ struct FoldersListView: View {
                             dismiss()
                         }
                         .padding(.horizontal, DesignSystem.Spacing.lg)
-                        
+
                         if !projects.isEmpty {
                             Text("Your folders")
                                 .font(DesignSystem.Typography.headline)
                                 .foregroundColor(DesignSystem.Colors.textSecondary)
                                 .padding(.horizontal, DesignSystem.Spacing.lg)
-                            
+
                             ForEach(projects) { project in
                                 folderSelectCard(
                                     title: project.name ?? "Unnamed folder",
-                                    subtitle: folderNoteCount(project),
+                                    subtitle: formattedNoteCount(folderCountsByID[project.objectID] ?? 0),
                                     isSelected: selectedProject?.objectID == project.objectID,
                                     systemImage: "folder"
                                 ) {
@@ -382,6 +495,13 @@ struct FoldersListView: View {
                                     dismiss()
                                 }
                                 .contextMenu {
+                                    Button {
+                                        projectToRename = project
+                                        renameFolderText = (project.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                        showingRenameAlert = true
+                                    } label: {
+                                        Label("Rename folder", systemImage: "pencil")
+                                    }
                                     Button(role: .destructive) {
                                         projectToDelete = project
                                         showingDeleteAlert = true
@@ -392,7 +512,7 @@ struct FoldersListView: View {
                                 .padding(.horizontal, DesignSystem.Spacing.lg)
                             }
                         }
-                        
+
                         Button {
                             showingLocalNewFolder = true
                         } label: {
@@ -434,6 +554,35 @@ struct FoldersListView: View {
                     }
                 }
             }
+            .onAppear {
+                refreshFolderCounts()
+            }
+            .onChange(of: projects.count) { _, _ in
+                refreshFolderCounts()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSManagedObjectContextObjectsDidChange, object: viewContext)) { notification in
+                let keys = [NSInsertedObjectsKey, NSUpdatedObjectsKey, NSDeletedObjectsKey, NSRefreshedObjectsKey, NSInvalidatedObjectsKey]
+                let relevant = notification.userInfo?[NSInvalidatedAllObjectsKey] != nil || keys.contains { key in
+                    (notification.userInfo?[key] as? Set<NSManagedObject>)?.contains(where: { $0 is Notes || $0 is FSProject }) == true
+                }
+                if relevant {
+                    refreshFolderCounts()
+                }
+            }
+            .alert("Rename Folder", isPresented: $showingRenameAlert) {
+                TextField("Folder name", text: $renameFolderText)
+                Button("Cancel", role: .cancel) {
+                    projectToRename = nil
+                }
+                Button("Save") {
+                    if let project = projectToRename {
+                        renameProject(project, to: renameFolderText)
+                    }
+                    projectToRename = nil
+                }
+            } message: {
+                Text("Enter a new name for this folder.")
+            }
             .alert("Delete Folder", isPresented: $showingDeleteAlert) {
                 Button("Cancel", role: .cancel) { projectToDelete = nil }
                 Button("Delete", role: .destructive) {
@@ -455,7 +604,17 @@ struct FoldersListView: View {
             }
         }
     }
-    
+
+    private func refreshFolderCounts() {
+        let result = NotesFolderCountQuery.fetchCounts(in: viewContext)
+        totalActiveNotesCount = result.totalActive
+        folderCountsByID = result.byProjectID
+    }
+
+    private func formattedNoteCount(_ count: Int) -> String {
+        count == 1 ? "1 note" : "\(count) notes"
+    }
+
     @ViewBuilder
     private func folderSelectCard(
         title: String,
@@ -499,48 +658,105 @@ struct FoldersListView: View {
         }
         .buttonStyle(.plain)
     }
-    
-    private func folderNoteCount(_ project: FSProject) -> String {
-        guard let notes = project.notes as? Set<Notes> else { return "0 notes" }
-        let n = notes.filter { !$0.isMarkedDeleted }.count
-        return "\(n) notes"
-    }
-    
-    private func deleteProject(_ project: FSProject) {
-        mediumHaptic()
-        
-        if selectedProject?.objectID == project.objectID {
-            selectedProject = nil
+
+    private func renameProject(_ project: FSProject, to rawName: String) {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            folderSaveErrorMessage = "Folder name can't be blank."
+            showingFolderSaveError = true
+            return
         }
-        
-        if let notes = project.notes as? Set<Notes> {
-            for note in notes {
-                note.project = nil
-                note.modifiedDate = Date()
-            }
+        if trimmed.contains(",") {
+            folderSaveErrorMessage = "Folder names can't contain commas."
+            showingFolderSaveError = true
+            return
         }
-        
-        viewContext.delete(project)
-        
+        let isDuplicate = projects.contains { other in
+            other.objectID != project.objectID &&
+            (other.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        if isDuplicate {
+            folderSaveErrorMessage = "A folder named “\(trimmed)” already exists."
+            showingFolderSaveError = true
+            return
+        }
+
+        let previousName = project.name
+        project.name = trimmed
+        project.modifiedDate = Date()
+
         if !viewContext.inkSlateSave(module: "Notes") {
-            folderSaveErrorMessage = "Failed to delete folder."
+            project.name = previousName
+            viewContext.refresh(project, mergeChanges: false)
+            folderSaveErrorMessage = "Failed to rename folder."
             showingFolderSaveError = true
         }
     }
-    
+
+    private func deleteProject(_ project: FSProject) {
+        mediumHaptic()
+
+        if selectedProject?.objectID == project.objectID {
+            selectedProject = nil
+            saveFolderSelection(nil)
+        }
+
+        let notesRequest = NSFetchRequest<Notes>(entityName: "Notes")
+        notesRequest.predicate = NSPredicate(format: "project == %@", project)
+        notesRequest.fetchBatchSize = 50
+        let affectedNotes = (try? viewContext.fetch(notesRequest)) ?? []
+        for note in affectedNotes {
+            note.project = nil
+            note.modifiedDate = Date()
+        }
+
+        viewContext.delete(project)
+
+        if !viewContext.inkSlateSave(module: "Notes") {
+            viewContext.refresh(project, mergeChanges: false)
+            for note in affectedNotes {
+                viewContext.refresh(note, mergeChanges: false)
+            }
+            folderSaveErrorMessage = "Failed to delete folder."
+            showingFolderSaveError = true
+        } else {
+            refreshFolderCounts()
+        }
+    }
+
     private func saveFolderSelection(_ folder: FSProject?) {
         if let folder = folder {
             lastSelectedFolderID = folder.id?.uuidString
         } else {
-            lastSelectedFolderID = nil
+            lastSelectedFolderID = NotesListView.allNotesFolderSentinel
         }
     }
 }
 
 extension NotesListView {
     private func handleNoteDrop(_ providers: [NSItemProvider]) -> Bool {
+        let targetProjectID = showingDeletedNotes ? nil : selectedProject?.objectID
+        var handled = false
+
         for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                handled = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL? = {
+                        if let u = item as? URL { return u }
+                        if let data = item as? Data {
+                            return URL(dataRepresentation: data, relativeTo: nil)
+                        }
+                        return nil
+                    }()
+                    guard let url else { return }
+                    DispatchQueue.main.async {
+                        SharedImportManager.importDroppedFileURL(url, projectObjectID: targetProjectID, in: viewContext)
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+                handled = true
                 provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
                     let text: String? = {
                         if let s = item as? String { return s }
@@ -549,24 +765,13 @@ extension NotesListView {
                     }()
                     guard let text, !text.isEmpty else { return }
                     DispatchQueue.main.async {
-                        SharedImportManager.importDroppedText(text, in: viewContext)
-                        refreshFilteredNotes()
+                        SharedImportManager.importDroppedText(text, projectObjectID: targetProjectID, in: viewContext)
                     }
                 }
-                return true
-            }
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    guard let url = item as? URL else { return }
-                    DispatchQueue.main.async {
-                        SharedImportManager.importDroppedFileURL(url, in: viewContext)
-                        refreshFilteredNotes()
-                    }
-                }
-                return true
             }
         }
-        return false
+
+        return handled
     }
 
     private var notesHeroHeader: some View {
@@ -668,34 +873,35 @@ extension NotesListView {
     
     private var notesSearchAndFilters: some View {
         VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
-            SearchBar(text: $searchDebouncer.searchText)
+            SearchBar(text: $searchDebouncer.searchText, isFocused: $isSearchFocused)
                 .padding(.horizontal, DesignSystem.Spacing.lg)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: DesignSystem.Spacing.md) {
-                    Button {
-                        lightHaptic()
-                        showingFoldersSheet = true
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "folder.fill")
-                                .font(.system(size: 13, weight: .medium))
-                            Text(folderChipTitle)
-                                .font(DesignSystem.Typography.headline)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(DesignSystem.Colors.textTertiary)
+            if !showingDeletedNotes {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: DesignSystem.Spacing.md) {
+                        Button {
+                            lightHaptic()
+                            showingFoldersSheet = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder.fill")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text(folderChipTitle)
+                                    .font(DesignSystem.Typography.headline)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(DesignSystem.Colors.textTertiary)
+                            }
+                            .foregroundColor(DesignSystem.Colors.textPrimary)
+                            .padding(.horizontal, DesignSystem.Spacing.lg)
+                            .padding(.vertical, 10)
+                            .background(DesignSystem.Colors.surface)
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(DesignSystem.Colors.border, lineWidth: 1))
                         }
-                        .foregroundColor(DesignSystem.Colors.textPrimary)
-                        .padding(.horizontal, DesignSystem.Spacing.lg)
-                        .padding(.vertical, 10)
-                        .background(DesignSystem.Colors.surface)
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(DesignSystem.Colors.border, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Choose folder")
-                    if !showingDeletedNotes {
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Choose folder")
+
                         Button {
                             lightHaptic()
                             withAnimation(.spring(response: 0.3, dampingFraction: 0.78)) {
@@ -716,6 +922,7 @@ extension NotesListView {
                             .overlay(Capsule().stroke(DesignSystem.Colors.border, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
+
                         NotesFilterPill(
                             title: "Pinned",
                             icon: "pin.fill",
@@ -725,16 +932,81 @@ extension NotesListView {
                                 showPinnedOnly.toggle()
                             }
                         }
+
+                        if let activeTag = selectedTagFilter {
+                            Button {
+                                lightHaptic()
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    selectedTagFilter = nil
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "tag.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text(activeTag)
+                                        .font(DesignSystem.Typography.headline)
+                                        .lineLimit(1)
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .foregroundColor(DesignSystem.Colors.textInverse)
+                                .padding(.horizontal, DesignSystem.Spacing.lg)
+                                .padding(.vertical, 10)
+                                .background(DesignSystem.Colors.accent)
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear tag filter \(activeTag)")
+                        } else if !allTags.isEmpty {
+                            Menu {
+                                ForEach(allTags) { tag in
+                                    let name = (tag.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !name.isEmpty {
+                                        Button {
+                                            selectedTagFilter = name
+                                        } label: {
+                                            Label(name, systemImage: "tag")
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "tag")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text("Tag")
+                                        .font(DesignSystem.Typography.headline)
+                                }
+                                .foregroundColor(DesignSystem.Colors.textSecondary)
+                                .padding(.horizontal, DesignSystem.Spacing.lg)
+                                .padding(.vertical, 10)
+                                .background(DesignSystem.Colors.surface)
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(DesignSystem.Colors.border, lineWidth: 1))
+                            }
+                        }
+
                         Menu {
                             Section("Sort by") {
-                                Button("Modified") { sortBy = .modificationDate }
-                                Button("Created") { sortBy = .creationDate }
-                                Button("Title") { sortBy = .title }
-                                Button("Pin") { sortBy = .pin }
+                                Button { sortBy = .modificationDate } label: {
+                                    sortMenuLabel("Modified", isSelected: sortBy == .modificationDate)
+                                }
+                                Button { sortBy = .creationDate } label: {
+                                    sortMenuLabel("Created", isSelected: sortBy == .creationDate)
+                                }
+                                Button { sortBy = .title } label: {
+                                    sortMenuLabel("Title", isSelected: sortBy == .title)
+                                }
+                                Button { sortBy = .pin } label: {
+                                    sortMenuLabel("Pin", isSelected: sortBy == .pin)
+                                }
                             }
                             Section("Order") {
-                                Button("Ascending") { sortDirection = .ascending }
-                                Button("Descending") { sortDirection = .descending }
+                                Button { sortDirection = .ascending } label: {
+                                    sortMenuLabel("Ascending", isSelected: sortDirection == .ascending)
+                                }
+                                Button { sortDirection = .descending } label: {
+                                    sortMenuLabel("Descending", isSelected: sortDirection == .descending)
+                                }
                             }
                         } label: {
                             HStack(spacing: 6) {
@@ -751,17 +1023,30 @@ extension NotesListView {
                             .overlay(Capsule().stroke(DesignSystem.Colors.border, lineWidth: 1))
                         }
                     }
+                    .padding(.horizontal, DesignSystem.Spacing.lg)
                 }
-                .padding(.horizontal, DesignSystem.Spacing.lg)
             }
         }
         .padding(.bottom, DesignSystem.Spacing.sm)
+    }
+
+    @ViewBuilder
+    private func sortMenuLabel(_ title: String, isSelected: Bool) -> some View {
+        if isSelected {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
+        }
     }
     
     private var folderChipTitle: String {
         selectedProject?.name ?? "All notes"
     }
     
+    private var hasActiveListFilter: Bool {
+        !searchQuery.isEmpty || showPinnedOnly || selectedTagFilter != nil
+    }
+
     private var notesEmptyState: some View {
         VStack(spacing: DesignSystem.Spacing.xl) {
             ZStack {
@@ -773,16 +1058,16 @@ extension NotesListView {
                     .foregroundColor(DesignSystem.Colors.textTertiary)
             }
             VStack(spacing: DesignSystem.Spacing.sm) {
-                Text(showingDeletedNotes ? "Trash is empty" : (searchQuery.isEmpty ? "No notes yet" : "Nothing matches"))
+                Text(showingDeletedNotes ? "Trash is empty" : (hasActiveListFilter ? "Nothing matches" : "No notes yet"))
                     .font(DesignSystem.Typography.title2)
                     .foregroundColor(DesignSystem.Colors.textPrimary)
-                Text(showingDeletedNotes ? "Deleted notes appear here." : (searchQuery.isEmpty ? "Start with a new note — tap the + button above." : "Try a different search or folder."))
+                Text(showingDeletedNotes ? "Deleted notes appear here." : (hasActiveListFilter ? "Try a different search, tag, or folder." : "Start with a new note — tap the + button above."))
                     .font(DesignSystem.Typography.callout)
                     .foregroundColor(DesignSystem.Colors.textSecondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, DesignSystem.Spacing.xxl)
             }
-            if !showingDeletedNotes && searchQuery.isEmpty {
+            if !showingDeletedNotes && !hasActiveListFilter {
                 Button {
                     mediumHaptic()
                     showingNewNoteSheet = true
@@ -934,16 +1219,63 @@ extension NotesListView {
         }
         let noteUUID = note.id
         let photoRecordNames = NotePhotoRefCollector.allRecordNames(content: note.content, imageUrlsJSON: note.imageUrls)
+        let attachmentRefs = Self.extractAttachmentLocalRefs(from: note.attachments)
+
         viewContext.delete(note)
         if viewContext.inkSlateSave(module: "Notes") {
             // Only remove local and CloudKit assets once the note is really gone.
             NotePhotoCloudHydrator.discardLocalCopies(recordNames: photoRecordNames)
+            CloudKitAssetService.discardCachedNoteAttachments(recordNames: attachmentRefs.recordNames)
+            Self.discardPendingShareImportFiles(relativePaths: attachmentRefs.relativePaths)
             if let noteUUID {
                 PersistenceController.shared.cleanUpCloudAssets(forNoteIDs: [noteUUID])
             }
         } else {
+            viewContext.refresh(note, mergeChanges: false)
             errorMessage = "Failed to permanently delete note."
             showingError = true
+        }
+    }
+
+    private static func extractAttachmentLocalRefs(from json: String?) -> (recordNames: [String], relativePaths: [String]) {
+        guard let json,
+              let data = json.data(using: .utf8),
+              let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: String]] else {
+            return ([], [])
+        }
+        var recordNames: [String] = []
+        var relativePaths: [String] = []
+        for entry in entries {
+            if let recordName = entry["recordName"], !recordName.isEmpty {
+                recordNames.append(recordName)
+            }
+            if let relativePath = entry["relativePath"], !relativePath.isEmpty {
+                relativePaths.append(relativePath)
+            }
+        }
+        return (recordNames, relativePaths)
+    }
+
+    private static func discardPendingShareImportFiles(relativePaths: [String]) {
+        guard !relativePaths.isEmpty,
+              let groupURL = FileManager.default.containerURL(
+                  forSecurityApplicationGroupIdentifier: SharedImportManager.appGroupID
+              ) else {
+            return
+        }
+        let shareAttachmentsDir = groupURL
+            .appendingPathComponent("share-import-attachments", isDirectory: true)
+            .standardizedFileURL
+        let allowedPrefix = shareAttachmentsDir.path.hasSuffix("/")
+            ? shareAttachmentsDir.path
+            : shareAttachmentsDir.path + "/"
+        let fm = FileManager.default
+        for relativePath in Set(relativePaths) {
+            let candidate = groupURL.appendingPathComponent(relativePath, isDirectory: false).standardizedFileURL
+            guard candidate.path.hasPrefix(allowedPrefix) else { continue }
+            if fm.fileExists(atPath: candidate.path) {
+                try? fm.removeItem(at: candidate)
+            }
         }
     }
 
@@ -1039,52 +1371,38 @@ extension NotesListView {
         return (s.showCreatedDate, s.showModifiedDate, s.showPreview, s.showTags)
     }
     
-    private func noteMatchesSearch(_ note: Notes, queryLowercased: String, scope: String) -> Bool {
-        let inTitle = note.title?.lowercased().contains(queryLowercased) ?? false
-        let inContent = (note.content ?? "").lowercased().contains(queryLowercased)
-        let inPreview = (note.preview ?? "").lowercased().contains(queryLowercased)
-        let inTags = (note.tags ?? "")
-            .split(separator: ",")
-            .contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains(queryLowercased) }
-        switch scope {
-        case "title":
-            return inTitle
-        case "content":
-            return inContent || inPreview || inTags
-        default:
-            return inTitle || inContent || inPreview || inTags
-        }
+    private static func note(_ note: Notes, hasExactTag tagName: String) -> Bool {
+        let trimmedTarget = tagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty else { return true }
+        return (note.tags ?? "")
+            .components(separatedBy: ",")
+            .contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmedTarget) == .orderedSame }
     }
-    
+
     private func refreshFilteredNotes() {
         let folderSettings = (!showingDeletedNotes) ? selectedProject?.settings : nil
         let query = searchDebouncer.debouncedText.trimmingCharacters(in: .whitespacesAndNewlines)
         let selectedProjectID = selectedProject?.objectID
-        let effectiveSortBy: SortBy = (selectedProject != nil && !showingDeletedNotes)
-            ? SortBy.fromProjectSettings(folderSettings?.sortBy)
-            : sortBy
-        let ascending: Bool = {
-            if selectedProject != nil && !showingDeletedNotes, let order = folderSettings?.sortOrder {
-                return order == "ascending"
-            }
-            return sortDirection == .ascending
-        }()
+        // Toolbar sort & pinned controls always take effect (initialized from folder settings on folder switch).
+        let effectiveSortBy = sortBy
+        let ascending = (sortDirection == .ascending)
+        let effectivePinnedOnly = showPinnedOnly
+        let folderUnpinnedOnly = (!showPinnedOnly && !showingDeletedNotes && folderSettings?.filterBy == "unpinned")
+        let activeTagFilter = (!showingDeletedNotes) ? selectedTagFilter?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         let scope = folderSettings?.searchScope ?? "titleAndContent"
-        let filterBy = folderSettings?.filterBy ?? "all"
+        let isDeletedView = showingDeletedNotes
 
         filterGeneration += 1
         let generation = filterGeneration
         let bg = PersistenceController.shared.backgroundContext()
         bg.perform {
-            let fetch = NSFetchRequest<NSManagedObjectID>(entityName: "Notes")
-            fetch.resultType = .managedObjectIDResultType
-            fetch.fetchBatchSize = 80
-            
-            var predicates: [NSPredicate] = []
-            predicates.append(NSPredicate(format: "isMarkedDeleted == %@", NSNumber(value: showingDeletedNotes)))
-            if let selectedProjectID, !showingDeletedNotes {
+            var basePredicates: [NSPredicate] = [
+                NSPredicate(format: "isMarkedDeleted == %@", NSNumber(value: isDeletedView))
+            ]
+
+            if let selectedProjectID, !isDeletedView {
                 if let bgProject = try? bg.existingObject(with: selectedProjectID) as? FSProject, !bgProject.isDeleted {
-                    predicates.append(NSPredicate(format: "project == %@", bgProject))
+                    basePredicates.append(NSPredicate(format: "project == %@", bgProject))
                 } else {
                     DispatchQueue.main.async {
                         guard generation == filterGeneration else { return }
@@ -1101,36 +1419,18 @@ extension NotesListView {
                     return
                 }
             }
-            if !showingDeletedNotes {
-                switch filterBy {
-                case "pinned":
-                    predicates.append(NSPredicate(format: "isPinned == YES"))
-                case "unpinned":
-                    predicates.append(NSPredicate(format: "isPinned == NO"))
-                default:
-                    if showPinnedOnly { predicates.append(NSPredicate(format: "isPinned == YES")) }
+
+            if !isDeletedView {
+                if effectivePinnedOnly {
+                    basePredicates.append(NSPredicate(format: "isPinned == YES"))
+                } else if folderUnpinnedOnly {
+                    basePredicates.append(NSPredicate(format: "isPinned == NO"))
+                }
+                if let tag = activeTagFilter, !tag.isEmpty {
+                    basePredicates.append(NSPredicate(format: "tags != nil AND tags CONTAINS[cd] %@", tag))
                 }
             }
-            
-            if !query.isEmpty {
-                let q = query
-                let titlePred = NSPredicate(format: "title CONTAINS[cd] %@", q)
-                let contentPred = NSPredicate(format: "content CONTAINS[cd] %@", q)
-                let previewPred = NSPredicate(format: "preview CONTAINS[cd] %@", q)
-                let tagsPred = NSPredicate(format: "tags CONTAINS[cd] %@", q)
-                
-                switch scope {
-                case "title":
-                    predicates.append(titlePred)
-                case "content":
-                    predicates.append(NSCompoundPredicate(orPredicateWithSubpredicates: [contentPred, previewPred, tagsPred]))
-                default:
-                    predicates.append(NSCompoundPredicate(orPredicateWithSubpredicates: [titlePred, contentPred, previewPred, tagsPred]))
-                }
-            }
-            
-            fetch.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
-            
+
             let sortDescriptors: [NSSortDescriptor]
             switch effectiveSortBy {
             case .title:
@@ -1142,42 +1442,156 @@ extension NotesListView {
             case .pin:
                 sortDescriptors = [NSSortDescriptor(key: "modifiedDate", ascending: false)]
             }
-            
-            if effectiveSortBy == .pin {
-                fetch.sortDescriptors = [NSSortDescriptor(key: "isPinned", ascending: ascending)] + sortDescriptors
-            } else {
-                // ALWAYS sort by isPinned first, descending (true first)
-                fetch.sortDescriptors = [NSSortDescriptor(key: "isPinned", ascending: false)] + sortDescriptors
-            }
-            
+
+            let finalSortDescriptors: [NSSortDescriptor] = effectiveSortBy == .pin
+                ? ([NSSortDescriptor(key: "isPinned", ascending: ascending)] + sortDescriptors)
+                : ([NSSortDescriptor(key: "isPinned", ascending: false)] + sortDescriptors)
+
             let ids: [NSManagedObjectID]
             if query.isEmpty {
-                ids = (try? bg.fetch(fetch)) ?? []
-            } else {
-                // The `content CONTAINS` predicate also matches the serialized base64
-                // formatting blob, so re-verify matches against the real plain text.
-                let noteFetch = NSFetchRequest<Notes>(entityName: "Notes")
-                noteFetch.predicate = fetch.predicate
-                noteFetch.sortDescriptors = fetch.sortDescriptors
-                noteFetch.fetchBatchSize = 80
-                let candidates = (try? bg.fetch(noteFetch)) ?? []
-                let opts: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-                func matches(_ note: Notes) -> Bool {
-                    if scope != "content", (note.title ?? "").range(of: query, options: opts) != nil { return true }
-                    if (note.preview ?? "").range(of: query, options: opts) != nil { return true }
-                    if (note.tags ?? "").range(of: query, options: opts) != nil { return true }
-                    guard let content = note.content, !content.isEmpty else { return false }
-                    return MarkdownSerialization.searchablePlainText(from: content).range(of: query, options: opts) != nil
+                if let tag = activeTagFilter, !tag.isEmpty {
+                    let tagFetch = NSFetchRequest<Notes>(entityName: "Notes")
+                    tagFetch.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: basePredicates)
+                    tagFetch.sortDescriptors = finalSortDescriptors
+                    tagFetch.fetchBatchSize = 50
+                    let candidates = (try? bg.fetch(tagFetch)) ?? []
+                    var matched: [NSManagedObjectID] = []
+                    for note in candidates {
+                        autoreleasepool {
+                            if Self.note(note, hasExactTag: tag) {
+                                matched.append(note.objectID)
+                            }
+                            bg.refresh(note, mergeChanges: false)
+                        }
+                    }
+                    ids = matched
+                } else {
+                    let fetch = NSFetchRequest<NSManagedObjectID>(entityName: "Notes")
+                    fetch.resultType = .managedObjectIDResultType
+                    fetch.fetchBatchSize = 80
+                    fetch.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: basePredicates)
+                    fetch.sortDescriptors = finalSortDescriptors
+                    ids = (try? bg.fetch(fetch)) ?? []
                 }
-                ids = candidates.filter(matches).map(\.objectID)
+            } else if scope == "title" {
+                var titlePreds = basePredicates
+                titlePreds.append(NSPredicate(format: "title CONTAINS[cd] %@", query))
+                if let tag = activeTagFilter, !tag.isEmpty {
+                    let noteFetch = NSFetchRequest<Notes>(entityName: "Notes")
+                    noteFetch.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: titlePreds)
+                    noteFetch.sortDescriptors = finalSortDescriptors
+                    noteFetch.fetchBatchSize = 50
+                    let candidates = (try? bg.fetch(noteFetch)) ?? []
+                    var matched: [NSManagedObjectID] = []
+                    for note in candidates {
+                        autoreleasepool {
+                            if Self.note(note, hasExactTag: tag) {
+                                matched.append(note.objectID)
+                            }
+                            bg.refresh(note, mergeChanges: false)
+                        }
+                    }
+                    ids = matched
+                } else {
+                    let fetch = NSFetchRequest<NSManagedObjectID>(entityName: "Notes")
+                    fetch.resultType = .managedObjectIDResultType
+                    fetch.fetchBatchSize = 80
+                    fetch.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: titlePreds)
+                    fetch.sortDescriptors = finalSortDescriptors
+                    ids = (try? bg.fetch(fetch)) ?? []
+                }
+            } else {
+                // Step 1: Fast SQLite metadata search on title/preview/tags (never scans base64 `content` blobs in SQLite).
+                let titlePred = NSPredicate(format: "title CONTAINS[cd] %@", query)
+                let previewPred = NSPredicate(format: "preview CONTAINS[cd] %@", query)
+                let tagsPred = NSPredicate(format: "tags CONTAINS[cd] %@", query)
+                let metadataOr: NSPredicate = (scope == "content")
+                    ? NSCompoundPredicate(orPredicateWithSubpredicates: [previewPred, tagsPred])
+                    : NSCompoundPredicate(orPredicateWithSubpredicates: [titlePred, previewPred, tagsPred])
+
+                let metaFetch = NSFetchRequest<NSManagedObjectID>(entityName: "Notes")
+                metaFetch.resultType = .managedObjectIDResultType
+                metaFetch.fetchBatchSize = 80
+                metaFetch.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: basePredicates + [metadataOr])
+                var matchedIDSet = Set<NSManagedObjectID>((try? bg.fetch(metaFetch)) ?? [])
+
+                // Step 2: Check decoded plain text of remaining notes inside autoreleasepool, releasing faults immediately.
+                var remainingPreds = basePredicates
+                remainingPreds.append(NSPredicate(format: "content != nil AND content != ''"))
+                if !matchedIDSet.isEmpty {
+                    remainingPreds.append(NSPredicate(format: "NOT (SELF IN %@)", Array(matchedIDSet)))
+                }
+                let contentFetch = NSFetchRequest<Notes>(entityName: "Notes")
+                contentFetch.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: remainingPreds)
+                contentFetch.fetchBatchSize = 50
+                let opts: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+
+                if let candidates = try? bg.fetch(contentFetch) {
+                    for note in candidates {
+                        autoreleasepool {
+                            if let content = note.content, !content.isEmpty {
+                                let plain = MarkdownSerialization.searchablePlainText(from: content)
+                                if plain.range(of: query, options: opts) != nil {
+                                    if let tag = activeTagFilter, !tag.isEmpty {
+                                        if Self.note(note, hasExactTag: tag) {
+                                            matchedIDSet.insert(note.objectID)
+                                        }
+                                    } else {
+                                        matchedIDSet.insert(note.objectID)
+                                    }
+                                }
+                            }
+                            bg.refresh(note, mergeChanges: false)
+                        }
+                    }
+                }
+
+                // If an active tag filter is set, verify exact tag match on metadata hits too.
+                if let tag = activeTagFilter, !tag.isEmpty, !matchedIDSet.isEmpty {
+                    let verifyFetch = NSFetchRequest<Notes>(entityName: "Notes")
+                    verifyFetch.predicate = NSPredicate(format: "SELF IN %@", Array(matchedIDSet))
+                    verifyFetch.sortDescriptors = finalSortDescriptors
+                    verifyFetch.fetchBatchSize = 50
+                    var verifiedIDs: [NSManagedObjectID] = []
+                    if let hits = try? bg.fetch(verifyFetch) {
+                        for note in hits {
+                            autoreleasepool {
+                                if Self.note(note, hasExactTag: tag) {
+                                    verifiedIDs.append(note.objectID)
+                                }
+                                bg.refresh(note, mergeChanges: false)
+                            }
+                        }
+                    }
+                    ids = verifiedIDs
+                } else if matchedIDSet.isEmpty {
+                    ids = []
+                } else {
+                    // Step 3: Fetch final sorted object IDs in SQLite order.
+                    let sortedFetch = NSFetchRequest<NSManagedObjectID>(entityName: "Notes")
+                    sortedFetch.resultType = .managedObjectIDResultType
+                    sortedFetch.predicate = NSPredicate(format: "SELF IN %@", Array(matchedIDSet))
+                    sortedFetch.sortDescriptors = finalSortDescriptors
+                    ids = (try? bg.fetch(sortedFetch)) ?? []
+                }
             }
+
             DispatchQueue.main.async {
                 guard generation == filterGeneration else { return }
+                let resolved: [Notes]
+                if ids.isEmpty {
+                    resolved = []
+                } else {
+                    let batchRequest = NSFetchRequest<Notes>(entityName: "Notes")
+                    batchRequest.predicate = NSPredicate(format: "SELF IN %@", ids)
+                    batchRequest.fetchBatchSize = 40
+                    batchRequest.relationshipKeyPathsForPrefetching = ["project"]
+                    let fetched = (try? viewContext.fetch(batchRequest)) ?? []
+                    let byID = Dictionary(uniqueKeysWithValues: fetched.map { ($0.objectID, $0) })
+                    resolved = ids.compactMap { byID[$0] }
+                }
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
-                let resolved = ids.compactMap { id in
-                    (try? viewContext.existingObject(with: id)) as? Notes
-                }
                 withTransaction(transaction) {
                     resolvedNotes = resolved
                     didLoadNoteList = true
@@ -1227,19 +1641,30 @@ extension NotesListView {
         }
         if groupBy == "date" {
             let cal = Calendar.current
+            let pinned = notes.filter { $0.isPinned }
+            let unpinned = notes.filter { !$0.isPinned }
+            var sections: [NotesListSectionModel] = []
+            if !pinned.isEmpty {
+                sections.append(NotesListSectionModel(id: "pinned", header: "Pinned", notes: pinned))
+            }
             var buckets: [Date: [Notes]] = [:]
-            for n in notes {
-                let day = cal.startOfDay(for: n.modifiedDate ?? n.createdDate ?? .distantPast)
+            for n in unpinned {
+                let targetDate: Date = (sortBy == .creationDate)
+                    ? (n.createdDate ?? n.modifiedDate ?? .distantPast)
+                    : (n.modifiedDate ?? n.createdDate ?? .distantPast)
+                let day = cal.startOfDay(for: targetDate)
                 buckets[day, default: []].append(n)
             }
-            let keys = buckets.keys.sorted(by: >)
-            return keys.map { day in
+            let ascending = (sortDirection == .ascending)
+            let keys = buckets.keys.sorted { ascending ? ($0 < $1) : ($0 > $1) }
+            sections.append(contentsOf: keys.map { day in
                 NotesListSectionModel(
                     id: "day:\(day.timeIntervalSince1970)",
                     header: Self.noteDaySectionFormatter.string(from: day),
                     notes: buckets[day] ?? []
                 )
-            }
+            })
+            return sections
         }
         return [NotesListSectionModel(id: "all", header: nil, notes: notes)]
     }
@@ -1259,7 +1684,13 @@ extension NotesListView {
             showCreatedDate: rowDisplaySettings.showCreated,
             showModifiedDate: rowDisplaySettings.showModified,
             showPreview: rowDisplaySettings.showPreview,
-            showTagsRow: rowDisplaySettings.showTags
+            showTagsRow: rowDisplaySettings.showTags,
+            showFolderBadge: !showingDeletedNotes,
+            onFilterByTag: showingDeletedNotes ? nil : { tagName in
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    selectedTagFilter = tagName
+                }
+            }
         ) {
             if !showingDeletedNotes { selectedNote = note }
         }
@@ -1281,25 +1712,16 @@ extension NotesListView {
                 .tint(.green)
 
                 Button(role: .destructive) {
-                    permanentlyDelete(note)
+                    noteToPermanentlyDelete = note
                 } label: {
                     Label("Delete", systemImage: "trash")
                 }
             } else {
-                Button {
-                    noteForDetails = note
-                    showingNoteDetails = true
+                Button(role: .destructive) {
+                    softDelete(note)
                 } label: {
-                    Label("Details", systemImage: "info.circle")
+                    Label("Delete", systemImage: "trash")
                 }
-                .tint(.gray)
-
-                Button {
-                    noteToMove = note
-                } label: {
-                    Label("Move", systemImage: "folder")
-                }
-                .tint(.orange)
 
                 Button {
                     togglePin(note)
@@ -1310,17 +1732,11 @@ extension NotesListView {
                 .tint(.blue)
 
                 Button {
-                    selectedNote = note
+                    noteToMove = note
                 } label: {
-                    Label("Open", systemImage: "doc.text")
+                    Label("Move", systemImage: "folder")
                 }
                 .tint(.orange)
-
-                Button(role: .destructive) {
-                    softDelete(note)
-                } label: {
-                    Label("Delete", systemImage: "trash")
-                }
             }
         }
         .contextMenu {
@@ -1330,26 +1746,38 @@ extension NotesListView {
                 } label: {
                     Label("Restore", systemImage: "arrow.uturn.backward")
                 }
-                Button(role: .destructive) {
-                    permanentlyDelete(note)
+                Button {
+                    noteForDetails = note
+                    showingNoteDetails = true
                 } label: {
-                    Label("Delete", systemImage: "trash")
+                    Label("Dates", systemImage: "calendar")
+                }
+                Button(role: .destructive) {
+                    noteToPermanentlyDelete = note
+                } label: {
+                    Label("Delete Permanently", systemImage: "trash")
                 }
             } else {
-                Button {
-                    noteToMove = note
-                } label: {
-                    Label("Move to Folder", systemImage: "folder")
-                }
                 Button {
                     selectedNote = note
                 } label: {
                     Label("Open", systemImage: "doc.text")
                 }
                 Button {
+                    noteToMove = note
+                } label: {
+                    Label("Move to Folder", systemImage: "folder")
+                }
+                Button {
                     togglePin(note)
                 } label: {
                     Label(note.isPinned ? "Unpin" : "Pin", systemImage: note.isPinned ? "pin.slash" : "pin")
+                }
+                Button {
+                    noteForDetails = note
+                    showingNoteDetails = true
+                } label: {
+                    Label("Dates", systemImage: "calendar")
                 }
                 Button(role: .destructive) {
                     softDelete(note)
@@ -1358,26 +1786,6 @@ extension NotesListView {
                 }
             }
         }
-    }
-    
-    private func deleteProject(_ project: FSProject) {
-        mediumHaptic()
-        
-        if selectedProject?.objectID == project.objectID {
-            withAnimation {
-                selectedProject = nil
-            }
-        }
-        
-        if let notes = project.notes as? Set<Notes> {
-            for note in notes {
-                note.project = nil
-                note.modifiedDate = Date()
-            }
-        }
-        
-        viewContext.delete(project)
-        saveOrAlert("Failed to delete folder")
     }
 }
 
@@ -1431,9 +1839,10 @@ private struct NoteTagChipActionToken: Identifiable {
 
 private struct NoteTagChipActionsSheet: View {
     let token: NoteTagChipActionToken
+    var onFilterByTag: ((String) -> Void)? = nil
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.dismiss) private var dismiss
-    
+
     @FetchRequest private var matches: FetchedResults<FSTag>
     @State private var tagToEdit: FSTag?
     @State private var showingEditTag = false
@@ -1441,25 +1850,37 @@ private struct NoteTagChipActionsSheet: View {
     @State private var showingDeleteConfirm = false
     @State private var errorMessage = ""
     @State private var showingError = false
-    
+
     private let palette: [String] = ["#007AFF", "#FF3B30", "#34C759", "#FF9500", "#5856D6", "#FF2D55", "#5AC8FA", "#AF52DE"]
-    
-    init(token: NoteTagChipActionToken) {
+
+    init(token: NoteTagChipActionToken, onFilterByTag: ((String) -> Void)? = nil) {
         self.token = token
+        self.onFilterByTag = onFilterByTag
         let trimmed = token.name.trimmingCharacters(in: .whitespacesAndNewlines)
         _matches = FetchRequest(
             sortDescriptors: [NSSortDescriptor(keyPath: \FSTag.name, ascending: true)],
             predicate: NSPredicate(format: "name ==[cd] %@", trimmed)
         )
     }
-    
+
     private var resolvedTag: FSTag? {
         matches.first
     }
-    
+
     var body: some View {
         NavigationStack {
             List {
+                if let onFilterByTag {
+                    Section {
+                        Button {
+                            onFilterByTag(token.name)
+                            dismiss()
+                        } label: {
+                            Label("Filter notes by “\(token.name)”", systemImage: "line.3.horizontal.decrease.circle")
+                        }
+                    }
+                }
+
                 Section {
                     Button("Edit tag") {
                         if let t = resolvedTag, !t.isSystem {
@@ -1473,7 +1894,7 @@ private struct NoteTagChipActionsSheet: View {
                             showingError = true
                         }
                     }
-                    
+
                     Button("Switch color") {
                         if let t = resolvedTag, !t.isSystem {
                             tagForColorPick = t
@@ -1485,7 +1906,7 @@ private struct NoteTagChipActionsSheet: View {
                             showingError = true
                         }
                     }
-                    
+
                     Button("Delete tag", role: .destructive) {
                         if resolvedTag != nil {
                             showingDeleteConfirm = true
@@ -1523,8 +1944,9 @@ private struct NoteTagChipActionsSheet: View {
             .alert("Delete tag?", isPresented: $showingDeleteConfirm) {
                 Button("Cancel", role: .cancel) {}
                 Button("Delete", role: .destructive) {
-                    if let t = resolvedTag { deleteTag(t) }
-                    dismiss()
+                    if let t = resolvedTag, deleteTag(t) {
+                        dismiss()
+                    }
                 }
             } message: {
                 Text("This removes the tag from all notes and deletes the tag definition.")
@@ -1536,11 +1958,15 @@ private struct NoteTagChipActionsSheet: View {
             }
         }
     }
-    
-    private func deleteTag(_ tag: FSTag) {
+
+    @discardableResult
+    private func deleteTag(_ tag: FSTag) -> Bool {
         let tagName = (tag.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var modifiedNotes: [Notes] = []
         if !tagName.isEmpty {
             let request = NSFetchRequest<Notes>(entityName: "Notes")
+            request.predicate = NSPredicate(format: "tags != nil AND tags CONTAINS[cd] %@", tagName)
+            request.fetchBatchSize = 50
             if let notes = try? viewContext.fetch(request) {
                 for note in notes {
                     var parts = (note.tags ?? "")
@@ -1552,12 +1978,23 @@ private struct NoteTagChipActionsSheet: View {
                     if parts.count != before {
                         note.tags = parts.isEmpty ? nil : parts.joined(separator: ",")
                         note.modifiedDate = Date()
+                        modifiedNotes.append(note)
                     }
                 }
             }
         }
         viewContext.delete(tag)
-        viewContext.inkSlateSave(module: "Notes")
+        if viewContext.inkSlateSave(module: "Notes") {
+            return true
+        } else {
+            viewContext.refresh(tag, mergeChanges: false)
+            for note in modifiedNotes {
+                viewContext.refresh(note, mergeChanges: false)
+            }
+            errorMessage = "Failed to delete tag."
+            showingError = true
+            return false
+        }
     }
 }
 
@@ -1567,7 +2004,9 @@ private struct TagColorPickSheet: View {
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.dismiss) private var dismiss
     @State private var selectedHex: String = ""
-    
+    @State private var showingError = false
+    @State private var errorMessage = ""
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -1575,10 +2014,17 @@ private struct TagColorPickSheet: View {
                     ForEach(colors, id: \.self) { hex in
                         Button {
                             selectedHex = hex
+                            let previousColor = tag.color
                             tag.color = hex
                             tag.modifiedDate = Date()
-                            viewContext.inkSlateSave(module: "Notes")
-                            dismiss()
+                            if viewContext.inkSlateSave(module: "Notes") {
+                                dismiss()
+                            } else {
+                                tag.color = previousColor
+                                viewContext.refresh(tag, mergeChanges: false)
+                                errorMessage = "Failed to save tag color."
+                                showingError = true
+                            }
                         } label: {
                             Circle()
                                 .fill(Color(hex: hex) ?? DesignSystem.Colors.accent)
@@ -1610,23 +2056,29 @@ private struct TagColorPickSheet: View {
             .onAppear {
                 selectedHex = (tag.color ?? "#007AFF").trimmingCharacters(in: .whitespacesAndNewlines)
             }
+            .alert("Error", isPresented: $showingError) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(errorMessage)
+            }
         }
     }
 }
 
 // MARK: - Note Row View
 struct NoteRowView: View {
-    let note: Notes
+    @ObservedObject var note: Notes
     let tagColorByLowercasedName: [String: String]
     var showCreatedDate: Bool = true
     var showModifiedDate: Bool = true
     var showPreview: Bool = true
     var showTagsRow: Bool = true
+    var showFolderBadge: Bool = true
+    var onFilterByTag: ((String) -> Void)? = nil
     let onTap: () -> Void
-    
-    @State private var showingDates = false
+
     @State private var tagChipActionToken: NoteTagChipActionToken?
-    
+
     @ViewBuilder
     private var previewSnippet: some View {
         // Reserve a fixed two lines so every card has the same height.
@@ -1637,114 +2089,101 @@ struct NoteRowView: View {
             .multilineTextAlignment(.leading)
             .lineSpacing(2)
     }
-    
+
     var body: some View {
         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
-                HStack(alignment: .firstTextBaseline, spacing: DesignSystem.Spacing.sm) {
-                    Text((note.title?.isEmpty ?? true) ? "Untitled" : (note.title ?? "Untitled"))
-                        .font(DesignSystem.Typography.title3)
-                        .foregroundColor(DesignSystem.Colors.textPrimary)
+            HStack(alignment: .firstTextBaseline, spacing: DesignSystem.Spacing.sm) {
+                Text((note.title?.isEmpty ?? true) ? "Untitled" : (note.title ?? "Untitled"))
+                    .font(DesignSystem.Typography.title3)
+                    .foregroundColor(DesignSystem.Colors.textPrimary)
+                    .lineLimit(1)
+                    .multilineTextAlignment(.leading)
+
+                Spacer(minLength: 8)
+
+                if note.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(DesignSystem.Colors.accent)
+                }
+            }
+
+            if showPreview {
+                previewSnippet
+            }
+
+            HStack(alignment: .center, spacing: DesignSystem.Spacing.md) {
+                if showModifiedDate {
+                    Text((note.modifiedDate ?? note.createdDate ?? Date()).formatted(.dateTime.month(.abbreviated).day().year(.defaultDigits)))
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundColor(DesignSystem.Colors.textTertiary)
+                }
+                if showCreatedDate {
+                    let createdStr = (note.createdDate ?? Date()).formatted(.dateTime.month(.abbreviated).day().year(.defaultDigits))
+                    Text(showModifiedDate ? "Created \(createdStr)" : createdStr)
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundColor(DesignSystem.Colors.textTertiary)
                         .lineLimit(1)
-                        .multilineTextAlignment(.leading)
-
-                    Spacer(minLength: 8)
-
-                    if note.isPinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(DesignSystem.Colors.accent)
-                    }
                 }
-
-                if showPreview {
-                    previewSnippet
-                }
-
-                HStack(alignment: .center, spacing: DesignSystem.Spacing.md) {
-                    if showModifiedDate {
-                        Text((note.modifiedDate ?? note.createdDate ?? Date()).formatted(.dateTime.month(.abbreviated).day().year(.defaultDigits)))
+                if showFolderBadge, let project = note.project, let name = project.name, !name.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 10, weight: .medium))
+                        Text(name)
                             .font(DesignSystem.Typography.caption)
-                            .foregroundColor(DesignSystem.Colors.textTertiary)
-                    }
-                    if showCreatedDate {
-                        let createdStr = (note.createdDate ?? Date()).formatted(.dateTime.month(.abbreviated).day().year(.defaultDigits))
-                        Text(showModifiedDate ? "Created \(createdStr)" : createdStr)
-                            .font(DesignSystem.Typography.caption)
-                            .foregroundColor(DesignSystem.Colors.textTertiary)
                             .lineLimit(1)
                     }
-                    if let project = note.project, let name = project.name, !name.isEmpty {
-                        HStack(spacing: 4) {
-                            Image(systemName: "folder")
-                                .font(.system(size: 10, weight: .medium))
-                            Text(name)
-                                .font(DesignSystem.Typography.caption)
-                                .lineLimit(1)
-                        }
-                        .foregroundColor(DesignSystem.Colors.textTertiary)
-                    }
-                    Spacer(minLength: 0)
-                    if showTagsRow, !(note.tags?.isEmpty ?? true) {
-                        HStack(spacing: 6) {
-                            ForEach(Array(tagTokens(from: note.tags).prefix(3).enumerated()), id: \.offset) { _, trimmed in
-                                let colorHex = tagColorByLowercasedName[trimmed.lowercased()] ?? "#007AFF"
-                                Button {
-                                    tagChipActionToken = NoteTagChipActionToken(name: trimmed)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Circle()
-                                            .fill(Color(hex: colorHex) ?? DesignSystem.Colors.accent)
-                                            .frame(width: 8, height: 8)
-                                        Text(trimmed)
-                                            .font(DesignSystem.Typography.caption)
-                                            .foregroundColor(DesignSystem.Colors.textSecondary)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(DesignSystem.Colors.backgroundTertiary)
-                                    .clipShape(Capsule())
+                    .foregroundColor(DesignSystem.Colors.textTertiary)
+                }
+                Spacer(minLength: 0)
+                if showTagsRow, !(note.tags?.isEmpty ?? true) {
+                    let tokens = tagTokens(from: note.tags)
+                    HStack(spacing: 6) {
+                        ForEach(Array(tokens.prefix(3).enumerated()), id: \.offset) { _, trimmed in
+                            let colorHex = tagColorByLowercasedName[trimmed.lowercased()] ?? "#007AFF"
+                            Button {
+                                tagChipActionToken = NoteTagChipActionToken(name: trimmed)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(Color(hex: colorHex) ?? DesignSystem.Colors.accent)
+                                        .frame(width: 8, height: 8)
+                                    Text(trimmed)
+                                        .font(DesignSystem.Typography.caption)
+                                        .foregroundColor(DesignSystem.Colors.textSecondary)
                                 }
-                                .buttonStyle(.plain)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(DesignSystem.Colors.backgroundTertiary)
+                                .clipShape(Capsule())
                             }
-                            if tagTokens(from: note.tags).count > 3 {
-                                Text("+\(tagTokens(from: note.tags).count - 3)")
-                                    .font(DesignSystem.Typography.caption)
-                                    .foregroundColor(DesignSystem.Colors.textTertiary)
-                            }
+                            .buttonStyle(.plain)
+                        }
+                        if tokens.count > 3 {
+                            Text("+\(tokens.count - 3)")
+                                .font(DesignSystem.Typography.caption)
+                                .foregroundColor(DesignSystem.Colors.textTertiary)
                         }
                     }
                 }
             }
-            .padding(.horizontal, DesignSystem.Spacing.lg)
-            .padding(.vertical, DesignSystem.Spacing.md)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DesignSystem.Colors.surface)
-            .clipShape(RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg, style: .continuous)
-                    .stroke(DesignSystem.Colors.border, lineWidth: 1)
-            )
-            .contentShape(Rectangle())
-            .onTapGesture(perform: onTap)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.4).onEnded { _ in
-                lightHaptic()
-                showingDates = true
-            }
-        )
-        .confirmationDialog("Dates", isPresented: $showingDates, titleVisibility: .visible) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text([
-                "Created: \((note.createdDate ?? Date()).formatted(.dateTime.month(.abbreviated).day().year(.defaultDigits)))",
-                "Last edited: \((note.modifiedDate ?? note.createdDate ?? Date()).formatted(.dateTime.month(.abbreviated).day().year(.defaultDigits)))"
-            ].joined(separator: "\n"))
         }
+        .padding(.horizontal, DesignSystem.Spacing.lg)
+        .padding(.vertical, DesignSystem.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DesignSystem.Colors.surface)
+        .clipShape(RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg, style: .continuous)
+                .stroke(DesignSystem.Colors.border, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onTap)
         .inkSlateSheet(item: $tagChipActionToken) { token in
-            NoteTagChipActionsSheet(token: token)
+            NoteTagChipActionsSheet(token: token, onFilterByTag: onFilterByTag)
         }
     }
-    
+
     private func tagTokens(from raw: String?) -> [String] {
         (raw ?? "")
             .components(separatedBy: ",")
@@ -1756,16 +2195,14 @@ struct NoteRowView: View {
 // MARK: - Search Bar
 struct SearchBar: View {
     @Binding var text: String
+    var isFocused: FocusState<Bool>.Binding? = nil
 
     var body: some View {
         HStack(spacing: DesignSystem.Spacing.md) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundColor(DesignSystem.Colors.textTertiary)
-            TextField("Search notes…", text: $text)
-                .textFieldStyle(.plain)
-                .font(DesignSystem.Typography.body)
-                .foregroundColor(DesignSystem.Colors.textPrimary)
+            searchTextField
             if !text.isEmpty {
                 Button {
                     text = ""
@@ -1785,6 +2222,22 @@ struct SearchBar: View {
             RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.xl, style: .continuous)
                 .stroke(DesignSystem.Colors.border, lineWidth: 1)
         )
+    }
+
+    @ViewBuilder
+    private var searchTextField: some View {
+        if let isFocused {
+            TextField("Search notes…", text: $text)
+                .textFieldStyle(.plain)
+                .font(DesignSystem.Typography.body)
+                .foregroundColor(DesignSystem.Colors.textPrimary)
+                .focused(isFocused)
+        } else {
+            TextField("Search notes…", text: $text)
+                .textFieldStyle(.plain)
+                .font(DesignSystem.Typography.body)
+                .foregroundColor(DesignSystem.Colors.textPrimary)
+        }
     }
 }
 
@@ -1915,25 +2368,21 @@ struct TextEditorView: View {
                 NotePreviewScreen(note: note, isPresented: $showingMarkdownPreview)
             }
             .alert("This note changed on another device", isPresented: $showingRemoteContentConflict) {
-                Button("Keep My Changes", role: .destructive) {
+                Button("Keep Mine", role: .destructive) {
                     overwriteRemoteWithLocalEditor()
                     pendingRemoteContent = nil
                 }
-                Button("Load Synced Version") {
-                    photoDeletionsSafeToCommit = false
-                    coordinatorRef.value?.cancelPendingPhotoDeletions()
-                    if let remote = pendingRemoteContent {
-                        note.content = remote
-                        reloadEditorFromNoteContent()
-                    }
-                    pendingRemoteContent = nil
-                    hasUnsavedChanges = false
+                Button("Use Cloud Version") {
+                    applyCloudVersionFromConflict()
                 }
-                Button("Cancel", role: .cancel) { }
+                Button("Save Both") {
+                    saveBothFromRemoteConflict()
+                }
             } message: {
-                Text("A synced update arrived while you were editing. Choose which version to keep. Your other devices will see whichever version you keep after the next successful save.")
+                Text("A synced update arrived while you were editing. Choose whether to keep your version, load the cloud version, or save both as separate notes.")
             }
             .alert("Error", isPresented: $showingError) { Button("OK") {} } message: { Text(errorMessage) }
+            .interactiveDismissDisabled(hasUnsavedChanges)
             .onChange(of: scenePhase) { _, phase in
                 if phase == .inactive || phase == .background {
                     flushEditorToNote()
@@ -1960,6 +2409,69 @@ struct TextEditorView: View {
         hasUnsavedChanges = false
     }
 
+    private func applyCloudVersionFromConflict() {
+        photoDeletionsSafeToCommit = false
+        coordinatorRef.value?.cancelPendingPhotoDeletions()
+        if let remote = pendingRemoteContent {
+            note.content = remote
+            reloadEditorFromNoteContent()
+        }
+        pendingRemoteContent = nil
+        hasUnsavedChanges = false
+    }
+
+    private func saveBothFromRemoteConflict() {
+        let localSerialized = coordinatorRef.value?.currentSerializedContent() ?? note.content ?? ""
+        let localImageUrls = coordinatorRef.value?.currentImageUrlsJSON() ?? note.imageUrls
+        let localPlain = MarkdownSerialization.searchablePlainText(from: localSerialized)
+        let localPreview = String(localPlain.prefix(100))
+        let baseTitle = (note.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? note.title!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : "Untitled"
+        let copyTitle = baseTitle + " (Local Copy)"
+        let capturedTags = note.tags
+        let capturedIsPinned = note.isPinned
+        let capturedAttachments = note.attachments
+        let capturedProjectID = note.project?.objectID
+
+        let bg = PersistenceController.shared.backgroundContext()
+        bg.perform {
+            let copy = Notes(context: bg)
+            copy.id = UUID()
+            copy.createdDate = Date()
+            copy.modifiedDate = Date()
+            if let capturedProjectID,
+               let bgProject = try? bg.existingObject(with: capturedProjectID) as? FSProject,
+               !bgProject.isDeleted {
+                copy.project = bgProject
+            }
+            copy.title = copyTitle
+            copy.content = localSerialized
+            copy.preview = localPreview
+            copy.tags = capturedTags
+            copy.isPinned = capturedIsPinned
+            copy.imageUrls = localImageUrls
+            copy.attachments = capturedAttachments
+            copy.isMarkedDeleted = false
+            copy.ensureCloudKitMetadata()
+
+            do {
+                try bg.save()
+                PersistenceController.shared.pingSyncToPeers()
+                DispatchQueue.main.async {
+                    applyCloudVersionFromConflict()
+                }
+            } catch {
+                bg.rollback()
+                DispatchQueue.main.async {
+                    stopAutoSave()
+                    errorMessage = "Couldn't save a separate local copy: \(error.localizedDescription)"
+                    showingError = true
+                }
+            }
+        }
+    }
+
     private func overwriteRemoteWithLocalEditor() {
         guard let coordinator = coordinatorRef.value,
               let serialized = coordinator.currentSerializedContent() else { return }
@@ -1968,7 +2480,7 @@ struct TextEditorView: View {
         note.imageUrls = coordinator.currentImageUrlsJSON()
             ?? MarkdownSerialization.deserialize(serialized, maxWidth: 400).map { NotePhotoRefCollector.jsonIndex(for: $0.0) }
             ?? nil
-        let plain = MarkdownSerialization.plainText(from: serialized)
+        let plain = MarkdownSerialization.searchablePlainText(from: serialized)
         note.preview = String(plain.prefix(100))
         note.modifiedDate = Date()
         hasUnsavedChanges = true
@@ -1990,7 +2502,7 @@ struct TextEditorView: View {
                 .foregroundColor(DesignSystem.Colors.textPrimary)
                 .textFieldStyle(.plain)
                 .onChange(of: note.title) { _, _ in
-                    markAsChanged()
+                    markMetadataChanged()
                 }
             
             HStack {
@@ -2002,7 +2514,7 @@ struct TextEditorView: View {
                 Spacer()
                 ProjectPickerView(selectedProject: Binding(
                     get: { note.project },
-                    set: { note.project = $0; markAsChanged() }
+                    set: { note.project = $0; markMetadataChanged() }
                 ))
             }
             
@@ -2128,12 +2640,12 @@ struct TextEditorView: View {
         #endif
         if let coordinator = coordinatorRef.value, coordinator.lastPublishedSerialized == newValue {
             if coordinator.consumePendingUserEdit() {
-                markAsChanged()
+                markAsChanged(fromAlreadySerializedContent: newValue)
             }
             return
         }
         if let coordinator = coordinatorRef.value, let local = coordinator.currentSerializedContent(), newValue != local {
-            // Real remote sync while the user has local edits → ask. Otherwise just load it.
+            // Real remote sync while the user has local edits -> ask. Otherwise just load it.
             // (Photo hydrate must never write note.content; if it did, this used to false-alarm.)
             if hasUnsavedChanges || coordinator.consumePendingUserEdit() {
                 pendingRemoteContent = newValue
@@ -2143,13 +2655,27 @@ struct TextEditorView: View {
             coordinator.applyExternalSerializedContent(newValue)
             return
         }
-        markAsChanged()
+        markAsChanged(fromAlreadySerializedContent: newValue)
     }
 
-    private func markAsChanged() {
+    /// Lightweight dirty marker for title / folder edits — avoids synchronous NSKeyedArchiver serialization on every keystroke.
+    private func markMetadataChanged() {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [self] in
-                self.markAsChanged()
+                self.markMetadataChanged()
+            }
+            return
+        }
+        photoDeletionsSafeToCommit = false
+        hasUnsavedChanges = true
+        note.modifiedDate = Date()
+        scheduleAutoSave()
+    }
+
+    private func markAsChanged(fromAlreadySerializedContent serialized: String? = nil) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [self] in
+                self.markAsChanged(fromAlreadySerializedContent: serialized)
             }
             return
         }
@@ -2158,23 +2684,12 @@ struct TextEditorView: View {
         hasUnsavedChanges = true
         note.modifiedDate = Date()
 
-        if let coordinator = coordinatorRef.value, let serialized = coordinator.currentSerializedContent() {
-            note.content = serialized
-            note.imageUrls = coordinator.currentImageUrlsJSON()
-            let plain = MarkdownSerialization.plainText(from: serialized)
+        let effectiveContent = serialized ?? note.content
+        if let content = effectiveContent {
+            let plain = MarkdownSerialization.searchablePlainText(from: content)
             note.preview = String(plain.prefix(100))
-        } else if let content = note.content {
-            let plain = MarkdownSerialization.plainText(from: content)
-            note.preview = String(plain.prefix(100))
-            if let (attr, _) = MarkdownSerialization.deserialize(content, maxWidth: 400) {
-                note.imageUrls = NotePhotoRefCollector.jsonIndex(for: attr)
-            } else {
-                note.imageUrls = nil
-            }
-        } else {
-            note.imageUrls = nil
         }
-        
+
         scheduleAutoSave()
     }
 
@@ -2202,11 +2717,19 @@ struct TextEditorView: View {
         autoSaveTimer = timer
     }
 
-    /// Pushes the latest UITextView content into the note; matches `NewNoteView.saveNote()` and avoids the editor’s 0.3s debounce losing the las...
+    /// Pushes the latest editor content into the note right before saving, previewing, or backgrounding.
     private func flushEditorToNote() {
         coordinatorRef.value?.flushPendingEditsToParent()
-        if coordinatorRef.value?.consumePendingUserEdit() == true {
-            markAsChanged()
+        if let coordinator = coordinatorRef.value, coordinator.consumePendingUserEdit() {
+            if let serialized = coordinator.currentSerializedContent() {
+                note.content = serialized
+                note.imageUrls = coordinator.currentImageUrlsJSON()
+                let plain = MarkdownSerialization.searchablePlainText(from: serialized)
+                note.preview = String(plain.prefix(100))
+            }
+            photoDeletionsSafeToCommit = false
+            hasUnsavedChanges = true
+            note.modifiedDate = Date()
         }
     }
 
@@ -2216,18 +2739,18 @@ struct TextEditorView: View {
         flushEditorToNote()
         isSaving = true
         note.modifiedDate = Date()
-        
+
         let capturedTitle = note.title
         let capturedContent = note.content
         let capturedPreview = note.preview
-        let capturedProject = note.project
+        let capturedProjectID = note.project?.objectID
         let capturedTags = note.tags
         let capturedIsPinned = note.isPinned
         let capturedImageUrls = note.imageUrls
         let capturedAttachments = note.attachments
-        
+
         defer { isSaving = false }
-        
+
         do {
             try viewContext.save()
             PersistenceController.shared.pingSyncToPeers()
@@ -2235,14 +2758,10 @@ struct TextEditorView: View {
             // Photo purges are deferred until the editor closes so undo can still bring a photo back.
             photoDeletionsSafeToCommit = true
         } catch let error as NSError {
+            stopAutoSave()
             photoDeletionsSafeToCommit = false
             if error.domain == NSCocoaErrorDomain {
                 if error.code == 133020 || error.userInfo[NSPersistentStoreSaveConflictsErrorKey] != nil {
-                    let updatedOtherThanNote = viewContext.updatedObjects.filter { $0.objectID != note.objectID }
-                    let hasOtherDirty = !updatedOtherThanNote.isEmpty
-                        || !viewContext.insertedObjects.isEmpty
-                        || !viewContext.deletedObjects.isEmpty
-
                     // Throttle conflict-copy creation when auto-save races CloudKit.
                     let signature = [
                         note.objectID.uriRepresentation().absoluteString,
@@ -2253,7 +2772,8 @@ struct TextEditorView: View {
                     TextEditorView.recentConflictSignatures = TextEditorView.recentConflictSignatures
                         .filter { now.timeIntervalSince($0.value) < 120 }
                     if let last = TextEditorView.recentConflictSignatures[signature], now.timeIntervalSince(last) < 60 {
-                        viewContext.rollback()
+                        // Refresh ONLY this note — never roll back unrelated changes in viewContext.
+                        viewContext.refresh(note, mergeChanges: false)
                         coordinatorRef.value?.cancelPendingPhotoDeletions()
                         reloadEditorFromNoteContent()
                         hasUnsavedChanges = false
@@ -2263,47 +2783,58 @@ struct TextEditorView: View {
                     }
                     TextEditorView.recentConflictSignatures[signature] = now
 
-                    func makeConflictCopy() -> Notes {
-                        let conflictCopy = Notes(context: viewContext)
+                    // Refresh ONLY the conflicting note on viewContext, then persist the conflict copy
+                    // on an isolated background context (never wiping unrelated dirty state with rollback()).
+                    viewContext.refresh(note, mergeChanges: false)
+                    coordinatorRef.value?.cancelPendingPhotoDeletions()
+                    reloadEditorFromNoteContent()
+                    hasUnsavedChanges = false
+
+                    let copyTitle = ((capturedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                        ? capturedTitle!.trimmingCharacters(in: .whitespacesAndNewlines)
+                        : "Untitled") + " (Conflict Copy)"
+
+                    let bg = PersistenceController.shared.backgroundContext()
+                    bg.perform {
+                        let conflictCopy = Notes(context: bg)
                         conflictCopy.id = UUID()
                         conflictCopy.createdDate = Date()
                         conflictCopy.modifiedDate = Date()
-                        conflictCopy.project = capturedProject
-                        conflictCopy.title = ((capturedTitle?.isEmpty == false) ? capturedTitle! : "Untitled") + " (Conflict Copy)"
+                        if let capturedProjectID,
+                           let bgProject = try? bg.existingObject(with: capturedProjectID) as? FSProject,
+                           !bgProject.isDeleted {
+                            conflictCopy.project = bgProject
+                        }
+                        conflictCopy.title = copyTitle
                         conflictCopy.content = capturedContent
                         conflictCopy.preview = capturedPreview
                         conflictCopy.tags = capturedTags
                         conflictCopy.isPinned = capturedIsPinned
                         conflictCopy.imageUrls = capturedImageUrls
                         conflictCopy.attachments = capturedAttachments
-                        return conflictCopy
-                    }
+                        conflictCopy.isMarkedDeleted = false
+                        conflictCopy.ensureCloudKitMetadata()
 
-                    viewContext.rollback()
-                    coordinatorRef.value?.cancelPendingPhotoDeletions()
-                    let conflictCopy = makeConflictCopy()
-                    do {
-                        try viewContext.save()
-                        PersistenceController.shared.pingSyncToPeers()
-                        reloadEditorFromNoteContent()
-                        hasUnsavedChanges = false
-                        if hasOtherDirty {
-                            errorMessage = "Sync conflict detected. Your text for this note was saved as \"\(conflictCopy.title ?? "Conflict Copy")\". Other unsaved changes elsewhere in the app may have been reverted—re-open those screens if something looks missing."
-                        } else {
-                            errorMessage = "Sync conflict detected. Your changes were saved as a separate note: \"\(conflictCopy.title ?? "Conflict Copy")\"."
+                        do {
+                            try bg.save()
+                            PersistenceController.shared.pingSyncToPeers()
+                            DispatchQueue.main.async {
+                                errorMessage = "Sync conflict detected. Your changes were saved as a separate note: \"\(copyTitle)\"."
+                                showingError = true
+                                if !PersistenceController.shared.syncStatus.isAvailable {
+                                    ErrorHandlingService.shared.reportSyncWarning(
+                                        "This note was saved as a conflict copy, but iCloud isn't available — open Settings → iCloud Sync."
+                                    )
+                                }
+                            }
+                        } catch {
+                            bg.rollback()
+                            DispatchQueue.main.async {
+                                errorMessage = "Sync conflict detected, but saving a conflict copy failed: \(error.localizedDescription)"
+                                showingError = true
+                                ErrorHandlingService.shared.reportSaveFailure(error, module: "Notes", retry: { [self] in saveNote() })
+                            }
                         }
-                        showingError = true
-                        if !PersistenceController.shared.syncStatus.isAvailable {
-                            ErrorHandlingService.shared.reportSyncWarning(
-                                "This note was saved as a conflict copy, but iCloud isn't available — open Settings → iCloud Sync."
-                            )
-                        }
-                    } catch {
-                        viewContext.delete(conflictCopy)
-                        reloadEditorFromNoteContent()
-                        errorMessage = "Sync conflict detected, but saving a conflict copy failed: \(error.localizedDescription)"
-                        showingError = true
-                        ErrorHandlingService.shared.reportSaveFailure(error, module: "Notes", retry: { [self] in saveNote() })
                     }
                 } else if error.code >= 1610 && error.code <= 1620 {
                     errorMessage = "Invalid data: \(error.localizedDescription)"
@@ -2333,12 +2864,16 @@ struct TextEditorView: View {
 }
 
 private struct NoteAttachmentEntry: Identifiable {
-    let id: String  // CloudKit record name
+    let id: String
+    let recordName: String?
+    let relativePath: String?
     let filename: String
     let kind: String
+    let uploadError: String?
 }
 
-/// Lists a note's synced share-import attachments and downloads them on demand
+/// Lists a note's share-import attachments (both synced CloudKit records and local pending App Group copies)
+/// and opens or downloads them on demand.
 private struct NoteAttachmentsSection: View {
     @ObservedObject var note: Notes
     @State private var downloadingIDs: Set<String> = []
@@ -2366,13 +2901,23 @@ private struct NoteAttachmentsSection: View {
                         HStack(spacing: DesignSystem.Spacing.sm) {
                             Image(systemName: entry.kind == "image" ? "photo" : "doc")
                                 .foregroundColor(DesignSystem.Colors.accent)
-                            Text(entry.filename)
-                                .font(DesignSystem.Typography.body)
-                                .foregroundColor(DesignSystem.Colors.textPrimary)
-                                .lineLimit(1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.filename)
+                                    .font(DesignSystem.Typography.body)
+                                    .foregroundColor(DesignSystem.Colors.textPrimary)
+                                    .lineLimit(1)
+                                if entry.recordName == nil {
+                                    Text(entry.uploadError == "tooLarge" ? "Stored locally (>20 MB)" : "Waiting to upload")
+                                        .font(DesignSystem.Typography.caption)
+                                        .foregroundColor(DesignSystem.Colors.textTertiary)
+                                }
+                            }
                             Spacer()
                             if downloadingIDs.contains(entry.id) {
                                 ProgressView().scaleEffect(0.8)
+                            } else if entry.recordName == nil {
+                                Image(systemName: entry.uploadError == "tooLarge" ? "externaldrive" : "icloud.and.arrow.up")
+                                    .foregroundColor(DesignSystem.Colors.textTertiary)
                             } else {
                                 Image(systemName: "arrow.down.circle")
                                     .foregroundColor(DesignSystem.Colors.textTertiary)
@@ -2386,7 +2931,7 @@ private struct NoteAttachmentsSection: View {
             }
             .padding(.horizontal, DesignSystem.Spacing.lg)
             .padding(.top, DesignSystem.Spacing.sm)
-            .inkSlateSheet(isPresented: $showingShareSheet) {
+            .sheet(isPresented: $showingShareSheet) {
                 PlatformShareSheet(items: shareItems)
             }
             .alert("Attachment", isPresented: $showingError) {
@@ -2397,8 +2942,39 @@ private struct NoteAttachmentsSection: View {
         }
     }
 
+    private func localPendingURL(for relativePath: String) -> URL? {
+        guard let groupURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: SharedImportManager.appGroupID
+        ) else {
+            return nil
+        }
+        let shareDir = groupURL
+            .appendingPathComponent("share-import-attachments", isDirectory: true)
+            .standardizedFileURL
+        let allowedPrefix = shareDir.path.hasSuffix("/") ? shareDir.path : shareDir.path + "/"
+        let candidate = groupURL.appendingPathComponent(relativePath, isDirectory: false).standardizedFileURL
+        guard candidate.path.hasPrefix(allowedPrefix),
+              FileManager.default.fileExists(atPath: candidate.path) else {
+            return nil
+        }
+        return candidate
+    }
+
     private func open(_ entry: NoteAttachmentEntry) {
-        let cached = CloudKitAssetService.cachedNoteAttachmentURL(recordName: entry.id, filename: entry.filename)
+        if let relativePath = entry.relativePath,
+           let localURL = localPendingURL(for: relativePath) {
+            shareItems = [localURL]
+            showingShareSheet = true
+            return
+        }
+
+        guard let recordName = entry.recordName, !recordName.isEmpty else {
+            errorMessage = "This attachment isn't available on this device yet."
+            showingError = true
+            return
+        }
+
+        let cached = CloudKitAssetService.cachedNoteAttachmentURL(recordName: recordName, filename: entry.filename)
         if FileManager.default.fileExists(atPath: cached.path) {
             shareItems = [cached]
             showingShareSheet = true
@@ -2408,7 +2984,7 @@ private struct NoteAttachmentsSection: View {
         downloadingIDs.insert(entry.id)
         Task {
             do {
-                let url = try await CloudKitAssetService.shared.downloadNoteAttachment(recordName: entry.id)
+                let url = try await CloudKitAssetService.shared.downloadNoteAttachment(recordName: recordName)
                 await MainActor.run {
                     downloadingIDs.remove(entry.id)
                     if let url {
@@ -2437,12 +3013,20 @@ private struct NoteAttachmentsSection: View {
         var seen = Set<String>()
         var result: [NoteAttachmentEntry] = []
         for dict in arr {
-            guard let recordName = dict["recordName"], !recordName.isEmpty, !seen.contains(recordName) else { continue }
-            seen.insert(recordName)
+            let recordName = dict["recordName"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let relativePath = dict["relativePath"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let validRecord = (recordName?.isEmpty == false) ? recordName : nil
+            let validRel = (relativePath?.isEmpty == false) ? relativePath : nil
+            guard validRecord != nil || validRel != nil else { continue }
+            let entryID = validRecord ?? dict["attachmentID"] ?? validRel ?? UUID().uuidString
+            guard seen.insert(entryID).inserted else { continue }
             result.append(NoteAttachmentEntry(
-                id: recordName,
+                id: entryID,
+                recordName: validRecord,
+                relativePath: validRel,
                 filename: dict["filename"] ?? "Attachment",
-                kind: dict["kind"] ?? "file"
+                kind: dict["kind"] ?? "file",
+                uploadError: dict["uploadError"]
             ))
         }
         return result
@@ -2610,7 +3194,7 @@ struct NewNoteView: View {
                     Button("Save") { saveNote() }
                         .font(DesignSystem.Typography.button)
                         .foregroundColor(DesignSystem.Colors.accent)
-                        .disabled(isSaving || (title.isEmpty && content.isEmpty && !hasEditorContent))
+                        .disabled(isSaving || (title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !hasEditorContent))
                 }
             }
             .alert("Error", isPresented: $showingError) { Button("OK") {} } message: { Text(errorMessage) }
@@ -2621,14 +3205,14 @@ struct NewNoteView: View {
                 }
             }
             .onChange(of: selectedRange) { _, _ in
-                hasEditorContent = !content.isEmpty || (coordinatorRef.value?.hasNonEmptyContent == true)
+                hasEditorContent = !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (coordinatorRef.value?.hasNonEmptyContent == true)
             }
             .onChange(of: content) { _, newValue in
-                hasEditorContent = !newValue.isEmpty || (coordinatorRef.value?.hasNonEmptyContent == true)
+                hasEditorContent = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (coordinatorRef.value?.hasNonEmptyContent == true)
             }
             // A swipe-down skipped Cancel, so the draft's already-uploaded photos were orphaned (and the
             // typed text silently lost). Once there is anything to lose, Save or Cancel must be chosen.
-            .interactiveDismissDisabled(!didSaveDraft && (!title.isEmpty || !content.isEmpty || hasEditorContent))
+            .interactiveDismissDisabled(!didSaveDraft && (!title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasEditorContent))
         }
     }
 
@@ -2648,13 +3232,20 @@ struct NewNoteView: View {
         if let coordinator = coordinatorRef.value, let serialized = coordinator.currentSerializedContent() {
             finalContent = serialized
         }
-        guard !title.isEmpty || !finalContent.isEmpty else { dismiss(); return }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let plainContent = MarkdownSerialization.searchablePlainText(from: finalContent).trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasPhotos = !(coordinatorRef.value?.allTrackedPhotoRecordNames().isEmpty ?? true)
+        guard !trimmedTitle.isEmpty || !plainContent.isEmpty || hasPhotos else {
+            errorMessage = "Please enter a title or some content before saving."
+            showingError = true
+            return
+        }
 
         isSaving = true
-        
+
         let newNote = Notes(context: viewContext)
         newNote.id = draftNoteCloudID
-        newNote.title = title.isEmpty ? "Untitled" : title
+        newNote.title = trimmedTitle.isEmpty ? "Untitled" : trimmedTitle
         newNote.content = finalContent
         if let coordinator = coordinatorRef.value {
             newNote.imageUrls = coordinator.currentImageUrlsJSON()
@@ -2663,14 +3254,13 @@ struct NewNoteView: View {
         } else {
             newNote.imageUrls = nil
         }
-        
+
         newNote.isMarkedDeleted = false
         newNote.createdDate = Date()
         newNote.modifiedDate = Date()
         newNote.project = project
-        
-        let plain = MarkdownSerialization.plainText(from: finalContent)
-        newNote.preview = String(plain.prefix(100))
+
+        newNote.preview = String(plainContent.prefix(100))
 
         if viewContext.inkSlateSave(module: "Notes") {
             didSaveDraft = true
@@ -2689,13 +3279,13 @@ struct NewNoteView: View {
 struct NewProjectView: View {
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.dismiss) private var dismiss
-    
+
     @State private var name: String = ""
     @State private var isDefault: Bool = false
     @State private var showingError = false
     @State private var errorMessage = ""
     @State private var isSaving = false
-    
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -2709,7 +3299,7 @@ struct NewProjectView: View {
                     } header: {
                         Text("Folder Details")
                     }
-                    
+
                     Section {
                         Toggle("Set as default folder", isOn: $isDefault)
                     } footer: {
@@ -2731,35 +3321,57 @@ struct NewProjectView: View {
                     Button("Create") { saveProject() }
                         .font(DesignSystem.Typography.button)
                         .foregroundColor(DesignSystem.Colors.accent)
-                        .disabled(isSaving || name.isEmpty)
+                        .disabled(isSaving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .alert("Error", isPresented: $showingError) { Button("OK") {} } message: { Text(errorMessage) }
         }
     }
-    
+
     private func saveProject() {
         guard !isSaving else { return }
-        guard !name.isEmpty else { return }
-        
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Folder name can't be blank."
+            showingError = true
+            return
+        }
+        if trimmed.contains(",") {
+            errorMessage = "Folder names can't contain commas."
+            showingError = true
+            return
+        }
+
+        let dupRequest = NSFetchRequest<FSProject>(entityName: "FSProject")
+        dupRequest.predicate = NSPredicate(format: "name ==[cd] %@", trimmed)
+        dupRequest.fetchLimit = 1
+        if ((try? viewContext.count(for: dupRequest)) ?? 0) > 0 {
+            errorMessage = "A folder named “\(trimmed)” already exists."
+            showingError = true
+            return
+        }
+
         isSaving = true
-        
+
+        var clearedDefaults: [FSProject] = []
         if isDefault {
             let fetchRequest = NSFetchRequest<FSProject>(entityName: "FSProject")
+            fetchRequest.predicate = NSPredicate(format: "isDefault == YES")
             if let existingProjects = try? viewContext.fetch(fetchRequest) {
                 for project in existingProjects {
                     project.isDefault = false
+                    clearedDefaults.append(project)
                 }
             }
         }
-        
+
         let newProject = FSProject(context: viewContext)
-        newProject.name = name
+        newProject.name = trimmed
         newProject.isDefault = isDefault
         newProject.id = UUID()
         newProject.createdDate = Date()
         newProject.modifiedDate = Date()
-        
+
         let settings = ProjectSettings(context: viewContext)
         settings.id = UUID()
         settings.project = newProject
@@ -2772,16 +3384,15 @@ struct NewProjectView: View {
         settings.showModifiedDate = true
         settings.showPreview = true
         settings.showTags = true
-        
-        viewContext.insert(newProject)
-        viewContext.insert(settings)
-        
+
         if viewContext.inkSlateSave(module: "Notes") {
             dismiss()
         } else {
             viewContext.delete(settings)
             viewContext.delete(newProject)
-            viewContext.rollback()
+            for existing in clearedDefaults {
+                viewContext.refresh(existing, mergeChanges: false)
+            }
             errorMessage = "Failed to create folder."
             showingError = true
             isSaving = false
@@ -2794,7 +3405,8 @@ struct ProjectSettingsView: View {
     @ObservedObject var project: FSProject
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.dismiss) private var dismiss
-    
+
+    @State private var folderName: String = ""
     @State private var settings: ProjectSettings?
     @State private var filterBy: String = "all"
     @State private var groupBy: String = "none"
@@ -2807,19 +3419,26 @@ struct ProjectSettingsView: View {
     @State private var showTags: Bool = true
     @State private var showingError = false
     @State private var errorMessage = ""
-    
+
     var body: some View {
         NavigationStack {
             ZStack {
                 DesignSystem.Colors.background.ignoresSafeArea()
                 Form {
+                    Section("Folder Name") {
+                        TextField("Folder name", text: $folderName)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.words)
+                            #endif
+                    }
+
                     Section("Display Options") {
                         Toggle("Show Created Date", isOn: $showCreatedDate)
                         Toggle("Show Modified Date", isOn: $showModifiedDate)
                         Toggle("Show Preview", isOn: $showPreview)
                         Toggle("Show Tags", isOn: $showTags)
                     }
-                    
+
                     Section("Sorting") {
                         Picker("Sort By", selection: $sortBy) {
                             Text("Modified Date").tag("modifiedDate")
@@ -2827,13 +3446,13 @@ struct ProjectSettingsView: View {
                             Text("Title").tag("title")
                             Text("Pin Status").tag("pin")
                         }
-                        
+
                         Picker("Sort Order", selection: $sortOrder) {
                             Text("Ascending").tag("ascending")
                             Text("Descending").tag("descending")
                         }
                     }
-                    
+
                     Section("Search") {
                         Picker("Search Scope", selection: $searchScope) {
                             Text("Title & Content").tag("titleAndContent")
@@ -2841,14 +3460,14 @@ struct ProjectSettingsView: View {
                             Text("Content Only").tag("content")
                         }
                     }
-                    
+
                     Section("Filtering") {
                         Picker("Filter By", selection: $filterBy) {
                             Text("All").tag("all")
                             Text("Pinned").tag("pinned")
                             Text("Unpinned").tag("unpinned")
                         }
-                        
+
                         Picker("Group By", selection: $groupBy) {
                             Text("None").tag("none")
                             Text("Date").tag("date")
@@ -2871,6 +3490,7 @@ struct ProjectSettingsView: View {
                     Button("Save") { saveSettings() }
                         .font(DesignSystem.Typography.button)
                         .foregroundColor(DesignSystem.Colors.accent)
+                        .disabled(folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .alert("Error", isPresented: $showingError) { Button("OK") {} } message: { Text(errorMessage) }
@@ -2879,8 +3499,9 @@ struct ProjectSettingsView: View {
             }
         }
     }
-    
+
     private func loadSettings() {
+        folderName = (project.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if let existingSettings = project.settings {
             settings = existingSettings
             filterBy = existingSettings.filterBy ?? "all"
@@ -2897,8 +3518,28 @@ struct ProjectSettingsView: View {
             settings = nil
         }
     }
-    
+
     private func saveSettings() {
+        let trimmedName = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            errorMessage = "Folder name can't be blank."
+            showingError = true
+            return
+        }
+        if trimmedName.contains(",") {
+            errorMessage = "Folder names can't contain commas."
+            showingError = true
+            return
+        }
+        let dupRequest = NSFetchRequest<FSProject>(entityName: "FSProject")
+        dupRequest.predicate = NSPredicate(format: "name ==[cd] %@ AND SELF != %@", trimmedName, project)
+        dupRequest.fetchLimit = 1
+        if ((try? viewContext.count(for: dupRequest)) ?? 0) > 0 {
+            errorMessage = "A folder named “\(trimmedName)” already exists."
+            showingError = true
+            return
+        }
+
         let targetSettings: ProjectSettings
         let createdNew: Bool
         if let existing = settings ?? project.settings {
@@ -2911,7 +3552,11 @@ struct ProjectSettingsView: View {
             targetSettings = newSettings
             createdNew = true
         }
-        
+
+        if project.name != trimmedName {
+            project.name = trimmedName
+            project.modifiedDate = Date()
+        }
         targetSettings.filterBy = filterBy
         targetSettings.groupBy = groupBy
         targetSettings.searchScope = searchScope
@@ -2921,7 +3566,7 @@ struct ProjectSettingsView: View {
         targetSettings.showModifiedDate = showModifiedDate
         targetSettings.showPreview = showPreview
         targetSettings.showTags = showTags
-        
+
         if viewContext.inkSlateSave(module: "Notes") {
             settings = targetSettings
             dismiss()
@@ -2930,8 +3575,9 @@ struct ProjectSettingsView: View {
                 project.settings = nil
                 viewContext.delete(targetSettings)
             } else {
-                viewContext.rollback()
+                viewContext.refresh(targetSettings, mergeChanges: false)
             }
+            viewContext.refresh(project, mergeChanges: false)
             errorMessage = "Failed to save settings."
             showingError = true
         }
@@ -3056,10 +3702,13 @@ struct TagManagerView: View {
     
     private func deleteTag(_ tag: FSTag) {
         mediumHaptic()
-        
+
         let tagName = (tag.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var modifiedNotes: [Notes] = []
         if !tagName.isEmpty {
             let request = NSFetchRequest<Notes>(entityName: "Notes")
+            request.predicate = NSPredicate(format: "tags != nil AND tags CONTAINS[cd] %@", tagName)
+            request.fetchBatchSize = 50
             if let notes = try? viewContext.fetch(request) {
                 for note in notes {
                     var parts = (note.tags ?? "")
@@ -3071,15 +3720,19 @@ struct TagManagerView: View {
                     if parts.count != before {
                         note.tags = parts.isEmpty ? nil : parts.joined(separator: ",")
                         note.modifiedDate = Date()
+                        modifiedNotes.append(note)
                     }
                 }
             }
         }
-        
+
         viewContext.delete(tag)
-        
+
         if !viewContext.inkSlateSave(module: "Notes") {
-            viewContext.rollback()
+            viewContext.refresh(tag, mergeChanges: false)
+            for note in modifiedNotes {
+                viewContext.refresh(note, mergeChanges: false)
+            }
             errorMessage = "Failed to delete tag."
             showingError = true
         }
@@ -3204,30 +3857,47 @@ struct NewTagView: View {
                     Button("Save") { saveTag() }
                         .font(DesignSystem.Typography.button)
                         .foregroundColor(DesignSystem.Colors.accent)
-                        .disabled(isSaving || name.isEmpty)
+                        .disabled(isSaving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .alert("Error", isPresented: $showingError) { Button("OK") {} } message: { Text(errorMessage) }
         }
     }
-    
+
     private func saveTag() {
         guard !isSaving else { return }
-        guard !name.isEmpty else { return }
-        
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Tag name can't be blank."
+            showingError = true
+            return
+        }
+        if trimmed.contains(",") {
+            errorMessage = "Tag names can't contain commas."
+            showingError = true
+            return
+        }
+        let isDuplicate = allTags.contains { existing in
+            (existing.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        if isDuplicate {
+            errorMessage = "A tag named “\(trimmed)” already exists."
+            showingError = true
+            return
+        }
+
         isSaving = true
-        
+
         let newTag = FSTag(context: viewContext)
-        newTag.name = name
+        newTag.name = trimmed
         newTag.color = color
         newTag.parentTag = parentTag
         newTag.isSystem = false
         newTag.id = UUID()
         newTag.createdDate = Date()
         newTag.modifiedDate = Date()
-        
-        viewContext.insert(newTag)
-        
+
         if viewContext.inkSlateSave(module: "Notes") {
             dismiss()
         } else {
@@ -3328,16 +3998,36 @@ struct EditTagView: View {
     
     private func save() {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        
+        guard !trimmed.isEmpty else {
+            errorMessage = "Tag name can't be blank."
+            showingError = true
+            return
+        }
+        if trimmed.contains(",") {
+            errorMessage = "Tag names can't contain commas."
+            showingError = true
+            return
+        }
+
+        let dupRequest = NSFetchRequest<FSTag>(entityName: "FSTag")
+        dupRequest.predicate = NSPredicate(format: "name ==[cd] %@ AND SELF != %@", trimmed, tag)
+        dupRequest.fetchLimit = 1
+        if ((try? viewContext.count(for: dupRequest)) ?? 0) > 0 {
+            errorMessage = "A tag named “\(trimmed)” already exists."
+            showingError = true
+            return
+        }
+
         let oldName = (tag.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         tag.name = trimmed
         tag.color = selectedColorHex
         tag.modifiedDate = Date()
 
+        var modifiedNotes: [Notes] = []
         if !oldName.isEmpty, oldName != trimmed {
             let request = NSFetchRequest<Notes>(entityName: "Notes")
             request.predicate = NSPredicate(format: "tags != nil AND tags CONTAINS[cd] %@", oldName)
+            request.fetchBatchSize = 50
             if let notes = try? viewContext.fetch(request) {
                 for note in notes {
                     let parts = (note.tags ?? "")
@@ -3365,15 +4055,19 @@ struct EditTagView: View {
                     if changed {
                         note.tags = updated.isEmpty ? nil : updated.joined(separator: ",")
                         note.modifiedDate = Date()
+                        modifiedNotes.append(note)
                     }
                 }
             }
         }
-        
+
         if viewContext.inkSlateSave(module: "Notes") {
             dismiss()
         } else {
-            viewContext.rollback()
+            viewContext.refresh(tag, mergeChanges: false)
+            for note in modifiedNotes {
+                viewContext.refresh(note, mergeChanges: false)
+            }
             errorMessage = "Failed to update tag."
             showingError = true
         }
@@ -3505,17 +4199,18 @@ struct NoteTagEditorView: View {
 struct MoveToFolderView: View {
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.dismiss) private var dismiss
-    
+
     @ObservedObject var note: Notes
     let onDismiss: () -> Void
-    
+
+    @State private var folderCountsByID: [NSManagedObjectID: Int] = [:]
     @State private var showingError = false
     @State private var errorMessage = ""
-    
+
     @FetchRequest(
         sortDescriptors: [NSSortDescriptor(keyPath: \FSProject.name, ascending: true)]
     ) private var projects: FetchedResults<FSProject>
-    
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -3530,7 +4225,7 @@ struct MoveToFolderView: View {
                                 .font(.system(size: 20))
                                 .foregroundColor(DesignSystem.Colors.accent)
                                 .frame(width: 24)
-                            
+
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("All Notes")
                                     .font(DesignSystem.Typography.title3)
@@ -3539,9 +4234,9 @@ struct MoveToFolderView: View {
                                     .font(DesignSystem.Typography.caption)
                                     .foregroundColor(DesignSystem.Colors.textSecondary)
                             }
-                            
+
                             Spacer()
-                            
+
                             if note.project == nil {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundColor(DesignSystem.Colors.accent)
@@ -3552,7 +4247,7 @@ struct MoveToFolderView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                
+
                 Section("Folders") {
                     if projects.isEmpty {
                         VStack(spacing: DesignSystem.Spacing.lg) {
@@ -3579,21 +4274,19 @@ struct MoveToFolderView: View {
                                         .font(.system(size: 20))
                                         .foregroundColor(DesignSystem.Colors.accent)
                                         .frame(width: 24)
-                                    
+
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(project.name ?? "Unnamed Folder")
                                             .font(DesignSystem.Typography.title3)
                                             .foregroundColor(DesignSystem.Colors.textPrimary)
-                                        if let notes = project.notes as? Set<Notes> {
-                                            let count = notes.filter { !$0.isMarkedDeleted }.count
-                                            Text("\(count) notes")
-                                                .font(DesignSystem.Typography.caption)
-                                                .foregroundColor(DesignSystem.Colors.textSecondary)
-                                        }
+                                        let count = folderCountsByID[project.objectID] ?? 0
+                                        Text(count == 1 ? "1 note" : "\(count) notes")
+                                            .font(DesignSystem.Typography.caption)
+                                            .foregroundColor(DesignSystem.Colors.textSecondary)
                                     }
-                                    
+
                                     Spacer()
-                                    
+
                                     if note.project?.objectID == project.objectID {
                                         Image(systemName: "checkmark.circle.fill")
                                             .foregroundColor(DesignSystem.Colors.accent)
@@ -3623,6 +4316,9 @@ struct MoveToFolderView: View {
                     .foregroundColor(DesignSystem.Colors.textSecondary)
                 }
             }
+            .onAppear {
+                folderCountsByID = NotesFolderCountQuery.fetchCounts(in: viewContext).byProjectID
+            }
             .alert("Error", isPresented: $showingError) {
                 Button("OK") {}
             } message: {
@@ -3630,17 +4326,18 @@ struct MoveToFolderView: View {
             }
         }
     }
-    
+
     private func moveNoteToFolder(_ folder: FSProject?) {
         lightHaptic()
-        
+
         note.project = folder
         note.modifiedDate = Date()
-        
+
         if viewContext.inkSlateSave(module: "Notes") {
             onDismiss()
             dismiss()
         } else {
+            viewContext.refresh(note, mergeChanges: false)
             errorMessage = "Failed to move note."
             showingError = true
         }

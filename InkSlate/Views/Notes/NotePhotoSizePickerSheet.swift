@@ -7,13 +7,22 @@ struct NotePhotoSizePickerSheet: View {
     let onDone: () -> Void
 
     private var presets: [(title: String, width: CGFloat)] {
-        let m = max(120, maxLayoutWidth)
+        let m = max(80, min(900, maxLayoutWidth))
         return [
-            ("Extra Small", min(100, m * 0.30)),
-            ("Small", min(160, m * 0.46)),
-            ("Medium", min(240, m * 0.66)),
-            ("Large", m)
+            ("Extra Small", min(m, max(80, min(100, (m * 0.30).rounded())))),
+            ("Small", min(m, max(80, min(160, (m * 0.46).rounded())))),
+            ("Medium", min(m, max(80, min(240, (m * 0.66).rounded())))),
+            ("Large", m.rounded())
         ]
+    }
+
+    private var selectedPresetIndex: Int? {
+        let list = presets
+        guard !list.isEmpty else { return nil }
+        let clampedCurrent = max(80, min(900, currentWidth))
+        return list.enumerated().min(by: {
+            abs($0.element.width - clampedCurrent) < abs($1.element.width - clampedCurrent)
+        })?.offset
     }
 
     var body: some View {
@@ -28,8 +37,9 @@ struct NotePhotoSizePickerSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
 
                         VStack(spacing: DesignSystem.Spacing.sm) {
-                            ForEach(Array(presets.enumerated()), id: \.offset) { _, item in
-                                let selected = abs(item.width - currentWidth) < 14
+                            let activeIdx = selectedPresetIndex
+                            ForEach(Array(presets.enumerated()), id: \.offset) { idx, item in
+                                let selected = idx == activeIdx
                                 Button {
                                     lightHaptic()
                                     onPick(item.width)

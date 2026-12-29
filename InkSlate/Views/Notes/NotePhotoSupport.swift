@@ -20,16 +20,47 @@ extension NSAttributedString.Key {
 enum NotePhotoAttachment {
     static let dictRecordKey = "rk"
     static let dictWidthKey = "w"
+    static let maxDisplayLongEdgePixels: CGFloat = 1800
+
+    #if canImport(UIKit) || canImport(AppKit)
+    /// Invalidates both TextKit 2 (`NSTextLayoutManager`) and TextKit 1 (`storage.layoutManagers`)
+    /// so attachment bitmap/bounds updates always trigger immediate relayout and redraw.
+    static func invalidateLayout(
+        for range: NSRange,
+        in storage: NSTextStorage,
+        textLayoutManager: NSTextLayoutManager?
+    ) {
+        if let tlm = textLayoutManager, let contentManager = tlm.textContentManager {
+            let docRange = contentManager.documentRange
+            if let start = contentManager.location(docRange.location, offsetBy: range.location) {
+                let end = contentManager.location(start, offsetBy: max(1, range.length)) ?? docRange.endLocation
+                if let textRange = NSTextRange(location: start, end: end) {
+                    tlm.invalidateLayout(for: textRange)
+                } else {
+                    tlm.invalidateLayout(for: docRange)
+                }
+            } else {
+                tlm.invalidateLayout(for: docRange)
+            }
+        }
+        for lm in storage.layoutManagers {
+            lm.invalidateLayout(forCharacterRange: range, actualCharacterRange: nil)
+            lm.invalidateDisplay(forCharacterRange: range)
+        }
+    }
+    #endif
 
     #if canImport(UIKit)
-    static var placeholderImage: UIImage {
+    static let placeholderImage: UIImage = {
         let size = CGSize(width: 8, height: 8)
-        let r = UIGraphicsImageRenderer(size: size)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let r = UIGraphicsImageRenderer(size: size, format: format)
         return r.image { ctx in
             UIColor.systemGray4.setFill()
             ctx.fill(CGRect(origin: .zero, size: size))
         }
-    }
+    }()
 
     static func textColumnWidth(for textView: UITextView) -> CGFloat {
         let inset = textView.textContainerInset
@@ -63,12 +94,12 @@ enum NotePhotoAttachment {
         return CGSize(width: w, height: max(44, w * ratio))
     }
 
-    /// Rounded-rect image for inline display (Apple Notes–like), without changing what we JPEG to disk / CloudKit
+    /// Rounded-rect image for inline display (Apple Notes–like), without changing what we JPEG to disk / CloudKit.
+    /// Safe to invoke on background threads.
     static func displayImageForInlineEditor(_ image: UIImage) -> UIImage {
         guard image.size.width > 12, image.size.height > 12 else { return image }
-        // Render at scale 1 and cap the long edge. The default renderer format uses the screen scale
-        // (3x), so a 12 MP photo used to become a ~100 MP bitmap (hundreds of MB) per photo.
-        let maxLongEdgePixels: CGFloat = 1800
+        // Render at scale 1 and cap the long edge so large camera photos stay memory-safe.
+        let maxLongEdgePixels = maxDisplayLongEdgePixels
         let pixelWidth = image.size.width * image.scale
         let pixelHeight = image.size.height * image.scale
         let factor = min(1, maxLongEdgePixels / max(pixelWidth, pixelHeight))
@@ -84,7 +115,7 @@ enum NotePhotoAttachment {
         }
     }
 
-    /// After unarchiving or CloudKit merge, `NSTextAttachment.bounds` can be degenerate while the image is still the 8×8 placeholder — fix using...
+    /// After unarchiving or CloudKit merge, `NSTextAttachment.bounds` can be degenerate while the image is still the 8×8 placeholder.
     static func repairAttachmentBounds(in storage: NSMutableAttributedString, columnWidth: CGFloat) {
         let col = max(80, columnWidth)
         let full = NSRange(location: 0, length: storage.length)
@@ -122,8 +153,8 @@ enum NotePhotoAttachment {
         return out
     }
 
-    /// Replaces inline images with the shared placeholder before archiving (keeps `content` CloudKit-friendly).
-    /// Prefer existing layout bounds so hydrate → serialize does not churn the archive and fight SwiftUI.
+    /// Replaces inline images with a lightweight attachment before archiving (keeps `content` CloudKit-friendly).
+    /// Prefer existing layout bounds so hydrate -> serialize does not churn the archive and fight SwiftUI.
     static func stripHeavyImagesForPersistence(_ src: NSAttributedString) -> NSAttributedString {
         let m = NSMutableAttributedString(attributedString: src)
         let full = NSRange(location: 0, length: m.length)
@@ -167,27 +198,74 @@ enum NotePhotoAttachment {
         return found
     }
 
-    static func updateWidth(in storage: NSTextStorage, range: NSRange, width: CGFloat) {
+    static func updateWidth(
+        in storage: NSTextStorage,
+        range: NSRange,
+        width: CGFloat,
+        textView: UITextView? = nil,
+        undoManager: UndoManager? = nil,
+        onUndoApplied: (() -> Void)? = nil
+    ) {
         guard range.location >= 0, range.length > 0, NSMaxRange(range) <= storage.length,
               let att = storage.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment,
               var d = storage.attribute(.inkSlateNotePhoto, at: range.location, effectiveRange: nil) as? [AnyHashable: Any]
         else { return }
 
+        let oldWidth = (d[dictWidthKey] as? NSNumber).map { CGFloat($0.doubleValue) } ?? max(80, att.bounds.width)
+        let recordName = d[dictRecordKey] as? String
         let w = max(80, min(width, 900))
-        let sz = displaySize(for: att.image, width: w)
+        let sz: CGSize
+        if let img = att.image, img.size.width > 12, img.size.height > 12 {
+            sz = displaySize(for: img, width: w)
+        } else if att.bounds.width >= 44, att.bounds.height >= 32 {
+            let ratio = att.bounds.height / max(att.bounds.width, 1)
+            sz = CGSize(width: w, height: max(44, w * ratio))
+        } else {
+            sz = displaySize(for: att.image, width: w)
+        }
+
         storage.beginEditing()
         att.bounds = CGRect(origin: .zero, size: sz)
         d[dictWidthKey] = NSNumber(value: Double(w))
         storage.addAttribute(.inkSlateNotePhoto, value: d, range: range)
         storage.edited(.editedAttributes, range: range, changeInLength: 0)
         storage.endEditing()
-        for lm in storage.layoutManagers {
-            lm.invalidateLayout(forCharacterRange: range, actualCharacterRange: nil)
-            lm.invalidateDisplay(forCharacterRange: range)
+
+        invalidateLayout(for: range, in: storage, textLayoutManager: textView?.textLayoutManager)
+        if let textView {
+            textView.setNeedsLayout()
+            textView.layoutIfNeeded()
+        }
+
+        let effectiveUndo = undoManager ?? textView?.undoManager
+        if let effectiveUndo, abs(oldWidth - w) > 0.5 {
+            weak var weakTextView = textView
+            effectiveUndo.registerUndo(withTarget: storage) { targetStorage in
+                let targetRange: NSRange
+                if range.location >= 0, NSMaxRange(range) <= targetStorage.length,
+                   let cur = targetStorage.attribute(.inkSlateNotePhoto, at: range.location, effectiveRange: nil) as? [AnyHashable: Any],
+                   (recordName == nil || (cur[dictRecordKey] as? String) == recordName) {
+                    targetRange = range
+                } else if let rk = recordName,
+                          let found = NotePhotoCloudHydrator.rangesOfPhoto(recordName: rk, in: targetStorage).first {
+                    targetRange = found
+                } else {
+                    return
+                }
+                updateWidth(
+                    in: targetStorage,
+                    range: targetRange,
+                    width: oldWidth,
+                    textView: weakTextView,
+                    undoManager: effectiveUndo,
+                    onUndoApplied: onUndoApplied
+                )
+                onUndoApplied?()
+            }
         }
     }
     #elseif canImport(AppKit)
-    static var placeholderImage: NSImage {
+    static let placeholderImage: NSImage = {
         let width = 8
         let height = 8
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -208,7 +286,7 @@ enum NotePhotoAttachment {
             return NSImage(size: NSSize(width: width, height: height))
         }
         return NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
-    }
+    }()
 
     static func textColumnWidth(for textView: NSTextView) -> CGFloat {
         let inset = textView.textContainerInset
@@ -241,8 +319,38 @@ enum NotePhotoAttachment {
         return CGSize(width: w, height: max(44, w * ratio))
     }
 
+    /// Rounded-rect downsampled image for inline display on macOS (thread-safe CoreGraphics rendering).
     static func displayImageForInlineEditor(_ image: NSImage) -> NSImage {
-        image
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              cg.width > 12, cg.height > 12 else { return image }
+        let maxLongEdgePixels = maxDisplayLongEdgePixels
+        let srcW = CGFloat(cg.width)
+        let srcH = CGFloat(cg.height)
+        let factor = min(1, maxLongEdgePixels / max(srcW, srcH))
+        let targetW = max(1, Int((srcW * factor).rounded()))
+        let targetH = max(1, Int((srcH * factor).rounded()))
+        let radius = min(40, CGFloat(min(targetW, targetH)) * 0.035)
+        let colorSpace = cg.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return image
+        }
+        let rect = CGRect(x: 0, y: 0, width: targetW, height: targetH)
+        let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        ctx.addPath(path)
+        ctx.clip()
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: rect)
+        guard let rounded = ctx.makeImage() else { return image }
+        return NSImage(cgImage: rounded, size: NSSize(width: targetW, height: targetH))
     }
 
     static func repairAttachmentBounds(in storage: NSMutableAttributedString, columnWidth: CGFloat) {
@@ -324,39 +432,92 @@ enum NotePhotoAttachment {
         return found
     }
 
-    static func updateWidth(in storage: NSTextStorage, range: NSRange, width: CGFloat) {
+    static func updateWidth(
+        in storage: NSTextStorage,
+        range: NSRange,
+        width: CGFloat,
+        textView: NSTextView? = nil,
+        undoManager: UndoManager? = nil,
+        onUndoApplied: (() -> Void)? = nil
+    ) {
         guard range.location >= 0, range.length > 0, NSMaxRange(range) <= storage.length,
               let att = storage.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment,
               var d = storage.attribute(.inkSlateNotePhoto, at: range.location, effectiveRange: nil) as? [AnyHashable: Any]
         else { return }
 
+        let oldWidth = (d[dictWidthKey] as? NSNumber).map { CGFloat($0.doubleValue) } ?? max(80, att.bounds.width)
+        let recordName = d[dictRecordKey] as? String
         let w = max(80, min(width, 900))
-        let sz = displaySize(for: att.image, width: w)
+        let sz: CGSize
+        if let img = att.image, img.size.width > 12, img.size.height > 12 {
+            sz = displaySize(for: img, width: w)
+        } else if att.bounds.width >= 44, att.bounds.height >= 32 {
+            let ratio = att.bounds.height / max(att.bounds.width, 1)
+            sz = CGSize(width: w, height: max(44, w * ratio))
+        } else {
+            sz = displaySize(for: att.image, width: w)
+        }
+
         storage.beginEditing()
         att.bounds = CGRect(origin: .zero, size: sz)
         d[dictWidthKey] = NSNumber(value: Double(w))
         storage.addAttribute(.inkSlateNotePhoto, value: d, range: range)
         storage.edited(.editedAttributes, range: range, changeInLength: 0)
         storage.endEditing()
-        for lm in storage.layoutManagers {
-            lm.invalidateLayout(forCharacterRange: range, actualCharacterRange: nil)
-            lm.invalidateDisplay(forCharacterRange: range)
+
+        invalidateLayout(for: range, in: storage, textLayoutManager: textView?.textLayoutManager)
+        if let textView {
+            textView.needsLayout = true
+            textView.needsDisplay = true
+            textView.layoutSubtreeIfNeeded()
+        }
+
+        let effectiveUndo = undoManager ?? textView?.undoManager
+        if let effectiveUndo, abs(oldWidth - w) > 0.5 {
+            weak var weakTextView = textView
+            effectiveUndo.registerUndo(withTarget: storage) { targetStorage in
+                let targetRange: NSRange
+                if range.location >= 0, NSMaxRange(range) <= targetStorage.length,
+                   let cur = targetStorage.attribute(.inkSlateNotePhoto, at: range.location, effectiveRange: nil) as? [AnyHashable: Any],
+                   (recordName == nil || (cur[dictRecordKey] as? String) == recordName) {
+                    targetRange = range
+                } else if let rk = recordName,
+                          let found = NotePhotoCloudHydrator.rangesOfPhoto(recordName: rk, in: targetStorage).first {
+                    targetRange = found
+                } else {
+                    return
+                }
+                updateWidth(
+                    in: targetStorage,
+                    range: targetRange,
+                    width: oldWidth,
+                    textView: weakTextView,
+                    undoManager: effectiveUndo,
+                    onUndoApplied: onUndoApplied
+                )
+                onUndoApplied?()
+            }
         }
     }
     #endif
 }
 
-/// Persists full-resolution note images on-device (Application Support) so reopening a note does not wait on CloudKit
+/// Persists full-resolution note images on-device (Application Support, excluded from backup)
+/// so reopening a note does not wait on CloudKit.
 enum NotePhotoDiskCache {
     private static let legacySubfolder = "InkSlateNotePhotoCache"
-    private static var directoryURL: URL {
+
+    private static let directoryURL: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent("InkSlate", isDirectory: true)
+        var dir = base.appendingPathComponent("InkSlate", isDirectory: true)
             .appendingPathComponent("NotePhotos", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
         return dir
-    }
+    }()
 
     private static var legacyDirectoryURL: URL? {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
@@ -391,23 +552,54 @@ enum NotePhotoDiskCache {
         }
     }
 
-    static func load(recordName: String) -> PlatformImage? {
+    /// Reads raw JPEG bytes directly from disk (no decode/re-encode). Call from background threads.
+    static func loadData(recordName: String) -> Data? {
         let url = fileURL(recordName: recordName)
         migrateFromLegacyIfNeeded(recordName: recordName, primaryURL: url)
-        if let data = try? Data(contentsOf: url), let img = platformImage(from: data) {
-            return img
+        if let data = try? Data(contentsOf: url) {
+            return data
         }
         guard let legacy = legacyFileURL(recordName: recordName),
               FileManager.default.fileExists(atPath: legacy.path),
-              let data = try? Data(contentsOf: legacy),
-              let img = platformImage(from: data)
+              let data = try? Data(contentsOf: legacy)
         else { return nil }
-        DispatchQueue.global(qos: .userInitiated).async {
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        DispatchQueue.global(qos: .utility).async {
             try? data.write(to: url, options: [.atomic])
             try? FileManager.default.removeItem(at: legacy)
         }
+        return data
+    }
+
+    /// Decodes a downsampled image directly from the cached file URL via ImageIO. Call from background threads.
+    static func loadDownsampled(recordName: String, maxPixelSize: CGFloat = NotePhotoAttachment.maxDisplayLongEdgePixels) -> PlatformImage? {
+        let url = fileURL(recordName: recordName)
+        migrateFromLegacyIfNeeded(recordName: recordName, primaryURL: url)
+        if FileManager.default.fileExists(atPath: url.path) {
+            if let downsampled = inkSlateDownsampledImage(at: url, maxPixelSize: maxPixelSize) {
+                return downsampled
+            }
+            if let data = try? Data(contentsOf: url), let img = platformImage(from: data) {
+                return img
+            }
+        }
+        guard let legacy = legacyFileURL(recordName: recordName),
+              FileManager.default.fileExists(atPath: legacy.path)
+        else { return nil }
+        let img = inkSlateDownsampledImage(at: legacy, maxPixelSize: maxPixelSize)
+            ?? (try? Data(contentsOf: legacy)).flatMap { platformImage(from: $0) }
+        if img != nil {
+            DispatchQueue.global(qos: .utility).async {
+                if let data = try? Data(contentsOf: legacy) {
+                    try? data.write(to: url, options: [.atomic])
+                    try? FileManager.default.removeItem(at: legacy)
+                }
+            }
+        }
         return img
+    }
+
+    static func load(recordName: String) -> PlatformImage? {
+        loadDownsampled(recordName: recordName)
     }
 
     static func save(_ image: PlatformImage, recordName: String) {
@@ -415,14 +607,12 @@ enum NotePhotoDiskCache {
         let data = image.inkSlateJPEGDataFitting(maxBytes: 5 * 1024 * 1024)
             ?? image.jpegData(compressionQuality: 0.88)
         guard let data else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: url, options: [.atomic])
     }
 
     /// Writes already-encoded JPEG bytes without re-encoding.
     static func save(data: Data, recordName: String) {
         let url = fileURL(recordName: recordName)
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: url, options: [.atomic])
     }
 
@@ -436,21 +626,25 @@ enum NotePhotoDiskCache {
 }
 
 #if canImport(UIKit) || canImport(AppKit)
-/// A photo that was encoded once (<= 5 MB JPEG) and written to the on-device cache.
+/// A photo that was encoded once (<= 5 MB JPEG), written to the on-device cache,
+/// and prepared as a display-sized inline image off the main thread.
 struct PreparedNotePhoto {
     let image: PlatformImage
+    let displayImage: PlatformImage
     let jpegData: Data
 }
 
 extension NotePhotoAttachment {
-    /// Encodes the picked photo to a size-capped JPEG once, off the main thread, and stores it in the
-    /// on-device cache. The same bytes are then used for the in-editor image and the CloudKit upload.
+    /// Encodes the picked photo to a size-capped JPEG once, off the main thread, stores the raw
+    /// bytes in the on-device cache, and produces the downsampled inline display image off-main.
     static func prepareAndSave(_ image: PlatformImage, recordName: String) async -> PreparedNotePhoto? {
         await Task.detached(priority: .userInitiated) { () -> PreparedNotePhoto? in
-            guard let data = image.inkSlateJPEGDataFitting(maxBytes: 5 * 1024 * 1024),
-                  let normalized = PlatformImage(data: data) else { return nil }
+            guard let data = image.inkSlateJPEGDataFitting(maxBytes: 5 * 1024 * 1024) else { return nil }
             NotePhotoDiskCache.save(data: data, recordName: recordName)
-            return PreparedNotePhoto(image: normalized, jpegData: data)
+            guard let downsampled = inkSlateDownsampledImage(from: data, maxPixelSize: maxDisplayLongEdgePixels)
+                ?? platformImage(from: data) else { return nil }
+            let display = displayImageForInlineEditor(downsampled)
+            return PreparedNotePhoto(image: downsampled, displayImage: display, jpegData: data)
         }.value
     }
 }
@@ -491,7 +685,7 @@ enum NotePhotoSync {
         savePending(items)
     }
 
-    @MainActor
+    /// Reads raw JPEG bytes off the main actor and uploads them directly without decoding or re-encoding.
     static func flushPendingUploads() async {
         let items: [PendingItem] = {
             queueLock.lock()
@@ -502,16 +696,24 @@ enum NotePhotoSync {
 
         for item in items {
             guard let noteID = UUID(uuidString: item.noteID),
-                  let attachmentID = attachmentID(from: item.recordName),
-                  let image = NotePhotoDiskCache.load(recordName: item.recordName)
+                  let attachmentID = attachmentID(from: item.recordName)
             else {
+                dequeuePending(recordName: item.recordName)
+                continue
+            }
+
+            let rawJPEGData: Data? = await Task.detached(priority: .utility) {
+                NotePhotoDiskCache.loadData(recordName: item.recordName)
+            }.value
+
+            guard let jpegData = rawJPEGData, !jpegData.isEmpty else {
                 dequeuePending(recordName: item.recordName)
                 continue
             }
 
             do {
                 _ = try await CloudKitAssetService.shared.uploadNotePhoto(
-                    image,
+                    jpegData: jpegData,
                     noteID: noteID,
                     attachmentID: attachmentID
                 )
@@ -541,21 +743,37 @@ enum NotePhotoSync {
 }
 
 #if canImport(UIKit) || canImport(AppKit)
-/// Deduplicates concurrent CloudKit downloads for the same note photo record name
+/// Deduplicates concurrent disk/CloudKit loads for the same note photo record name,
+/// keeping all file I/O, ImageIO downsampling, and display rounding off the main thread.
 private actor NotePhotoDownloadCoordinator {
     static let shared = NotePhotoDownloadCoordinator()
     private var inFlight: [String: Task<PlatformImage?, Never>] = [:]
 
-    func image(for recordName: String) async -> PlatformImage? {
+    func displayImage(for recordName: String) async -> PlatformImage? {
         if let existing = inFlight[recordName] {
             return await existing.value
         }
-        let task = Task<PlatformImage?, Never> {
-            if let disk = NotePhotoDiskCache.load(recordName: recordName) {
-                return disk
+        let task = Task.detached(priority: .userInitiated) { () -> PlatformImage? in
+            if let diskImg = NotePhotoDiskCache.loadDownsampled(
+                recordName: recordName,
+                maxPixelSize: NotePhotoAttachment.maxDisplayLongEdgePixels
+            ) {
+                return NotePhotoAttachment.displayImageForInlineEditor(diskImg)
             }
             do {
-                return try await CloudKitAssetService.shared.downloadNotePhoto(recordName: recordName)
+                guard let rawData = try await CloudKitAssetService.shared.downloadNotePhotoData(recordName: recordName),
+                      !rawData.isEmpty else {
+                    return nil
+                }
+                // Persist raw CloudKit bytes directly without re-encoding.
+                NotePhotoDiskCache.save(data: rawData, recordName: recordName)
+                guard let decoded = inkSlateDownsampledImage(
+                    from: rawData,
+                    maxPixelSize: NotePhotoAttachment.maxDisplayLongEdgePixels
+                ) ?? platformImage(from: rawData) else {
+                    return nil
+                }
+                return NotePhotoAttachment.displayImageForInlineEditor(decoded)
             } catch {
                 return nil
             }
@@ -569,16 +787,37 @@ private actor NotePhotoDownloadCoordinator {
 
 /// Loads CloudKit-backed note images into the text view (editor + preview)
 enum NotePhotoCloudHydrator {
-    /// NSCache evicts under memory pressure; a plain dictionary of full-size photos never would.
+    /// NSCache evicts under memory pressure; stores display-sized inline images with pixel-byte costs.
     private static let memoryCache: NSCache<NSString, PlatformImage> = {
         let cache = NSCache<NSString, PlatformImage>()
         cache.countLimit = 40
+        cache.totalCostLimit = 60 * 1024 * 1024 // 60 MB
         return cache
     }()
     private static let lock = NSLock()
     /// Text views currently swapping placeholder bitmaps — reference-counted so overlapping
     /// hydrations don't clear the guard prematurely.
     private static let hydratingViews = NSMapTable<AnyObject, NSNumber>.weakToStrongObjects()
+
+    private static func pixelByteCost(for image: PlatformImage) -> Int {
+        #if canImport(UIKit)
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        let w = max(1, Int((image.size.width * image.scale).rounded()))
+        let h = max(1, Int((image.size.height * image.scale).rounded()))
+        return w * h * 4
+        #elseif canImport(AppKit)
+        if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        let w = max(1, Int(image.size.width.rounded()))
+        let h = max(1, Int(image.size.height.rounded()))
+        return w * h * 4
+        #else
+        return 1
+        #endif
+    }
 
     /// True while any text view is hydrating (legacy callers). Prefer `isHydrating(_:)`.
     static var isHydrating: Bool {
@@ -634,9 +873,10 @@ enum NotePhotoCloudHydrator {
     }
 
     static func storeInMemoryCache(_ image: PlatformImage, recordName: String) {
+        let cost = pixelByteCost(for: image)
         lock.lock()
         defer { lock.unlock() }
-        memoryCache.setObject(image, forKey: recordName as NSString)
+        memoryCache.setObject(image, forKey: recordName as NSString, cost: cost)
     }
 
     static func recordNames(fromImageUrlsJSON json: String?) -> [String] {
@@ -648,26 +888,36 @@ enum NotePhotoCloudHydrator {
     }
 
     static func prefetchToCaches(recordNames: [String]) async {
-        let names = recordNames.filter { !$0.isEmpty }
+        let names = Array(Set(recordNames.filter { !$0.isEmpty }))
         guard !names.isEmpty else { return }
-        await withTaskGroup(of: Void.self) { group in
-            for rk in names {
-                group.addTask {
-                    if cachedImage(recordName: rk) != nil { return }
-                    if let disk = NotePhotoDiskCache.load(recordName: rk) {
-                        await MainActor.run { storeInMemoryCache(disk, recordName: rk) }
-                        return
-                    }
-                    if let img = await NotePhotoDownloadCoordinator.shared.image(for: rk) {
-                        NotePhotoDiskCache.save(img, recordName: rk)
-                        await MainActor.run { storeInMemoryCache(img, recordName: rk) }
+        await Task.detached(priority: .utility) {
+            await withTaskGroup(of: Void.self) { group in
+                for rk in names {
+                    group.addTask {
+                        if cachedImage(recordName: rk) != nil { return }
+                        if let displayImg = await NotePhotoDownloadCoordinator.shared.displayImage(for: rk) {
+                            storeInMemoryCache(displayImg, recordName: rk)
+                        }
                     }
                 }
             }
-        }
+        }.value
         await MainActor.run {
             NotificationCenter.default.post(name: .inkSlateNotePhotoCachesWarmed, object: nil)
         }
+    }
+
+    static func rangesOfPhoto(recordName: String, in storage: NSTextStorage) -> [NSRange] {
+        let len = storage.length
+        guard len > 0 else { return [] }
+        var matches: [NSRange] = []
+        storage.enumerateAttribute(.inkSlateNotePhoto, in: NSRange(location: 0, length: len), options: []) { value, range, _ in
+            guard let d = value as? [AnyHashable: Any],
+                  let rk = d[NotePhotoAttachment.dictRecordKey] as? String,
+                  rk == recordName else { return }
+            matches.append(range)
+        }
+        return matches
     }
 
     #if canImport(UIKit)
@@ -681,17 +931,39 @@ enum NotePhotoCloudHydrator {
         guard let storage = optionalStorage(textView.textStorage) else { return }
         let column = overrideColumnWidth ?? NotePhotoAttachment.textColumnWidth(for: textView)
         beginHydrating(textView)
-        defer { endHydrating(textView) }
-        hydrate(storage: storage, columnWidth: column) { range, rk, w in
-            Task {
-                if let img = await NotePhotoDownloadCoordinator.shared.image(for: rk) {
-                    NotePhotoDiskCache.save(img, recordName: rk)
-                    await MainActor.run {
-                        guard let tv = tvRef.textView else { return }
-                        storeInMemoryCache(img, recordName: rk)
-                        beginHydrating(tv)
-                        apply(image: img, range: range, width: w, recordName: rk, in: tv.textStorage)
-                        endHydrating(tv)
+        var didMutateSync = false
+        let missingRecordNames = hydrateFromMemoryCache(
+            storage: storage,
+            columnWidth: column,
+            textLayoutManager: textView.textLayoutManager,
+            didMutate: &didMutateSync
+        )
+        endHydrating(textView)
+
+        if didMutateSync {
+            textView.invalidateIntrinsicContentSize()
+            textView.setNeedsLayout()
+            textView.layoutIfNeeded()
+        }
+
+        for rk in missingRecordNames {
+            Task.detached(priority: .userInitiated) {
+                guard let displayImg = await NotePhotoDownloadCoordinator.shared.displayImage(for: rk) else { return }
+                storeInMemoryCache(displayImg, recordName: rk)
+                await MainActor.run {
+                    guard let tv = tvRef.textView else { return }
+                    let liveColumn = overrideColumnWidth ?? NotePhotoAttachment.textColumnWidth(for: tv)
+                    beginHydrating(tv)
+                    let updated = applyAllOccurrences(
+                        displayImage: displayImg,
+                        recordName: rk,
+                        columnWidth: liveColumn,
+                        in: tv.textStorage,
+                        textLayoutManager: tv.textLayoutManager
+                    )
+                    endHydrating(tv)
+                    if updated {
+                        tv.invalidateIntrinsicContentSize()
                         tv.setNeedsLayout()
                         tv.layoutIfNeeded()
                     }
@@ -712,18 +984,40 @@ enum NotePhotoCloudHydrator {
         guard let storage = textView.textStorage else { return }
         let column = overrideColumnWidth ?? NotePhotoAttachment.textColumnWidth(for: textView)
         beginHydrating(textView)
-        defer { endHydrating(textView) }
-        hydrate(storage: storage, columnWidth: column) { range, rk, w in
-            Task {
-                if let img = await NotePhotoDownloadCoordinator.shared.image(for: rk) {
-                    NotePhotoDiskCache.save(img, recordName: rk)
-                    await MainActor.run {
-                        guard let tv = tvRef.textView, let storage = tv.textStorage else { return }
-                        storeInMemoryCache(img, recordName: rk)
-                        beginHydrating(tv)
-                        apply(image: img, range: range, width: w, recordName: rk, in: storage)
-                        endHydrating(tv)
+        var didMutateSync = false
+        let missingRecordNames = hydrateFromMemoryCache(
+            storage: storage,
+            columnWidth: column,
+            textLayoutManager: textView.textLayoutManager,
+            didMutate: &didMutateSync
+        )
+        endHydrating(textView)
+
+        if didMutateSync {
+            textView.needsLayout = true
+            textView.needsDisplay = true
+            textView.layoutSubtreeIfNeeded()
+        }
+
+        for rk in missingRecordNames {
+            Task.detached(priority: .userInitiated) {
+                guard let displayImg = await NotePhotoDownloadCoordinator.shared.displayImage(for: rk) else { return }
+                storeInMemoryCache(displayImg, recordName: rk)
+                await MainActor.run {
+                    guard let tv = tvRef.textView, let storage = tv.textStorage else { return }
+                    let liveColumn = overrideColumnWidth ?? NotePhotoAttachment.textColumnWidth(for: tv)
+                    beginHydrating(tv)
+                    let updated = applyAllOccurrences(
+                        displayImage: displayImg,
+                        recordName: rk,
+                        columnWidth: liveColumn,
+                        in: storage,
+                        textLayoutManager: tv.textLayoutManager
+                    )
+                    endHydrating(tv)
+                    if updated {
                         tv.needsLayout = true
+                        tv.needsDisplay = true
                         tv.layoutSubtreeIfNeeded()
                     }
                 }
@@ -734,13 +1028,16 @@ enum NotePhotoCloudHydrator {
 
     private static func optionalStorage(_ storage: NSTextStorage?) -> NSTextStorage? { storage }
 
-    private static func hydrate(
+    /// Applies any already-cached display images immediately and returns unique missing record names
+    /// to fetch/downsample off the main thread.
+    private static func hydrateFromMemoryCache(
         storage: NSTextStorage,
         columnWidth: CGFloat,
-        onMiss: (_ range: NSRange, _ recordName: String, _ width: CGFloat) -> Void
-    ) {
+        textLayoutManager: NSTextLayoutManager?,
+        didMutate: inout Bool
+    ) -> [String] {
         let len = storage.length
-        guard len > 0 else { return }
+        guard len > 0 else { return [] }
         var work: [(range: NSRange, recordName: String, width: CGFloat)] = []
         storage.enumerateAttribute(.inkSlateNotePhoto, in: NSRange(location: 0, length: len), options: []) { value, range, _ in
             guard let d = value as? [AnyHashable: Any],
@@ -750,75 +1047,97 @@ enum NotePhotoCloudHydrator {
             work.append((range, rk, w))
         }
 
+        var missingOrdered: [String] = []
+        var missingSeen = Set<String>()
         for item in work {
             if let cached = cachedImage(recordName: item.recordName) {
-                apply(image: cached, range: item.range, width: item.width, recordName: item.recordName, in: storage)
-                continue
+                if apply(
+                    displayImage: cached,
+                    range: item.range,
+                    width: item.width,
+                    in: storage,
+                    textLayoutManager: textLayoutManager
+                ) {
+                    didMutate = true
+                }
+            } else if missingSeen.insert(item.recordName).inserted {
+                missingOrdered.append(item.recordName)
             }
-            if let disk = NotePhotoDiskCache.load(recordName: item.recordName) {
-                storeInMemoryCache(disk, recordName: item.recordName)
-                apply(image: disk, range: item.range, width: item.width, recordName: item.recordName, in: storage)
-                continue
-            }
-            onMiss(item.range, item.recordName, item.width)
         }
+        return missingOrdered
     }
 
-    private static func rangeOfPhoto(recordName: String, in storage: NSTextStorage) -> NSRange? {
-        let len = storage.length
-        guard len > 0 else { return nil }
-        var found: NSRange?
-        storage.enumerateAttribute(.inkSlateNotePhoto, in: NSRange(location: 0, length: len), options: []) { value, range, stop in
-            guard let d = value as? [AnyHashable: Any],
-                  let rk = d[NotePhotoAttachment.dictRecordKey] as? String,
-                  rk == recordName else { return }
-            found = range
-            stop.pointee = true
+    @discardableResult
+    private static func applyAllOccurrences(
+        displayImage: PlatformImage,
+        recordName: String,
+        columnWidth: CGFloat,
+        in storage: NSTextStorage,
+        textLayoutManager: NSTextLayoutManager?
+    ) -> Bool {
+        let ranges = rangesOfPhoto(recordName: recordName, in: storage)
+        guard !ranges.isEmpty else { return false }
+        var updatedAny = false
+        for targetRange in ranges {
+            let d = storage.attribute(.inkSlateNotePhoto, at: targetRange.location, effectiveRange: nil) as? [AnyHashable: Any]
+            let stored = (d?[NotePhotoAttachment.dictWidthKey] as? NSNumber).map { CGFloat($0.doubleValue) }
+            let w = NotePhotoAttachment.preferredLayoutWidth(storedPoints: stored, columnWidth: columnWidth)
+            if apply(
+                displayImage: displayImage,
+                range: targetRange,
+                width: w,
+                in: storage,
+                textLayoutManager: textLayoutManager
+            ) {
+                updatedAny = true
+            }
         }
-        return found
+        return updatedAny
     }
 
-    private static func apply(image: PlatformImage, range: NSRange, width: CGFloat, recordName: String, in storage: NSTextStorage) {
-        let targetRange: NSRange
-        if range.location + range.length <= storage.length,
-           let d = storage.attribute(.inkSlateNotePhoto, at: range.location, effectiveRange: nil) as? [AnyHashable: Any],
-           (d[NotePhotoAttachment.dictRecordKey] as? String) == recordName {
-            targetRange = range
-        } else if let found = rangeOfPhoto(recordName: recordName, in: storage) {
-            targetRange = found
-        } else {
-            return
-        }
+    @discardableResult
+    private static func apply(
+        displayImage: PlatformImage,
+        range targetRange: NSRange,
+        width: CGFloat,
+        in storage: NSTextStorage,
+        textLayoutManager: NSTextLayoutManager?
+    ) -> Bool {
+        guard targetRange.location >= 0, NSMaxRange(targetRange) <= storage.length,
+              let att = storage.attribute(.attachment, at: targetRange.location, effectiveRange: nil) as? NSTextAttachment
+        else { return false }
 
-        guard let att = storage.attribute(.attachment, at: targetRange.location, effectiveRange: nil) as? NSTextAttachment else { return }
-        let sz = NotePhotoAttachment.displaySize(for: image, width: width)
-        #if canImport(UIKit)
+        let sz = NotePhotoAttachment.displaySize(for: displayImage, width: width)
         let imageSize = att.image?.size ?? .zero
-        #else
-        let imageSize = att.image?.size ?? .zero
-        #endif
         let tiny = imageSize.width <= 12 && imageSize.height <= 12
         if !tiny,
            abs(att.bounds.width - sz.width) < 1.5,
-           abs(att.bounds.height - sz.height) < 1.5,
-           imageSize.width > 12 {
-            return
+           abs(att.bounds.height - sz.height) < 1.5 {
+            return false
         }
+
         storage.beginEditing()
-        att.image = NotePhotoAttachment.displayImageForInlineEditor(image)
+        att.image = displayImage
         att.bounds = CGRect(origin: .zero, size: sz)
         storage.edited(.editedAttributes, range: targetRange, changeInLength: 0)
         storage.endEditing()
-        for lm in storage.layoutManagers {
-            lm.invalidateLayout(forCharacterRange: targetRange, actualCharacterRange: nil)
-            lm.invalidateDisplay(forCharacterRange: targetRange)
-        }
+
+        NotePhotoAttachment.invalidateLayout(
+            for: targetRange,
+            in: storage,
+            textLayoutManager: textLayoutManager
+        )
+        return true
     }
 }
 #endif
 
 
 enum NotePhotoRefCollector {
+    private static let recordNameRegex = try? NSRegularExpression(
+        pattern: "NotePhoto-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+    )
+
     static func recordNames(fromImageUrlsJSON json: String?) -> [String] {
         guard let json, !json.isEmpty, let data = json.data(using: .utf8),
               let arr = try? JSONDecoder().decode([String].self, from: data) else { return [] }
@@ -828,25 +1147,39 @@ enum NotePhotoRefCollector {
     static func allRecordNames(content: String?, imageUrlsJSON: String?) -> [String] {
         var names = Set(recordNames(fromImageUrlsJSON: imageUrlsJSON))
         if let content, !content.isEmpty {
-            if let (attr, _) = MarkdownSerialization.deserialize(content, maxWidth: 400) {
-                names.formUnion(recordNames(in: attr))
-            }
-            names.formUnion(regexRecordNames(in: content))
-            if let prefixRange = content.range(of: "⟪ATTR⟫"),
-               let suffixRange = content.range(of: "⟪/ATTR⟫", range: prefixRange.upperBound..<content.endIndex) {
-                let base64 = String(content[prefixRange.upperBound..<suffixRange.lowerBound])
-                if let archiveData = Data(base64Encoded: base64),
-                   let latin1 = String(data: archiveData, encoding: .isoLatin1) {
-                    names.formUnion(regexRecordNames(in: latin1))
-                }
-            }
+            names.formUnion(extractRecordNamesFromSerializedContent(content))
         }
         return Array(names).sorted()
     }
 
-    private static let recordNameRegex = try? NSRegularExpression(
-        pattern: "NotePhoto-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
-    )
+    /// Extracts all photo record names from serialized or plain note content with at most one base64 decode
+    /// and without redundant `NSKeyedUnarchiver` passes.
+    private static func extractRecordNamesFromSerializedContent(_ content: String) -> Set<String> {
+        var names = Set<String>()
+        if let base64 = MarkdownSerialization.archiveBase64(from: content) {
+            let plain = MarkdownSerialization.searchablePlainText(from: content)
+            names.formUnion(regexRecordNames(in: plain))
+            if let archiveData = Data(base64Encoded: base64) {
+                let latin1 = String(data: archiveData, encoding: .isoLatin1)
+                if let latin1 {
+                    names.formUnion(regexRecordNames(in: latin1))
+                }
+                // Only invoke NSKeyedUnarchiver if the archive references note photos that weren't
+                // already matched by the NotePhoto-UUID regex (e.g., non-standard legacy keys).
+                let mentionsPhotoAttr = latin1?.contains(NSAttributedString.Key.inkSlateNotePhoto.rawValue) ?? true
+                if mentionsPhotoAttr && names.isEmpty,
+                   let attr = try? NSKeyedUnarchiver.unarchivedObject(
+                       ofClasses: MarkdownSerialization.allowedUnarchiveClasses,
+                       from: archiveData
+                   ) as? NSAttributedString {
+                    names.formUnion(recordNames(in: attr))
+                }
+            }
+        } else {
+            names.formUnion(regexRecordNames(in: content))
+        }
+        return names
+    }
 
     private static func regexRecordNames(in string: String) -> Set<String> {
         guard let regex = recordNameRegex, !string.isEmpty else { return [] }
@@ -868,9 +1201,8 @@ enum NotePhotoRefCollector {
     }
 
     static func recordNames(fromSerialized content: String?) -> [String] {
-        guard let content, !content.isEmpty,
-              let (attr, _) = MarkdownSerialization.deserialize(content, maxWidth: 400) else { return [] }
-        return Array(recordNames(in: attr))
+        guard let content, !content.isEmpty else { return [] }
+        return Array(extractRecordNamesFromSerializedContent(content)).sorted()
     }
 
     static func jsonIndex(for attributed: NSAttributedString) -> String? {
@@ -885,9 +1217,6 @@ enum NotePhotoRefCollector {
 
     static func hasAnyPhotoReferences(inSerializedContent content: String?) -> Bool {
         guard let content, !content.isEmpty else { return false }
-        if let (attr, _) = MarkdownSerialization.deserialize(content, maxWidth: 400) {
-            return !recordNames(in: attr).isEmpty
-        }
-        return false
+        return !extractRecordNamesFromSerializedContent(content).isEmpty
     }
 }
