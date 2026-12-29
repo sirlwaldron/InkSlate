@@ -1,6 +1,23 @@
 import Foundation
 import CoreData
+import CryptoKit
+import os
 
+private let recipeExtensionsLog = Logger(subsystem: "com.lucas.InkSlateNew", category: "RecipeExtensions")
+
+private func deterministicUUID(namespace: String, key: String) -> UUID {
+    let digest = SHA256.hash(data: Data("\(namespace).\(key)".utf8))
+    var bytes = Array(digest.prefix(16))
+    bytes[6] = (bytes[6] & 0x0F) | 0x40
+    bytes[8] = (bytes[8] & 0x3F) | 0x80
+    let tuple: uuid_t = (
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11],
+        bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+    return UUID(uuid: tuple)
+}
 
 // MARK: - Recipe Extensions
 
@@ -24,13 +41,24 @@ extension Recipe {
         }
         
         if let instructions = instructions, !instructions.isEmpty {
+            let recipeKey = id?.uuidString ?? objectID.uriRepresentation().absoluteString
+            let stableStepID = deterministicUUID(namespace: "InkSlate.recipePlainStep", key: "\(recipeKey).0")
             return StoredRecipeDetails(
-                steps: [StoredRecipeStep(id: UUID(), instruction: instructions, timerMinutes: nil)],
+                steps: [StoredRecipeStep(id: stableStepID, instruction: instructions, timerMinutes: nil)],
                 notes: nil
             )
         }
         
         return StoredRecipeDetails(steps: [], notes: nil)
+    }
+    
+    /// Decodes steps and notes in a single JSONDecoder pass (avoids double-decoding during search).
+    var decodedDetails: (steps: [RecipeStep], notes: String) {
+        let details = recipeDetails
+        let steps = details.steps.map {
+            RecipeStep(id: $0.id, instruction: $0.instruction, timerMinutes: $0.timerMinutes)
+        }
+        return (steps, details.notes ?? "")
     }
     
     var recipeSteps: [RecipeStep] {
@@ -58,16 +86,21 @@ extension Recipe {
             StoredRecipeStep(id: step.id, instruction: step.instruction, timerMinutes: step.timerMinutes)
         }
         
+        let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         let storedDetails = StoredRecipeDetails(
             steps: storedSteps,
-            notes: notes.isEmpty ? nil : notes
+            notes: trimmedNotes.isEmpty ? nil : trimmedNotes
         )
         
-        if let data = try? JSONEncoder().encode(storedDetails),
-           let json = String(data: data, encoding: .utf8) {
+        do {
+            let data = try JSONEncoder().encode(storedDetails)
+            guard let json = String(data: data, encoding: .utf8) else {
+                recipeExtensionsLog.error("Failed to convert encoded recipe details to UTF-8; preserving existing instructions.")
+                return
+            }
             instructions = json
-        } else {
-            instructions = notes
+        } catch {
+            recipeExtensionsLog.error("Failed to encode recipe details: \(error.localizedDescription, privacy: .public); preserving existing instructions.")
         }
     }
     
@@ -84,28 +117,36 @@ extension Recipe {
 
 extension RecipeIngredient {
     var rawAmountString: String {
-        (notes?.isEmpty == false) ? notes! : formattedAmount
+        if let notes {
+            let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return formattedAmount
     }
     
     var formattedAmount: String {
-        guard amount.isFinite, amount != 0, abs(amount) < 1_000_000_000 else {
+        guard amount.isFinite, amount > 0, abs(amount) < 1_000_000_000 else {
             return ""
         }
-        if amount.truncatingRemainder(dividingBy: 1) == 0 {
-            return String(Int(amount))
-        }
-        return String(format: "%.2f", amount)
+        return RecipeService.formatCulinaryAmount(amount)
     }
 }
 
 // MARK: - Shopping Item Extensions
 
 extension ShoppingItemEntity {
-    var itemID: UUID { id ?? UUID() }
+    var itemID: UUID {
+        id ?? deterministicUUID(namespace: "InkSlate.shoppingItem", key: objectID.uriRepresentation().absoluteString)
+    }
     var wrappedName: String { name ?? "" }
     var wrappedAmount: String { amount ?? "" }
     var wrappedUnit: String { unit ?? "" }
-    var wrappedCategory: String { category ?? "Other" }
+    var wrappedCategory: String {
+        let trimmed = (category ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? ShoppingCategory.general.rawValue : trimmed
+    }
     var recipeSource: String? {
         guard let fromRecipe, !fromRecipe.isEmpty else { return nil }
         return fromRecipe
@@ -116,7 +157,9 @@ extension ShoppingItemEntity {
 // MARK: - Pantry Item Extensions
 
 extension PantryItemEntity {
-    var itemID: UUID { id ?? UUID() }
+    var itemID: UUID {
+        id ?? deterministicUUID(namespace: "InkSlate.pantryItem", key: objectID.uriRepresentation().absoluteString)
+    }
     var wrappedName: String { name ?? "" }
     var wrappedQuantity: String { quantity ?? "" }
     var wrappedUnit: String { unit ?? "" }

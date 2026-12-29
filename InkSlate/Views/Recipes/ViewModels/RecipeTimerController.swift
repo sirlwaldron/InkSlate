@@ -1,10 +1,10 @@
 import Combine
 import CoreData
 import CryptoKit
-#if canImport(UIKit)
+#if os(iOS)
+import AudioToolbox
 import UIKit
-#endif
-#if canImport(AppKit)
+#elseif os(macOS)
 import AppKit
 #endif
 
@@ -32,17 +32,43 @@ enum RecipeTimerStepID {
     }
 }
 
-// MARK: - Persistent recipe timers (survives leaving recipe detail / cook mode sheet)
+// MARK: - Completed Timer Alert
+
+struct CompletedTimerAlert: Identifiable, Equatable {
+    let id: UUID
+    let stepID: UUID
+    let title: String
+    let completedAt: Date
+
+    init(id: UUID = UUID(), stepID: UUID, title: String, completedAt: Date = Date()) {
+        self.id = id
+        self.stepID = stepID
+        self.title = title
+        self.completedAt = completedAt
+    }
+}
+
+// MARK: - Persistent recipe timers (survives switching modules & leaving recipe detail / cook mode)
 
 @MainActor
 final class RecipeTimerController: ObservableObject {
-    @Published var activeTimers: [UUID: TimerState] = [:]
+    static let shared = RecipeTimerController()
 
-    struct TimerState {
+    @Published var activeTimers: [UUID: TimerState] = [:]
+    @Published var completedTimerAlerts: [CompletedTimerAlert] = []
+
+    struct TimerState: Equatable {
         var totalSeconds: Int
         var remainingSeconds: Int
         var isRunning: Bool
         var endDate: Date?
+    }
+
+    struct ActiveTimerSummary: Identifiable, Equatable {
+        let id: UUID
+        let title: String
+        let remainingSeconds: Int
+        let isRunning: Bool
     }
 
     private var timerCancellables: [UUID: AnyCancellable] = [:]
@@ -72,16 +98,31 @@ final class RecipeTimerController: ObservableObject {
         }
         lifecycleObservers.append(activeObserver)
 
-        #if canImport(UIKit)
-        let foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
+        let timeChangeObserver = NotificationCenter.default.addObserver(
+            forName: PlatformLifecycle.significantTimeChange,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.reconcileRunningTimers() }
         }
-        lifecycleObservers.append(foregroundObserver)
-        #endif
+        lifecycleObservers.append(timeChangeObserver)
+    }
+
+    var activeTimerSummaries: [ActiveTimerSummary] {
+        activeTimers.map { stepID, state in
+            ActiveTimerSummary(
+                id: stepID,
+                title: notificationTitles[stepID] ?? "Cook timer",
+                remainingSeconds: state.remainingSeconds,
+                isRunning: state.isRunning
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.remainingSeconds != rhs.remainingSeconds {
+                return lhs.remainingSeconds < rhs.remainingSeconds
+            }
+            return lhs.title < rhs.title
+        }
     }
 
     func startTimer(for step: RecipeStep, minutes: Int, notificationContextLabel: String? = nil) {
@@ -91,8 +132,10 @@ final class RecipeTimerController: ObservableObject {
 
         stopTimer(for: stepID)
         cancelNotificationTask(for: stepID)
+        completedTimerAlerts.removeAll { $0.stepID == stepID }
 
-        notificationTitles[stepID] = notificationContextLabel ?? step.instruction
+        let label = notificationContextLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        notificationTitles[stepID] = (label?.isEmpty == false) ? label : step.instruction
 
         let endDate = Date().addingTimeInterval(TimeInterval(totalSeconds))
         activeTimers[stepID] = TimerState(
@@ -108,13 +151,16 @@ final class RecipeTimerController: ObservableObject {
     }
 
     func toggleTimer(for step: RecipeStep) {
-        let stepID = step.id
+        toggleTimer(for: step.id)
+    }
+
+    func toggleTimer(for stepID: UUID) {
         guard var state = activeTimers[stepID] else { return }
 
         if state.isRunning {
             let remaining = computeRemainingSeconds(for: state)
             if remaining <= 0 {
-                finishTimer(for: stepID, playHaptic: true)
+                finishTimer(for: stepID, playAlert: true)
                 return
             }
             state.remainingSeconds = remaining
@@ -124,7 +170,7 @@ final class RecipeTimerController: ObservableObject {
             activeTimers[stepID] = state
         } else {
             guard state.remainingSeconds > 0 else {
-                finishTimer(for: stepID, playHaptic: false)
+                finishTimer(for: stepID, playAlert: false)
                 return
             }
             state.isRunning = true
@@ -137,8 +183,42 @@ final class RecipeTimerController: ObservableObject {
         persistActiveTimers()
     }
 
+    func extendTimer(for step: RecipeStep, bySeconds seconds: Int = 60) {
+        extendTimer(for: step.id, bySeconds: seconds)
+    }
+
+    func extendTimer(for stepID: UUID, bySeconds seconds: Int = 60) {
+        guard seconds > 0, var state = activeTimers[stepID] else { return }
+
+        let currentRemaining = computeRemainingSeconds(for: state)
+        let updatedRemaining = currentRemaining + seconds
+        state.totalSeconds = max(state.totalSeconds + seconds, updatedRemaining)
+        state.remainingSeconds = updatedRemaining
+        if state.isRunning {
+            state.endDate = Date().addingTimeInterval(TimeInterval(updatedRemaining))
+        }
+
+        activeTimers[stepID] = state
+        if state.isRunning {
+            scheduleCookNotificationIfRunning(for: stepID)
+        }
+        persistActiveTimers()
+    }
+
     func resetTimer(for step: RecipeStep) {
         cancelTimers(for: [step.id])
+    }
+
+    func resetTimer(for stepID: UUID) {
+        cancelTimers(for: [stepID])
+    }
+
+    func dismissCompletedAlert(id: UUID) {
+        completedTimerAlerts.removeAll { $0.id == id }
+    }
+
+    func dismissAllCompletedAlerts() {
+        completedTimerAlerts.removeAll()
     }
 
     func cancelTimers(for recipe: Recipe) {
@@ -148,6 +228,8 @@ final class RecipeTimerController: ObservableObject {
     }
 
     func cancelTimers(for stepIDs: [UUID]) {
+        guard !stepIDs.isEmpty else { return }
+        let idSet = Set(stepIDs)
         for stepID in stepIDs {
             stopTimer(for: stepID)
             cancelNotificationTask(for: stepID)
@@ -155,6 +237,7 @@ final class RecipeTimerController: ObservableObject {
             notificationTitles.removeValue(forKey: stepID)
             InkSlateNotificationService.shared.cancelCookTimerNotification(stepID: stepID)
         }
+        completedTimerAlerts.removeAll { idSet.contains($0.stepID) }
         persistActiveTimers()
     }
 
@@ -197,7 +280,7 @@ final class RecipeTimerController: ObservableObject {
         }
 
         if remaining <= 0 {
-            finishTimer(for: stepID, playHaptic: true)
+            finishTimer(for: stepID, playAlert: true)
             return
         }
 
@@ -207,7 +290,8 @@ final class RecipeTimerController: ObservableObject {
         }
     }
 
-    private func finishTimer(for stepID: UUID, playHaptic: Bool) {
+    private func finishTimer(for stepID: UUID, playAlert: Bool, recordAlert: Bool = true) {
+        let label = notificationTitles[stepID] ?? "Cook timer"
         stopTimer(for: stepID)
         cancelNotificationTask(for: stepID)
         activeTimers.removeValue(forKey: stepID)
@@ -215,27 +299,42 @@ final class RecipeTimerController: ObservableObject {
         InkSlateNotificationService.shared.cancelCookTimerNotification(stepID: stepID)
         persistActiveTimers()
 
-        if playHaptic {
-            #if canImport(UIKit)
-            let generator = UINotificationFeedbackGenerator()
-            generator.notificationOccurred(.success)
-            #elseif canImport(AppKit)
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-            #endif
+        if recordAlert && !completedTimerAlerts.contains(where: { $0.stepID == stepID }) {
+            completedTimerAlerts.append(
+                CompletedTimerAlert(stepID: stepID, title: label, completedAt: Date())
+            )
         }
+
+        if playAlert {
+            playForegroundCompletionSoundAndHaptic()
+        }
+    }
+
+    private func playForegroundCompletionSoundAndHaptic() {
+        #if os(iOS)
+        AudioServicesPlaySystemSound(1005)
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.success)
+        #elseif os(macOS)
+        NSSound.beep()
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        #endif
     }
 
     func reconcileRunningTimers() {
         var didChange = false
+        var playedSound = false
         for stepID in Array(activeTimers.keys) {
             guard var state = activeTimers[stepID], state.isRunning else { continue }
             let remaining = computeRemainingSeconds(for: state)
             if remaining <= 0 {
-                stopTimer(for: stepID)
-                cancelNotificationTask(for: stepID)
-                activeTimers.removeValue(forKey: stepID)
-                notificationTitles.removeValue(forKey: stepID)
-                InkSlateNotificationService.shared.cancelCookTimerNotification(stepID: stepID)
+                let expiredRecently: Bool = {
+                    guard let endDate = state.endDate else { return true }
+                    return abs(endDate.timeIntervalSinceNow) < 10
+                }()
+                let shouldPlay = expiredRecently && !playedSound
+                if shouldPlay { playedSound = true }
+                finishTimer(for: stepID, playAlert: shouldPlay, recordAlert: true)
                 didChange = true
             } else if state.remainingSeconds != remaining {
                 state.remainingSeconds = remaining
@@ -254,23 +353,42 @@ final class RecipeTimerController: ObservableObject {
             InkSlateNotificationService.shared.cancelCookTimerNotification(stepID: stepID)
             return
         }
-        let remaining = computeRemainingSeconds(for: state)
-        guard remaining > 0 else {
+        guard computeRemainingSeconds(for: state) > 0 else {
             InkSlateNotificationService.shared.cancelCookTimerNotification(stepID: stepID)
             return
         }
 
         let task = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
+
+            // Resolve notification authorization FIRST so time spent in the system
+            // permission prompt is accounted for when computing the final fire interval.
+            if InkSlateNotificationService.shared.cookTimerNotificationsEnabled {
+                let status = await InkSlateNotificationService.shared.authorizationStatus()
+                if status == .notDetermined && !Task.isCancelled {
+                    _ = await InkSlateNotificationService.shared.requestAuthorization()
+                }
+            }
+
+            guard !Task.isCancelled else { return }
             guard let latest = self.activeTimers[stepID], latest.isRunning else {
                 InkSlateNotificationService.shared.cancelCookTimerNotification(stepID: stepID)
                 return
             }
-            let latestRemaining = self.computeRemainingSeconds(for: latest)
+
+            // Recompute remainingSeconds from endDate.timeIntervalSinceNow AFTER authorization.
+            let latestRemaining: Int
+            if let endDate = latest.endDate {
+                latestRemaining = max(0, Int(ceil(endDate.timeIntervalSinceNow)))
+            } else {
+                latestRemaining = max(0, latest.remainingSeconds)
+            }
+
             guard latestRemaining > 0, !Task.isCancelled else {
                 InkSlateNotificationService.shared.cancelCookTimerNotification(stepID: stepID)
                 return
             }
+
             let line = self.notificationTitles[stepID] ?? "Timer"
             await InkSlateNotificationService.shared.scheduleCookTimerNotificationIfNeeded(
                 stepID: stepID,
@@ -287,8 +405,12 @@ final class RecipeTimerController: ObservableObject {
 
     func timeString(from seconds: Int) -> String {
         let clamped = max(0, seconds)
-        let minutes = clamped / 60
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
         let remainingSeconds = clamped % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, remainingSeconds)
+        }
         return String(format: "%02d:%02d", minutes, remainingSeconds)
     }
 
@@ -369,12 +491,11 @@ final class RecipeTimerController: ObservableObject {
             }
         }
 
-        // Keep UserDefaults in sync with the restored active set so a subsequent deallocation
-        // never loses paused or restored timers.
         persistActiveTimers()
     }
 
     func activeTimerRows(for recipe: Recipe) -> [RecipeCardTimerRow] {
+        guard !activeTimers.isEmpty else { return [] }
         var rows: [RecipeCardTimerRow] = []
         let cookId = RecipeTimerStepID.cookTime(for: recipe)
         if let state = activeTimers[cookId] {

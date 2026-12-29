@@ -6,11 +6,12 @@ enum TMDBConfig {
     static var apiKey: String? {
         if let raw = ProcessInfo.processInfo.environment["TMDB_API_KEY"] {
             let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !v.isEmpty { return v }
+            if !v.isEmpty, !v.hasPrefix("$(") { return v }
         }
         if let plist = (Bundle.main.object(forInfoDictionaryKey: "TMDB_API_KEY") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !plist.isEmpty
+           !plist.isEmpty,
+           !plist.hasPrefix("$(")
         { return plist }
         return defaultReadOnlyV3Key
     }

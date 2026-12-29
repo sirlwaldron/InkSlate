@@ -1,5 +1,6 @@
 import Foundation
 import CoreLocation
+import MapKit
 import SwiftUI
 
 struct SavedLocation: Codable, Identifiable, Hashable {
@@ -8,7 +9,7 @@ struct SavedLocation: Codable, Identifiable, Hashable {
     var address: String?
     var latitude: Double
     var longitude: Double
-    
+
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
     }
@@ -16,17 +17,25 @@ struct SavedLocation: Codable, Identifiable, Hashable {
 
 class SavedLocationManager: ObservableObject {
     static let shared = SavedLocationManager()
-    
+
     @Published var locations: [SavedLocation] = []
     @Published var activeLocationId: UUID?
-    
+
     private let userDefaults = UserDefaults.standard
     private let cloudStore = NSUbiquitousKeyValueStore.default
     private let defaultsKey = "InkSlate_SavedLocations"
     private let activeKey = "InkSlate_ActiveLocation"
     private let modifiedKey = "InkSlate_SavedLocations_Modified"
     private var cloudStoreObserver: NSObjectProtocol?
-    
+
+    private let distanceFormatterLock = NSLock()
+    private let distanceFormatter: MKDistanceFormatter = {
+        let formatter = MKDistanceFormatter()
+        formatter.units = .default
+        formatter.unitStyle = .abbreviated
+        return formatter
+    }()
+
     init() {
         load()
         cloudStoreObserver = NotificationCenter.default.addObserver(
@@ -37,20 +46,20 @@ class SavedLocationManager: ObservableObject {
             self?.load()
         }
     }
-    
+
     deinit {
         if let observer = cloudStoreObserver {
             NotificationCenter.default.removeObserver(observer)
         }
     }
-    
+
     var activeLocation: SavedLocation? {
         if let id = activeLocationId, let loc = locations.first(where: { $0.id == id }) {
             return loc
         }
         return locations.first
     }
-    
+
     func addLocation(name: String, address: String?, coordinate: CLLocationCoordinate2D) {
         let loc = SavedLocation(name: name, address: address, latitude: coordinate.latitude, longitude: coordinate.longitude)
         locations.append(loc)
@@ -59,7 +68,7 @@ class SavedLocationManager: ObservableObject {
         }
         save()
     }
-    
+
     func updateLocation(id: UUID, name: String, address: String?, coordinate: CLLocationCoordinate2D) {
         if let index = locations.firstIndex(where: { $0.id == id }) {
             locations[index].name = name
@@ -69,7 +78,7 @@ class SavedLocationManager: ObservableObject {
             save()
         }
     }
-    
+
     func removeLocation(id: UUID) {
         locations.removeAll { $0.id == id }
         if activeLocationId == id {
@@ -77,24 +86,25 @@ class SavedLocationManager: ObservableObject {
         }
         save()
     }
-    
+
     func setActiveLocation(id: UUID) {
         activeLocationId = id
         save()
     }
 
+    /// Writes an explicit empty snapshot with a fresh modification timestamp instead of deleting keys,
+    /// so peer devices observe a newer empty state rather than resurrecting stale saved locations.
     func resetToDefaults() {
         locations = []
         activeLocationId = nil
-        userDefaults.removeObject(forKey: defaultsKey)
-        userDefaults.removeObject(forKey: activeKey)
-        userDefaults.removeObject(forKey: modifiedKey)
-        cloudStore.removeObject(forKey: defaultsKey)
-        cloudStore.removeObject(forKey: activeKey)
-        cloudStore.removeObject(forKey: modifiedKey)
-        cloudStore.synchronize()
+        let emptySnapshot = Snapshot(
+            locations: [],
+            activeID: nil,
+            modified: Date().timeIntervalSince1970
+        )
+        persist(emptySnapshot, toCloud: true, toLocal: true)
     }
-    
+
     private struct Snapshot {
         var locations: [SavedLocation]
         var activeID: UUID?
@@ -179,21 +189,27 @@ class SavedLocationManager: ObservableObject {
         )
         persist(snapshot, toCloud: true, toLocal: true)
     }
-    
+
     func distanceTo(latitude: Double, longitude: Double) -> Double? {
         guard let active = activeLocation else { return nil }
+        guard !(latitude == 0 && longitude == 0),
+              !(active.latitude == 0 && active.longitude == 0) else { return nil }
+        let targetCoordinate = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        guard CLLocationCoordinate2DIsValid(targetCoordinate),
+              CLLocationCoordinate2DIsValid(active.coordinate) else { return nil }
         let from = CLLocation(latitude: active.latitude, longitude: active.longitude)
         let to = CLLocation(latitude: latitude, longitude: longitude)
         return from.distance(from: to) // in meters
     }
-    
+
     func formattedDistance(to latitude: Double, longitude: Double) -> String? {
-        guard let meters = distanceTo(latitude: latitude, longitude: longitude) else { return nil }
-        let miles = meters / 1609.34
-        if miles < 0.1 {
-            let feet = meters * 3.28084
-            return String(format: "%.0f ft away", feet)
-        }
-        return String(format: "%.1f mi away", miles)
+        guard let meters = distanceTo(latitude: latitude, longitude: longitude),
+              meters.isFinite,
+              meters >= 0 else { return nil }
+        distanceFormatterLock.lock()
+        distanceFormatter.locale = Locale.current
+        let formatted = distanceFormatter.string(fromDistance: meters)
+        distanceFormatterLock.unlock()
+        return "\(formatted) away"
     }
 }

@@ -26,7 +26,7 @@ struct RecipeValidation {
     static func validateImageData(_ data: Data?) -> Bool {
         guard let data = data else { return true }
         guard data.count > 0 else { return false }
-        guard data.count < Int(RecipeConstants.maxImageSize) else { return false }
+        guard data.count <= Int(RecipeConstants.maxImageSize) else { return false }
         return platformImage(from: data) != nil
     }
 }

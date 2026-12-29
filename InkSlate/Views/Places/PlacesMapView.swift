@@ -4,6 +4,11 @@ import CoreData
 import CoreLocation
 import Combine
 import os
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 fileprivate let placesMapLog = Logger(subsystem: "com.lucas.InkSlateNew", category: "PlacesMap")
 
@@ -17,6 +22,28 @@ extension Place {
 
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+}
+
+// MARK: - Map Annotation Clustering Models
+
+private struct PlaceMapCluster: Identifiable {
+    let id: String
+    let coordinate: CLLocationCoordinate2D
+    let places: [Place]
+}
+
+private enum MapDisplayItem: Identifiable {
+    case single(Place)
+    case cluster(PlaceMapCluster)
+
+    var id: String {
+        switch self {
+        case .single(let place):
+            return "place-\(place.objectID.uriRepresentation().absoluteString)"
+        case .cluster(let cluster):
+            return "cluster-\(cluster.id)"
+        }
     }
 }
 
@@ -42,12 +69,15 @@ struct PlacesMapView: View {
     #endif
     @State private var resolvedItem: MKMapItem?
     @State private var isResolvingFeature = false
+    @State private var dismissedLocationBanner = false
     @StateObject private var locationManager = LocationManager.shared
-    
+
     @AppStorage("hasSeenLocationOnboarding") private var hasSeenLocationOnboarding = false
     @State private var showLocationOnboarding = false
 
     @State private var visibleRegion: MKCoordinateRegion?
+
+    private static let clusterThreshold = 80
 
     init() {
         let request = NSFetchRequest<Place>(entityName: "Place")
@@ -57,23 +87,118 @@ struct PlacesMapView: View {
     }
 
     private var mappablePlaces: [Place] {
-        allPlaces.filter { $0.hasCoordinate }
+        allPlaces.filter { !$0.isDeleted && $0.managedObjectContext != nil && $0.hasCoordinate }
+    }
+
+    private var displayedAnnotations: [MapDisplayItem] {
+        let all = mappablePlaces
+        guard all.count > Self.clusterThreshold else {
+            return all.map { .single($0) }
+        }
+
+        let activeRegion = visibleRegion ?? fallbackRegion()
+
+        // Viewport filter with generous padding so pins don't pop in abruptly while panning.
+        let filtered: [Place]
+        if activeRegion.span.longitudeDelta < 180 {
+            let latHalf = activeRegion.span.latitudeDelta * 0.75
+            let lonHalf = activeRegion.span.longitudeDelta * 0.75
+            let minLat = activeRegion.center.latitude - latHalf
+            let maxLat = activeRegion.center.latitude + latHalf
+            let minLon = activeRegion.center.longitude - lonHalf
+            let maxLon = activeRegion.center.longitude + lonHalf
+            let selectedID = selectedPlace?.objectID
+
+            filtered = all.filter { place in
+                if place.objectID == selectedID { return true }
+                return place.latitude >= minLat && place.latitude <= maxLat
+                    && place.longitude >= minLon && place.longitude <= maxLon
+            }
+        } else {
+            filtered = all
+        }
+
+        guard filtered.count > Self.clusterThreshold else {
+            return filtered.map { .single($0) }
+        }
+
+        // Grid-cluster into an 8×8 grid over the active viewport so MapKit stays responsive.
+        let gridDivisions = 8.0
+        let cellLat = max(activeRegion.span.latitudeDelta / gridDivisions, 0.0005)
+        let cellLon = max(activeRegion.span.longitudeDelta / gridDivisions, 0.0005)
+
+        var buckets: [String: [Place]] = [:]
+        var items: [MapDisplayItem] = []
+        let selectedID = selectedPlace?.objectID
+
+        for place in filtered {
+            if place.objectID == selectedID {
+                items.append(.single(place))
+                continue
+            }
+            let latIndex = Int(floor((place.latitude + 90.0) / cellLat))
+            let lonIndex = Int(floor((place.longitude + 180.0) / cellLon))
+            let key = "\(latIndex)_\(lonIndex)"
+            buckets[key, default: []].append(place)
+        }
+
+        for (key, group) in buckets {
+            if group.count == 1, let single = group.first {
+                items.append(.single(single))
+            } else if !group.isEmpty {
+                let avgLat = group.reduce(0.0) { $0 + $1.latitude } / Double(group.count)
+                let avgLon = group.reduce(0.0) { $0 + $1.longitude } / Double(group.count)
+                let cluster = PlaceMapCluster(
+                    id: "\(key)-\(group.count)",
+                    coordinate: CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon),
+                    places: group
+                )
+                items.append(.cluster(cluster))
+            }
+        }
+
+        return items
+    }
+
+    private func categories(for type: PlaceType) -> [PlaceCategory] {
+        allCategories.filter { category in
+            if let categoryType = category.type, !categoryType.isEmpty {
+                return categoryType == type.rawValue
+            }
+            return inferredPlaceType(for: category) == type
+        }
     }
 
     @MapContentBuilder
     private var mapContent: some MapContent {
         UserAnnotation()
-        ForEach(mappablePlaces) { place in
-            Annotation(place.name ?? "Untitled Place", coordinate: place.coordinate) {
-                PlaceMapPin(place: place, isSelected: selectedPlace?.objectID == place.objectID)
-                    .onTapGesture {
-                        lightHaptic()
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                            selectedPlace = place
+        ForEach(displayedAnnotations) { item in
+            switch item {
+            case .single(let place):
+                Annotation(place.name ?? "Untitled Place", coordinate: place.coordinate) {
+                    PlaceMapPin(place: place, isSelected: selectedPlace?.objectID == place.objectID)
+                        .onTapGesture {
+                            lightHaptic()
+                            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                                #if os(iOS)
+                                selectedFeature = nil
+                                #endif
+                                resolvedItem = nil
+                                selectedPlace = place
+                            }
                         }
-                    }
+                }
+                .annotationTitles(.automatic)
+            case .cluster(let cluster):
+                Annotation("\(cluster.places.count) places", coordinate: cluster.coordinate) {
+                    PlaceMapClusterPin(count: cluster.places.count)
+                        .onTapGesture {
+                            lightHaptic()
+                            zoomIntoCluster(cluster)
+                        }
+                }
+                .annotationTitles(.hidden)
             }
-            .annotationTitles(.automatic)
         }
     }
 
@@ -110,6 +235,7 @@ struct PlacesMapView: View {
                     resolveTask = nil
                     if let feature = selectedFeature {
                         isResolvingFeature = true
+                        resolvedItem = nil
                         selectedPlace = nil
                         resolveTask = Task {
                             let req = MKMapItemRequest(feature: feature)
@@ -126,30 +252,31 @@ struct PlacesMapView: View {
                         isResolvingFeature = false
                     }
                 }
+                #endif
+                .onAppear {
+                    if visibleRegion == nil {
+                        visibleRegion = fallbackRegion()
+                    }
+                    if !hasSeenLocationOnboarding {
+                        showLocationOnboarding = true
+                    } else {
+                        locationManager.requestAuthorizationIfNeededOrRefresh()
+                    }
+                }
                 .onDisappear {
+                    #if os(iOS)
                     resolveTask?.cancel()
                     resolveTask = nil
+                    #endif
+                    locationManager.stopUpdatingLocation()
                 }
-                #endif
-            .onAppear {
-                if !hasSeenLocationOnboarding {
-                    showLocationOnboarding = true
-                } else {
-                    locationManager.requestAuthorization()
+                .inkSlateSheet(isPresented: $showLocationOnboarding) {
+                    LocationOnboardingView {
+                        hasSeenLocationOnboarding = true
+                        showLocationOnboarding = false
+                        locationManager.requestAuthorizationIfNeededOrRefresh()
+                    }
                 }
-            }
-            .inkSlateSheet(isPresented: $showLocationOnboarding) {
-                LocationOnboardingView {
-                    hasSeenLocationOnboarding = true
-                    showLocationOnboarding = false
-                    locationManager.requestAuthorization()
-                }
-            }
-            .onTapGesture {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                    selectedPlace = nil
-                }
-            }
 
             if let place = selectedPlace, !place.isDeleted, place.managedObjectContext != nil, place.hasCoordinate {
                 PlaceMapCallout(place: place) {
@@ -164,8 +291,29 @@ struct PlacesMapView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if mappablePlaces.isEmpty && resolvedItem == nil && selectedPlace == nil {
+            if mappablePlaces.isEmpty && resolvedItem == nil && selectedPlace == nil && !isResolvingFeature {
                 emptyOverlay
+            }
+
+            if isResolvingFeature && resolvedItem == nil {
+                HStack(spacing: DesignSystem.Spacing.sm) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Loading place details…")
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundColor(DesignSystem.Colors.textSecondary)
+                }
+                .padding(.horizontal, DesignSystem.Spacing.lg)
+                .padding(.vertical, DesignSystem.Spacing.md)
+                .background(DesignSystem.Colors.surface)
+                .cornerRadius(DesignSystem.CornerRadius.lg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg)
+                        .stroke(DesignSystem.Colors.border, lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+                .padding(.bottom, DesignSystem.Spacing.lg)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             if let item = resolvedItem {
@@ -176,6 +324,11 @@ struct PlacesMapView: View {
                                 .font(.headline)
                             if let category = item.pointOfInterestCategory?.rawValue {
                                 Text(category.replacingOccurrences(of: "MKPOICategory", with: ""))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let phone = item.phoneNumber, !phone.isEmpty {
+                                Text(phone)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -191,17 +344,32 @@ struct PlacesMapView: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(.secondary)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss place card")
                     }
                     Menu {
-                        ForEach(allCategories) { category in
-                            Button(category.name ?? "Unnamed") {
-                                saveAndEditPlace(item: item, category: category)
+                        ForEach(PlaceType.allCases) { placeType in
+                            let group = categories(for: placeType)
+                            if !group.isEmpty {
+                                Section(placeType.rawValue) {
+                                    ForEach(group) { category in
+                                        Button {
+                                            saveAndEditPlace(item: item, category: category)
+                                        } label: {
+                                            Label(category.name ?? "Unnamed", systemImage: category.icon ?? placeType.icon)
+                                        }
+                                    }
+                                }
                             }
                         }
                         Divider()
-                        Button("No Category") {
+                        Button {
                             saveAndEditPlace(item: item, category: nil)
+                        } label: {
+                            Label("No Category", systemImage: "tray")
                         }
                     } label: {
                         Text("Add to Places")
@@ -211,6 +379,7 @@ struct PlacesMapView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(DesignSystem.Colors.accent)
+                    .accessibilityLabel("Add \(item.name ?? "place") to Places")
                 }
                 .padding()
                 .background(DesignSystem.Colors.surface)
@@ -223,6 +392,13 @@ struct PlacesMapView: View {
         .navigationTitle("Map")
         .inlineNavigationTitle()
         .navigationBarBackButtonHidden(true)
+        .overlay(alignment: .top) {
+            if locationManager.isDeniedOrRestricted && !dismissedLocationBanner {
+                locationPermissionBanner
+                    .padding(.horizontal, 68)
+                    .padding(.top, DesignSystem.Spacing.md)
+            }
+        }
         .overlay(alignment: .topLeading) {
             Button {
                 dismiss()
@@ -235,6 +411,8 @@ struct PlacesMapView: View {
                     .clipShape(Circle())
                     .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close map")
             .padding(.leading, DesignSystem.Spacing.md)
             .padding(.top, DesignSystem.Spacing.md)
         }
@@ -249,6 +427,9 @@ struct PlacesMapView: View {
                         .clipShape(Circle())
                         .shadow(color: .black.opacity(0.1), radius: 2, y: 1)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Zoom in")
+
                 Button { zoom(by: 2.0) } label: {
                     Image(systemName: "minus")
                         .font(.system(size: 14, weight: .semibold))
@@ -258,6 +439,8 @@ struct PlacesMapView: View {
                         .clipShape(Circle())
                         .shadow(color: .black.opacity(0.1), radius: 2, y: 1)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Zoom out")
             }
             .padding(.trailing, DesignSystem.Spacing.md)
         }
@@ -280,9 +463,118 @@ struct PlacesMapView: View {
             PlaceEditorView(category: prefill.category, place: nil, type: prefill.type, prefill: prefill)
         }
     }
-    
+
+    private var locationPermissionBanner: some View {
+        HStack(spacing: DesignSystem.Spacing.sm) {
+            Image(systemName: "location.slash.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(DesignSystem.Colors.warning)
+
+            Text("Location access is off.")
+                .font(DesignSystem.Typography.caption)
+                .foregroundColor(DesignSystem.Colors.textPrimary)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button("Settings") {
+                openLocationSettings()
+            }
+            .font(DesignSystem.Typography.caption)
+            .fontWeight(.semibold)
+            .foregroundColor(DesignSystem.Colors.accent)
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open Location Settings")
+
+            Button {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    dismissedLocationBanner = true
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(DesignSystem.Colors.textTertiary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss location notice")
+        }
+        .padding(.horizontal, DesignSystem.Spacing.md)
+        .padding(.vertical, DesignSystem.Spacing.sm)
+        .background(DesignSystem.Colors.surface.opacity(0.96))
+        .cornerRadius(DesignSystem.CornerRadius.md)
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md)
+                .stroke(DesignSystem.Colors.border, lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+    }
+
+    private func openLocationSettings() {
+        #if os(iOS)
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+        }
+        #elseif os(macOS)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
+            NSWorkspace.shared.open(url)
+        }
+        #endif
+    }
+
+    private func fallbackRegion() -> MKCoordinateRegion {
+        let places = mappablePlaces
+        if let first = places.first {
+            if places.count == 1 {
+                return MKCoordinateRegion(
+                    center: first.coordinate,
+                    span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)
+                )
+            }
+            var minLat = first.latitude
+            var maxLat = first.latitude
+            var minLon = first.longitude
+            var maxLon = first.longitude
+            for place in places.dropFirst() {
+                minLat = min(minLat, place.latitude)
+                maxLat = max(maxLat, place.latitude)
+                minLon = min(minLon, place.longitude)
+                maxLon = max(maxLon, place.longitude)
+            }
+            let center = CLLocationCoordinate2D(
+                latitude: (minLat + maxLat) / 2.0,
+                longitude: (minLon + maxLon) / 2.0
+            )
+            let latDelta = min(max((maxLat - minLat) * 1.4, 0.02), 140.0)
+            let lonDelta = min(max((maxLon - minLon) * 1.4, 0.02), 260.0)
+            return MKCoordinateRegion(
+                center: center,
+                span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)
+            )
+        }
+
+        if let userLocation = locationManager.userLocation, CLLocationCoordinate2DIsValid(userLocation) {
+            return MKCoordinateRegion(
+                center: userLocation,
+                span: MKCoordinateSpan(latitudeDelta: 0.08, longitudeDelta: 0.08)
+            )
+        }
+
+        if let home = SavedLocationManager.shared.activeLocation, CLLocationCoordinate2DIsValid(home.coordinate) {
+            return MKCoordinateRegion(
+                center: home.coordinate,
+                span: MKCoordinateSpan(latitudeDelta: 0.1, longitudeDelta: 0.1)
+            )
+        }
+
+        return MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194),
+            span: MKCoordinateSpan(latitudeDelta: 0.2, longitudeDelta: 0.2)
+        )
+    }
+
     private func zoom(by factor: Double) {
-        guard let region = visibleRegion else { return }
+        let region = visibleRegion ?? fallbackRegion()
         let safeCenterLat = min(max(region.center.latitude, -89.999), 89.999)
         let maxLatDelta = max(0.0005, min(180.0, 2.0 * (90.0 - abs(safeCenterLat))))
         let latDelta = min(max(region.span.latitudeDelta * factor, 0.0005), maxLatDelta)
@@ -294,8 +586,33 @@ struct PlacesMapView: View {
                 longitudeDelta: lonDelta
             )
         )
+        visibleRegion = newRegion
         withAnimation {
             cameraPosition = .region(newRegion)
+        }
+    }
+
+    private func zoomIntoCluster(_ cluster: PlaceMapCluster) {
+        let lats = cluster.places.map(\.latitude)
+        let lons = cluster.places.map(\.longitude)
+        guard let minLat = lats.min(), let maxLat = lats.max(),
+              let minLon = lons.min(), let maxLon = lons.max() else {
+            zoom(by: 0.4)
+            return
+        }
+        let currentSpan = (visibleRegion ?? fallbackRegion()).span
+        let spanLat = max((maxLat - minLat) * 1.5, min(currentSpan.latitudeDelta * 0.4, 0.01))
+        let spanLon = max((maxLon - minLon) * 1.5, min(currentSpan.longitudeDelta * 0.4, 0.01))
+        let targetRegion = MKCoordinateRegion(
+            center: cluster.coordinate,
+            span: MKCoordinateSpan(
+                latitudeDelta: min(max(spanLat, 0.002), 140.0),
+                longitudeDelta: min(max(spanLon, 0.002), 260.0)
+            )
+        )
+        visibleRegion = targetRegion
+        withAnimation(.easeInOut(duration: 0.35)) {
+            cameraPosition = .region(targetRegion)
         }
     }
 
@@ -309,16 +626,17 @@ struct PlacesMapView: View {
             longitude: item.placemark.coordinate.longitude,
             category: category,
             type: inferredType,
-            preferUncategorized: category == nil
+            preferUncategorized: category == nil,
+            phoneNumber: item.phoneNumber,
+            websiteURL: item.url?.absoluteString
         )
-        
+
         #if os(iOS)
         selectedFeature = nil
         #endif
         resolvedItem = nil
-        
-        // Use a short delay so the resolvedItem card dismiss animation finishes
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+
+        DispatchQueue.main.async {
             editingPrefill = prefill
         }
     }
@@ -393,6 +711,34 @@ struct PlaceMapPin: View {
         }
         .scaleEffect(isSelected ? 1.25 : 1)
         .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isSelected)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(place.name ?? "Untitled Place")
+        .accessibilityHint("Shows place details callout")
+    }
+}
+
+// MARK: - Cluster Pin
+
+private struct PlaceMapClusterPin: View {
+    let count: Int
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(DesignSystem.Colors.accent)
+                .frame(width: 36, height: 36)
+                .overlay(
+                    Circle().stroke(.white, lineWidth: 2)
+                )
+                .shadow(color: .black.opacity(0.25), radius: 3, y: 2)
+
+            Text(count > 99 ? "99+" : "\(count)")
+                .font(.system(size: 12, weight: .bold, design: .rounded))
+                .foregroundColor(.white)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(count) places")
+        .accessibilityHint("Zooms in to show individual places")
     }
 }
 
@@ -412,6 +758,10 @@ struct PlaceMapCallout: View {
             parts.append(city)
         }
         return parts.joined(separator: " · ")
+    }
+
+    private var effectiveRating: Int16 {
+        place.overallRating > 0 ? place.overallRating : place.rating
     }
 
     var body: some View {
@@ -439,7 +789,7 @@ struct PlaceMapCallout: View {
 
                 HStack(spacing: DesignSystem.Spacing.xs) {
                     if place.isVisited {
-                        Label(place.rating > 0 ? "\(place.rating)/10" : "Visited", systemImage: "checkmark.circle.fill")
+                        Label(effectiveRating > 0 ? "\(effectiveRating)/10" : "Visited", systemImage: "checkmark.circle.fill")
                             .font(DesignSystem.Typography.caption)
                             .foregroundColor(DesignSystem.Colors.success)
                     } else {
@@ -463,6 +813,7 @@ struct PlaceMapCallout: View {
                     .cornerRadius(DesignSystem.CornerRadius.md)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("View details for \(place.name ?? "place")")
 
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
@@ -473,6 +824,7 @@ struct PlaceMapCallout: View {
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss callout")
         }
         .padding(DesignSystem.Spacing.md)
         .background(DesignSystem.Colors.surface)
@@ -504,11 +856,14 @@ struct ResolvedPlaceAddress {
     let coordinate: CLLocationCoordinate2D
 }
 
-/// Wraps MKLocalSearchCompleter for SwiftUI.
+/// Wraps MKLocalSearchCompleter for SwiftUI with active search cancellation and error reporting.
+@MainActor
 final class PlaceAddressCompleter: NSObject, ObservableObject, MKLocalSearchCompleterDelegate {
     @Published var results: [MKLocalSearchCompletion] = []
+    @Published var errorMessage: String?
 
     private let completer = MKLocalSearchCompleter()
+    private var activeSearch: MKLocalSearch?
 
     init(mode: PlaceSearchMode) {
         super.init()
@@ -523,6 +878,7 @@ final class PlaceAddressCompleter: NSObject, ObservableObject, MKLocalSearchComp
 
     func search(_ query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        errorMessage = nil
         guard trimmed.count >= 2 else {
             completer.cancel()
             results = []
@@ -534,22 +890,61 @@ final class PlaceAddressCompleter: NSObject, ObservableObject, MKLocalSearchComp
     func clear() {
         completer.cancel()
         results = []
+        errorMessage = nil
     }
 
-    func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
-        results = completer.results
+    func cancelResolve() {
+        activeSearch?.cancel()
+        activeSearch = nil
     }
 
-    func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {
-        results = []
+    nonisolated func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
+        let updated = completer.results
+        Task { @MainActor [weak self] in
+            self?.results = updated
+            self?.errorMessage = nil
+        }
+    }
+
+    nonisolated func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {
+        let nsError = error as NSError
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.results = []
+            // Ignore cancellation/empty-query errors; surface offline/network failures inline.
+            if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+                return
+            }
+            if nsError.domain == NSURLErrorDomain,
+               nsError.code == NSURLErrorNotConnectedToInternet || nsError.code == NSURLErrorNetworkConnectionLost {
+                self.errorMessage = "Address suggestions unavailable offline. You can enter it manually."
+            } else if let mkError = error as? MKError, mkError.code == .serverFailure || mkError.code == .loadingThrottled {
+                self.errorMessage = "Address suggestions temporarily unavailable. Enter manually or try again."
+            } else {
+                placesMapLog.debug("Address completer error: \(error.localizedDescription)")
+            }
+        }
     }
 
     /// Resolves a suggestion to a concrete coordinate + formatted address via MKLocalSearch.
     func resolve(_ completion: MKLocalSearchCompletion) async -> ResolvedPlaceAddress? {
+        activeSearch?.cancel()
         let request = MKLocalSearch.Request(completion: completion)
+        let search = MKLocalSearch(request: request)
+        activeSearch = search
+        defer {
+            if activeSearch === search {
+                activeSearch = nil
+            }
+        }
+
         do {
-            let response = try await MKLocalSearch(request: request).start()
-            guard let item = response.mapItems.first else { return nil }
+            let response = try await search.start()
+            guard !Task.isCancelled else { return nil }
+            guard let item = response.mapItems.first else {
+                errorMessage = "Couldn't locate that address. You can enter it manually."
+                return nil
+            }
             let placemark = item.placemark
 
             var addressParts: [String] = []
@@ -566,14 +961,23 @@ final class PlaceAddressCompleter: NSObject, ObservableObject, MKLocalSearchComp
                 ? [completion.title, completion.subtitle].filter { !$0.isEmpty }.joined(separator: ", ")
                 : addressParts.joined(separator: ", ")
 
+            errorMessage = nil
             return ResolvedPlaceAddress(
                 name: item.name,
                 address: formatted,
                 city: placemark.locality,
                 coordinate: placemark.coordinate
             )
+        } catch is CancellationError {
+            return nil
         } catch {
+            if Task.isCancelled { return nil }
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+                return nil
+            }
             placesMapLog.error("Address resolve failed: \(error.localizedDescription)")
+            errorMessage = "Couldn't resolve that address offline. You can type it manually."
             return nil
         }
     }
@@ -601,6 +1005,8 @@ struct AddressAutocompleteField: View {
     @FocusState private var isFocused: Bool
     @State private var suppressSearchForNextChange = false
     @State private var isResolving = false
+    @State private var resolveTask: Task<Void, Never>?
+    @State private var focusBlurTask: Task<Void, Never>?
 
     init(
         title: String,
@@ -643,7 +1049,18 @@ struct AddressAutocompleteField: View {
             .background(DesignSystem.Colors.backgroundSecondary)
             .cornerRadius(DesignSystem.CornerRadius.sm)
 
-            if isFocused && !completer.results.isEmpty {
+            if let errorMessage = completer.errorMessage, !errorMessage.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 11))
+                    Text(errorMessage)
+                        .font(DesignSystem.Typography.caption)
+                }
+                .foregroundColor(DesignSystem.Colors.warning)
+                .padding(.top, 2)
+            }
+
+            if !completer.results.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(completer.results.prefix(4).enumerated()), id: \.offset) { index, result in
                         Button {
@@ -690,31 +1107,58 @@ struct AddressAutocompleteField: View {
                 return
             }
             guard isFocused else { return }
+            resolveTask?.cancel()
+            resolveTask = nil
+            completer.cancelResolve()
+            isResolving = false
             onManualEdit()
             completer.search(newValue)
         }
         .onChange(of: isFocused) { _, focused in
+            focusBlurTask?.cancel()
+            focusBlurTask = nil
             if !focused {
-                completer.clear()
+                // Delay briefly so macOS mouse clicks on a dropdown suggestion fire before results clear.
+                focusBlurTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    guard !Task.isCancelled, !isFocused, !isResolving else { return }
+                    completer.clear()
+                }
             }
         }
         .onAppear {
             if autoFocus {
-                // Slight delay so sheet presentation finishes before focusing.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                     isFocused = true
                 }
             }
         }
+        .onDisappear {
+            focusBlurTask?.cancel()
+            focusBlurTask = nil
+            resolveTask?.cancel()
+            resolveTask = nil
+            completer.cancelResolve()
+            completer.clear()
+        }
     }
 
     private func pick(_ result: MKLocalSearchCompletion) {
         lightHaptic()
+        focusBlurTask?.cancel()
+        focusBlurTask = nil
+        resolveTask?.cancel()
+        completer.cancelResolve()
         isResolving = true
         completer.clear()
-        Task { @MainActor in
-            defer { isResolving = false }
+
+        resolveTask = Task { @MainActor in
+            defer {
+                isResolving = false
+                resolveTask = nil
+            }
             if let resolved = await completer.resolve(result) {
+                guard !Task.isCancelled else { return }
                 let newValue: String
                 switch mode {
                 case .address:
@@ -735,8 +1179,8 @@ struct AddressAutocompleteField: View {
 
 // MARK: - Coordinate Backfill for Existing Places
 
-/// One-at-a-time CLGeocoder backfill for places saved before coordinates were captured.
-/// Runs shortly after launch; respects Apple's geocoding rate limits.
+/// One-at-a-time CLGeocoder backfill for places saved before coordinates were captured,
+/// plus targeted single-place geocoding immediately after manual address edits.
 enum PlaceGeocodingBackfill {
     private static let failCountsKey = "places.geocode.failCounts"
     private static let maxFailuresPerPlace = 3
@@ -756,53 +1200,121 @@ enum PlaceGeocodingBackfill {
         }
     }
 
-    private static func backfill(container: NSPersistentContainer) async {
+    /// Geocodes a single manually edited place immediately on a background context so it appears on the map.
+    static func geocodePlace(objectID: NSManagedObjectID, container: NSPersistentContainer) {
+        Task.detached(priority: .userInitiated) {
             let context = container.newBackgroundContext()
             context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
 
-            struct Candidate {
-                let objectID: NSManagedObjectID
-                let key: String
-                let query: String
-            }
-
-            var failCounts = UserDefaults.standard.dictionary(forKey: failCountsKey) as? [String: Int] ?? [:]
-
-            let candidates: [Candidate] = await context.perform {
-                let request = NSFetchRequest<Place>(entityName: "Place")
-                request.predicate = NSPredicate(format: "latitude == 0 AND longitude == 0")
-                request.fetchLimit = 200
-                let places = (try? context.fetch(request)) ?? []
-
-                return places.compactMap { place in
-                    let parts = [place.address, place.city, place.state, place.country]
-                        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                    guard !parts.isEmpty else { return nil }
-                    let query = parts.joined(separator: ", ")
-                    let placeID = place.id?.uuidString ?? place.objectID.uriRepresentation().absoluteString
-                    let normalizedAddress = query.lowercased()
-                    let key = "\(placeID)|\(normalizedAddress)"
-                    guard (failCounts[key] ?? 0) < maxFailuresPerPlace else { return nil }
-                    return Candidate(objectID: place.objectID, key: key, query: query)
+            let payload: (query: String, keyPrefix: String)? = await context.perform {
+                guard let place = try? context.existingObject(with: objectID) as? Place,
+                      !place.isDeleted,
+                      place.latitude == 0 && place.longitude == 0 else {
+                    return nil
                 }
+                let parts = [place.address, place.city, place.state, place.country]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                guard !parts.isEmpty else { return nil }
+                let placeID = place.id?.uuidString ?? place.objectID.uriRepresentation().absoluteString
+                return (parts.joined(separator: ", "), "\(placeID)|")
             }
 
-            guard !candidates.isEmpty else { return }
-            placesMapLog.info("Geocode backfill: \(candidates.count) place(s) missing coordinates")
-
+            guard let payload else { return }
             let geocoder = CLGeocoder()
+            do {
+                let placemarks = try await geocoder.geocodeAddressString(payload.query)
+                guard let location = placemarks.first?.location else { return }
 
-            for candidate in candidates.prefix(maxPlacesPerRun) {
-                do {
-                    let placemarks = try await geocoder.geocodeAddressString(candidate.query)
-                    guard let location = placemarks.first?.location else {
-                        failCounts[candidate.key, default: 0] += 1
-                        continue
+                await context.perform {
+                    guard let place = try? context.existingObject(with: objectID) as? Place,
+                          !place.isDeleted,
+                          place.latitude == 0 && place.longitude == 0 else {
+                        return
                     }
+                    place.latitude = location.coordinate.latitude
+                    place.longitude = location.coordinate.longitude
+                    place.modifiedDate = Date()
+                    try? context.save()
+                }
 
+                var failCounts = UserDefaults.standard.dictionary(forKey: failCountsKey) as? [String: Int] ?? [:]
+                let staleKeys = failCounts.keys.filter { $0.hasPrefix(payload.keyPrefix) }
+                if !staleKeys.isEmpty {
+                    for key in staleKeys {
+                        failCounts.removeValue(forKey: key)
+                    }
+                    UserDefaults.standard.set(failCounts, forKey: failCountsKey)
+                }
+            } catch {
+                placesMapLog.info("Targeted geocode failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private static func backfill(container: NSPersistentContainer) async {
+        let context = container.newBackgroundContext()
+        context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+
+        struct Candidate {
+            let objectID: NSManagedObjectID
+            let key: String
+            let query: String
+        }
+
+        var failCounts = UserDefaults.standard.dictionary(forKey: failCountsKey) as? [String: Int] ?? [:]
+
+        let (candidates, validPlaceIDs): ([Candidate], Set<String>) = await context.perform {
+            // Collect existing place IDs so deleted places are pruned from failCounts.
+            let idRequest = NSFetchRequest<Place>(entityName: "Place")
+            idRequest.propertiesToFetch = ["id"]
+            let allExisting = (try? context.fetch(idRequest)) ?? []
+            let existingIDs = Set(allExisting.map {
+                $0.id?.uuidString ?? $0.objectID.uriRepresentation().absoluteString
+            })
+
+            let request = NSFetchRequest<Place>(entityName: "Place")
+            request.predicate = NSPredicate(format: "latitude == 0 AND longitude == 0 AND address != nil AND address != ''")
+            request.fetchLimit = 200
+            let places = (try? context.fetch(request)) ?? []
+
+            let resolvedCandidates: [Candidate] = places.compactMap { place in
+                let parts = [place.address, place.city, place.state, place.country]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                guard !parts.isEmpty else { return nil }
+                let query = parts.joined(separator: ", ")
+                let placeID = place.id?.uuidString ?? place.objectID.uriRepresentation().absoluteString
+                let normalizedAddress = query.lowercased()
+                let key = "\(placeID)|\(normalizedAddress)"
+                guard (failCounts[key] ?? 0) < maxFailuresPerPlace else { return nil }
+                return Candidate(objectID: place.objectID, key: key, query: query)
+            }
+            return (resolvedCandidates, existingIDs)
+        }
+
+        // Prune stale failCounts entries whose Place UUID no longer exists.
+        let prunedFailCounts = failCounts.filter { key, _ in
+            guard let placeIDPrefix = key.split(separator: "|", maxSplits: 1).first else { return false }
+            return validPlaceIDs.contains(String(placeIDPrefix))
+        }
+        if prunedFailCounts.count != failCounts.count {
+            failCounts = prunedFailCounts
+            UserDefaults.standard.set(failCounts, forKey: failCountsKey)
+        }
+
+        guard !candidates.isEmpty else { return }
+        placesMapLog.info("Geocode backfill: \(candidates.count) place(s) missing coordinates")
+
+        let geocoder = CLGeocoder()
+
+        for candidate in candidates.prefix(maxPlacesPerRun) {
+            do {
+                let placemarks = try await geocoder.geocodeAddressString(candidate.query)
+                if let location = placemarks.first?.location {
                     await context.perform {
-                        guard let place = try? context.existingObject(with: candidate.objectID) as? Place else { return }
+                        guard let place = try? context.existingObject(with: candidate.objectID) as? Place,
+                              !place.isDeleted else { return }
                         // Don't clobber a coordinate that synced in from another device meanwhile.
                         guard place.latitude == 0 && place.longitude == 0 else { return }
                         place.latitude = location.coordinate.latitude
@@ -811,79 +1323,120 @@ enum PlaceGeocodingBackfill {
                         try? context.save()
                     }
                     failCounts.removeValue(forKey: candidate.key)
-                } catch {
-                    let clError = error as? CLError
-                    if clError?.code == .network || clError?.code == .denied {
-                        // Offline or throttled — stop and retry on a future launch without penalizing places.
-                        placesMapLog.info("Geocode backfill paused: \(error.localizedDescription)")
-                        break
-                    }
+                } else {
                     failCounts[candidate.key, default: 0] += 1
                 }
-
-                try? await Task.sleep(nanoseconds: delayBetweenRequests)
+            } catch {
+                let clError = error as? CLError
+                if clError?.code == .network || clError?.code == .denied {
+                    // Offline or throttled — stop and retry on a future launch without penalizing places.
+                    placesMapLog.info("Geocode backfill paused: \(error.localizedDescription)")
+                    break
+                }
+                failCounts[candidate.key, default: 0] += 1
             }
 
-            UserDefaults.standard.set(failCounts, forKey: failCountsKey)
+            // Always throttle between every geocode request (including empty placemark results).
+            try? await Task.sleep(nanoseconds: delayBetweenRequests)
+        }
+
+        UserDefaults.standard.set(failCounts, forKey: failCountsKey)
     }
 }
-import Foundation
-import CoreLocation
-import Combine
+
+// MARK: - Location Manager
 
 class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     static let shared = LocationManager()
-    
-    private let manager = CLLocationManager()
-    
+
+    private let manager: CLLocationManager
+
     @Published var userLocation: CLLocationCoordinate2D?
-    @Published var isAuthorized: Bool = false
-    
+    @Published var authorizationStatus: CLAuthorizationStatus
+    @Published var isAuthorized: Bool
+
+    var isDeniedOrRestricted: Bool {
+        authorizationStatus == .denied || authorizationStatus == .restricted
+    }
+
     override init() {
+        let locationManager = CLLocationManager()
+        let initialStatus = locationManager.authorizationStatus
+        self.manager = locationManager
+        self.authorizationStatus = initialStatus
+        self.isAuthorized = Self.isStatusAuthorized(initialStatus)
         super.init()
         manager.delegate = self
-        // The map only needs a rough position; "best" accuracy with continuous updates kept the GPS
-        // running (battery) for as long as the app stayed in the foreground.
         manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
         manager.distanceFilter = 100
     }
-    
-    func requestAuthorization() {
+
+    private static func isStatusAuthorized(_ status: CLAuthorizationStatus) -> Bool {
         #if os(macOS)
-        manager.requestAlwaysAuthorization()
+        return status == .authorized || status == .authorizedAlways
         #else
-        manager.requestWhenInUseAuthorization()
+        return status == .authorizedWhenInUse || status == .authorizedAlways
         #endif
     }
-    
-    func startUpdating() {
-        manager.startUpdatingLocation()
+
+    func requestAuthorization() {
+        requestAuthorizationIfNeededOrRefresh()
     }
-    
+
+    func requestAuthorizationIfNeededOrRefresh() {
+        let status = manager.authorizationStatus
+        DispatchQueue.main.async {
+            self.authorizationStatus = status
+            self.isAuthorized = Self.isStatusAuthorized(status)
+        }
+
+        switch status {
+        case .notDetermined:
+            manager.requestWhenInUseAuthorization()
+        case .denied, .restricted:
+            manager.stopUpdatingLocation()
+        default:
+            if Self.isStatusAuthorized(status) {
+                requestOneShotLocation()
+            }
+        }
+    }
+
+    func requestOneShotLocation() {
+        guard Self.isStatusAuthorized(manager.authorizationStatus) else { return }
+        manager.requestLocation()
+    }
+
+    func stopUpdatingLocation() {
+        manager.stopUpdatingLocation()
+    }
+
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         if let location = locations.last {
-            userLocation = location.coordinate
-            // One fix is enough; stop so location services don't stay on.
+            DispatchQueue.main.async {
+                self.userLocation = location.coordinate
+            }
             manager.stopUpdatingLocation()
         }
     }
-    
-    func locationManager(_ manager: CLLocationManager, didChangeAuthorization status: CLAuthorizationStatus) {
-        #if os(macOS)
-        if status == .authorized || status == .authorizedAlways {
-            isAuthorized = true
-            startUpdating()
-        } else {
-            isAuthorized = false
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        manager.stopUpdatingLocation()
+        placesMapLog.info("Location update failed: \(error.localizedDescription)")
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
+        let authorized = Self.isStatusAuthorized(status)
+        DispatchQueue.main.async {
+            self.authorizationStatus = status
+            self.isAuthorized = authorized
         }
-        #else
-        if status == .authorizedWhenInUse || status == .authorizedAlways {
-            isAuthorized = true
-            startUpdating()
+        if authorized {
+            requestOneShotLocation()
         } else {
-            isAuthorized = false
+            manager.stopUpdatingLocation()
         }
-        #endif
     }
 }
 
@@ -891,11 +1444,11 @@ class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 
 struct LocationOnboardingView: View {
     var onContinue: () -> Void
-    
+
     var body: some View {
         VStack(spacing: DesignSystem.Spacing.xxl) {
             Spacer(minLength: 0)
-            
+
             ZStack {
                 Circle()
                     .fill(DesignSystem.Colors.accent.opacity(0.10))
@@ -908,13 +1461,13 @@ struct LocationOnboardingView: View {
                     .foregroundColor(DesignSystem.Colors.accent)
                     .accessibilityHidden(true)
             }
-            
+
             VStack(spacing: DesignSystem.Spacing.lg) {
                 Text("Explore Nearby")
                     .font(.system(size: 26, weight: .semibold, design: .rounded))
                     .foregroundColor(DesignSystem.Colors.textPrimary)
                     .multilineTextAlignment(.center)
-                
+
                 Text("InkSlate uses your location to show you on the map, helping you find and save nearby restaurants, parks, and activities directly to your lists.")
                     .font(DesignSystem.Typography.body)
                     .foregroundColor(DesignSystem.Colors.textSecondary)
@@ -922,9 +1475,9 @@ struct LocationOnboardingView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, DesignSystem.Spacing.md)
             }
-            
+
             Spacer(minLength: 0)
-            
+
             VStack(spacing: DesignSystem.Spacing.lg) {
                 Button {
                     onContinue()

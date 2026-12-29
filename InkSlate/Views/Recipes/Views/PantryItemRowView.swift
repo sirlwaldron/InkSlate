@@ -5,7 +5,9 @@ import CoreData
 struct PantryItemRowView: View {
     @Environment(\.managedObjectContext) private var viewContext
     @ObservedObject var item: PantryItemEntity
+    var showCategoryBadge: Bool = false
     var onEdit: (() -> Void)? = nil
+    var onFeedback: ((String) -> Void)? = nil
     
     @State private var showingUsedUpPrompt = false
 
@@ -15,55 +17,91 @@ struct PantryItemRowView: View {
 
     private var numericQuantity: Double? {
         if trimmedQuantity.isEmpty {
-            return 0
+            return nil
         }
         return RecipeService.parseAmountString(trimmedQuantity)
     }
 
     private var isOutOfStock: Bool {
-        if let value = numericQuantity {
-            return value <= 0
-        }
-        return false
+        guard let value = numericQuantity else { return false }
+        return value <= 0
+    }
+
+    private var canDecrement: Bool {
+        guard let value = numericQuantity else { return false }
+        return value > 0
+    }
+
+    private var canIncrement: Bool {
+        trimmedQuantity.isEmpty || numericQuantity != nil
     }
     
     private var quantityDisplay: String {
-        let qtyText = trimmedQuantity.isEmpty ? "0" : trimmedQuantity
         let unit = item.wrappedUnit.trimmingCharacters(in: .whitespacesAndNewlines)
-        if unit.isEmpty {
-            return qtyText
+        if trimmedQuantity.isEmpty {
+            return unit.isEmpty ? "—" : unit
         }
-        return "\(qtyText) \(unit)"
+        if unit.isEmpty {
+            return trimmedQuantity
+        }
+        return "\(trimmedQuantity) \(unit)"
     }
-    
-    private var isExpiringSoon: Bool {
-        guard let date = item.expirationDate else { return false }
-        return date < Date().addingTimeInterval(7 * 24 * 60 * 60)
+
+    private enum ExpirationStatus {
+        case expired(String)
+        case expiringSoon(String)
+        case normal(String)
     }
-    
-    private var expirationDisplay: String? {
+
+    private var expirationStatus: ExpirationStatus? {
         guard let date = item.expirationDate else { return nil }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter.localizedString(for: date, relativeTo: Date())
+        let calendar = Calendar.current
+        let now = Date()
+        let todayStart = calendar.startOfDay(for: now)
+        let expirationDay = calendar.startOfDay(for: date)
+        let relative = RelativeDateTimeFormatter.relativeDateFormatter.localizedString(for: date, relativeTo: now)
+
+        if expirationDay < todayStart {
+            return .expired("Expired · \(relative)")
+        }
+        if expirationDay == todayStart {
+            return .expiringSoon("Expires today")
+        }
+        if let soonCutoff = calendar.date(byAdding: .day, value: 7, to: todayStart),
+           expirationDay <= soonCutoff {
+            return .expiringSoon("Expiring soon · \(relative)")
+        }
+        return .normal(relative)
     }
     
     var body: some View {
         HStack(alignment: .center, spacing: DesignSystem.Spacing.lg) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(item.wrappedName)
-                    .font(DesignSystem.Typography.body)
-                    .fontWeight(.medium)
-                    .foregroundColor(isOutOfStock ? DesignSystem.Colors.textTertiary : DesignSystem.Colors.textPrimary)
+                HStack(spacing: 6) {
+                    Text(item.wrappedName)
+                        .font(DesignSystem.Typography.body)
+                        .fontWeight(.medium)
+                        .foregroundColor(isOutOfStock ? DesignSystem.Colors.textTertiary : DesignSystem.Colors.textPrimary)
+
+                    if showCategoryBadge {
+                        Text(item.wrappedCategory.rawValue)
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundColor(DesignSystem.Colors.textSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(DesignSystem.Colors.backgroundSecondary)
+                            .cornerRadius(DesignSystem.CornerRadius.sm)
+                    }
+                }
                 
-                if let expiration = expirationDisplay {
+                if let status = expirationStatus {
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(isExpiringSoon ? Color.orange : DesignSystem.Colors.textTertiary.opacity(0.5))
+                            .fill(expirationDotColor(for: status))
                             .frame(width: 6, height: 6)
-                        Text(expiration)
+                        Text(expirationLabel(for: status))
                             .font(DesignSystem.Typography.caption)
-                            .foregroundColor(isExpiringSoon ? .orange : DesignSystem.Colors.textTertiary)
+                            .foregroundColor(expirationTextColor(for: status))
                     }
                 }
                 
@@ -87,12 +125,12 @@ struct PantryItemRowView: View {
                     Image(systemName: "minus")
                         .font(DesignSystem.Typography.caption)
                         .fontWeight(.medium)
-                        .foregroundColor(numericQuantity != nil && !isOutOfStock ? DesignSystem.Colors.textSecondary : DesignSystem.Colors.textTertiary.opacity(0.4))
+                        .foregroundColor(canDecrement ? DesignSystem.Colors.textSecondary : DesignSystem.Colors.textTertiary.opacity(0.4))
                         .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(numericQuantity == nil || isOutOfStock)
+                .disabled(!canDecrement)
                 
                 Text(quantityDisplay)
                     .font(DesignSystem.Typography.headline)
@@ -107,12 +145,12 @@ struct PantryItemRowView: View {
                     Image(systemName: "plus")
                         .font(DesignSystem.Typography.caption)
                         .fontWeight(.medium)
-                        .foregroundColor(numericQuantity != nil ? DesignSystem.Colors.textSecondary : DesignSystem.Colors.textTertiary.opacity(0.4))
+                        .foregroundColor(canIncrement ? DesignSystem.Colors.textSecondary : DesignSystem.Colors.textTertiary.opacity(0.4))
                         .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(numericQuantity == nil)
+                .disabled(!canIncrement)
             }
             .background(
                 RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md)
@@ -121,20 +159,60 @@ struct PantryItemRowView: View {
         }
         .padding(.vertical, DesignSystem.Spacing.md)
         .alert("\(item.wrappedName) used up?", isPresented: $showingUsedUpPrompt) {
+            Button("Add to Shopping List") {
+                addToShoppingList()
+            }
             Button("Remove from Pantry", role: .destructive) {
                 removeItem()
             }
             Button("Keep at 0", role: .cancel) { }
         } message: {
-            Text("You're out of this item. Remove it from your pantry, or keep it at 0 as a reminder to restock.")
+            Text("You're out of this item. Add it to your shopping list, remove it from your pantry, or keep it at 0.")
+        }
+    }
+
+    private func expirationLabel(for status: ExpirationStatus) -> String {
+        switch status {
+        case .expired(let text), .expiringSoon(let text), .normal(let text):
+            return text
+        }
+    }
+
+    private func expirationDotColor(for status: ExpirationStatus) -> Color {
+        switch status {
+        case .expired:
+            return DesignSystem.Colors.error
+        case .expiringSoon:
+            return .orange
+        case .normal:
+            return DesignSystem.Colors.textTertiary.opacity(0.5)
+        }
+    }
+
+    private func expirationTextColor(for status: ExpirationStatus) -> Color {
+        switch status {
+        case .expired:
+            return DesignSystem.Colors.error
+        case .expiringSoon:
+            return .orange
+        case .normal:
+            return DesignSystem.Colors.textTertiary
         }
     }
     
     private func adjustQuantity(_ delta: Double) {
-        guard let current = numericQuantity else { return }
+        let current: Double
+        if let parsed = numericQuantity {
+            current = parsed
+        } else if trimmedQuantity.isEmpty && delta > 0 {
+            current = 0
+        } else {
+            return
+        }
+
         let newQuantity = max(0, current + delta)
         guard newQuantity != current else { return }
-        item.quantity = Self.formatQuantity(newQuantity)
+        item.quantity = newQuantity == 0 ? "0" : RecipeService.formatCulinaryAmount(newQuantity)
         item.modifiedDate = Date()
 
         if viewContext.inkSlateSave(module: "Pantry") {
@@ -147,17 +225,18 @@ struct PantryItemRowView: View {
         }
     }
 
-    private static func formatQuantity(_ value: Double) -> String {
-        guard value.isFinite, value > 0 else { return "0" }
-        let rounded = (value * 1000).rounded() / 1000
-        if rounded.truncatingRemainder(dividingBy: 1) == 0, rounded < 1_000_000_000 {
-            return String(Int(rounded))
+    private func addToShoppingList() {
+        do {
+            let added = try RecipeService.addPantryItemToShoppingList(item, in: viewContext)
+            lightHaptic()
+            if added {
+                onFeedback?("Added “\(item.wrappedName)” to shopping list")
+            } else {
+                onFeedback?("“\(item.wrappedName)” is already on your shopping list")
+            }
+        } catch {
+            handleRecipeError(error, context: "Failed to add pantry item to shopping list")
         }
-        var formatted = String(format: "%.3f", rounded)
-        while formatted.contains(".") && (formatted.hasSuffix("0") || formatted.hasSuffix(".")) {
-            formatted.removeLast()
-        }
-        return formatted
     }
     
     private func removeItem() {

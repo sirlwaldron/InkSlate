@@ -16,7 +16,7 @@ final class CookModeViewModel: ObservableObject {
 
     var progress: Double {
         guard !steps.isEmpty else { return 0 }
-        return Double(currentStepIndex + 1) / Double(steps.count)
+        return min(1.0, max(0.0, Double(currentStepIndex + 1) / Double(steps.count)))
     }
 
     var isComplete: Bool {

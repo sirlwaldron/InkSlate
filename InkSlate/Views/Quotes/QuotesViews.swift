@@ -1,10 +1,13 @@
 import SwiftUI
 import CoreData
-import os
-
-fileprivate let quotesLog = Logger(subsystem: "com.lucas.InkSlateNew", category: "Quotes")
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 // MARK: - Quote Category Enum
+
 enum QuoteCategory: String, CaseIterable {
     case motivation = "motivation"
     case inspiration = "inspiration"
@@ -16,7 +19,16 @@ enum QuoteCategory: String, CaseIterable {
     case work = "work"
     case creativity = "creativity"
     case mindfulness = "mindfulness"
-    
+
+    /// Case-insensitive, whitespace-trimmed lookup so synced or legacy values resolve reliably.
+    init?(normalized rawValue: String?) {
+        guard let trimmed = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        self.init(rawValue: trimmed.lowercased())
+    }
+
     var displayName: String {
         switch self {
         case .motivation: return "Motivation"
@@ -31,7 +43,7 @@ enum QuoteCategory: String, CaseIterable {
         case .mindfulness: return "Mindfulness"
         }
     }
-    
+
     var icon: String {
         switch self {
         case .motivation: return "flame.fill"
@@ -46,7 +58,7 @@ enum QuoteCategory: String, CaseIterable {
         case .mindfulness: return "leaf.arrow.circlepath"
         }
     }
-    
+
     var color: Color {
         switch self {
         case .motivation: return .orange
@@ -63,45 +75,188 @@ enum QuoteCategory: String, CaseIterable {
     }
 }
 
-// MARK: - Ultra-Modern Quotes Views
+// MARK: - Quote Filter & Helpers
+
+enum QuoteFilter: Hashable {
+    case all
+    case favorites
+    case category(QuoteCategory)
+
+    var title: String {
+        switch self {
+        case .all: return "All"
+        case .favorites: return "Favorites"
+        case .category(let category): return category.displayName
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .all: return "list.bullet"
+        case .favorites: return "star.fill"
+        case .category(let category): return category.icon
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .all: return DesignSystem.Colors.accent
+        case .favorites: return .orange
+        case .category(let category): return category.color
+        }
+    }
+}
+
+private struct QuoteSharePayload: Identifiable {
+    let id = UUID()
+    let items: [Any]
+}
+
+private struct QuoteListSnapshot {
+    let totalCount: Int
+    let favoritesCount: Int
+    let categoryCounts: [QuoteCategory: Int]
+    let filteredQuotes: [Quote]
+}
+
+private func formattedQuoteText(for quote: Quote) -> String {
+    let text = (quote.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let author = (quote.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return author.isEmpty ? "“\(text)”" : "“\(text)” — \(author)"
+}
+
+private func copyTextToClipboard(_ string: String) {
+    #if canImport(UIKit)
+    UIPasteboard.general.string = string
+    #elseif canImport(AppKit)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(string, forType: .string)
+    #endif
+}
+
+@MainActor
+private func deleteQuoteSafely(_ quote: Quote, in viewContext: NSManagedObjectContext) -> Bool {
+    guard !quote.isDeleted, quote.managedObjectContext === viewContext else { return false }
+
+    let previousUndoManager = viewContext.undoManager
+    let scopedUndoManager = previousUndoManager ?? UndoManager()
+    if previousUndoManager == nil {
+        viewContext.undoManager = scopedUndoManager
+    }
+
+    scopedUndoManager.beginUndoGrouping()
+    viewContext.delete(quote)
+    scopedUndoManager.endUndoGrouping()
+
+    let saved = viewContext.inkSlateSave(module: "Quotes")
+    if !saved {
+        scopedUndoManager.undoNestedGroup()
+    }
+    if previousUndoManager == nil {
+        viewContext.undoManager = nil
+    }
+    return saved
+}
+
+@MainActor
+private func toggleFavoriteSafely(_ quote: Quote, in viewContext: NSManagedObjectContext) {
+    guard !quote.isDeleted, quote.managedObjectContext === viewContext else { return }
+
+    let oldFavorite = quote.isFavorite
+    let oldModifiedDate = quote.modifiedDate
+
+    withAnimation(.easeInOut(duration: 0.2)) {
+        quote.isFavorite.toggle()
+        quote.modifiedDate = Date()
+    }
+
+    if viewContext.inkSlateSave(module: "Quotes") {
+        lightHaptic()
+    } else {
+        quote.isFavorite = oldFavorite
+        quote.modifiedDate = oldModifiedDate
+    }
+}
 
 // MARK: - Modern Quotes Main View
+
 struct ModernQuotesMainView: View {
     @Environment(\.managedObjectContext) private var viewContext
-    
-    @FetchRequest(
-        sortDescriptors: [NSSortDescriptor(keyPath: \Quote.createdDate, ascending: false)]
-    ) private var allQuotes: FetchedResults<Quote>
-    
-    @State private var selectedCategory: QuoteCategory? = nil
-    @State private var searchText = ""
+
+    @FetchRequest private var allQuotes: FetchedResults<Quote>
+
+    @StateObject private var searchDebouncer = SearchDebouncer(delay: 0.25)
+    @State private var selectedFilter: QuoteFilter = .all
     @State private var showingAddQuote = false
-    
-    private var trimmedSearchText: String {
-        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    // Hoisted sheet & alert presentation state (avoids attaching 4 modals per card row).
+    @State private var editingQuote: Quote?
+    @State private var detailQuote: Quote?
+    @State private var sharePayload: QuoteSharePayload?
+    @State private var quotePendingDelete: Quote?
+
+    init() {
+        let request = NSFetchRequest<Quote>(entityName: "Quote")
+        request.sortDescriptors = [NSSortDescriptor(keyPath: \Quote.createdDate, ascending: false)]
+        request.fetchBatchSize = 50
+        _allQuotes = FetchRequest(fetchRequest: request, animation: .default)
     }
 
-    private var filteredQuotes: [Quote] {
-        let categoryQuotes: [Quote]
-        
-        if let category = selectedCategory {
-            categoryQuotes = allQuotes.filter { $0.category == category.rawValue }
-        } else {
-            categoryQuotes = Array(allQuotes)
-        }
-        
-        let query = trimmedSearchText
-        if query.isEmpty {
-            return categoryQuotes
-        } else {
-            return categoryQuotes.filter { quote in
-                (quote.text?.localizedCaseInsensitiveContains(query) ?? false) ||
-                (quote.author?.localizedCaseInsensitiveContains(query) ?? false)
+    /// Computes total count, favorites count, category counts, and filtered results in a single O(N) pass.
+    private func buildSnapshot() -> QuoteListSnapshot {
+        let query = searchDebouncer.debouncedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasQuery = !query.isEmpty
+
+        var totalCount = 0
+        var favoritesCount = 0
+        var categoryCounts: [QuoteCategory: Int] = [:]
+        categoryCounts.reserveCapacity(QuoteCategory.allCases.count)
+        var filtered: [Quote] = []
+
+        for quote in allQuotes where !quote.isDeleted {
+            totalCount += 1
+            if quote.isFavorite {
+                favoritesCount += 1
             }
+
+            let resolvedCategory = QuoteCategory(normalized: quote.category)
+            if let resolvedCategory {
+                categoryCounts[resolvedCategory, default: 0] += 1
+            }
+
+            let matchesFilter: Bool
+            switch selectedFilter {
+            case .all:
+                matchesFilter = true
+            case .favorites:
+                matchesFilter = quote.isFavorite
+            case .category(let target):
+                matchesFilter = resolvedCategory == target
+            }
+
+            guard matchesFilter else { continue }
+
+            if hasQuery {
+                let matchesText = quote.text?.localizedCaseInsensitiveContains(query) ?? false
+                let matchesAuthor = quote.author?.localizedCaseInsensitiveContains(query) ?? false
+                guard matchesText || matchesAuthor else { continue }
+            }
+
+            filtered.append(quote)
         }
+
+        return QuoteListSnapshot(
+            totalCount: totalCount,
+            favoritesCount: favoritesCount,
+            categoryCounts: categoryCounts,
+            filteredQuotes: filtered
+        )
     }
-    
+
     var body: some View {
+        let snapshot = buildSnapshot()
+        let trimmedQuery = searchDebouncer.debouncedText.trimmingCharacters(in: .whitespacesAndNewlines)
+
         VStack(spacing: 0) {
             VStack(spacing: DesignSystem.Spacing.md) {
                 HStack {
@@ -110,36 +265,49 @@ struct ModernQuotesMainView: View {
                             .font(DesignSystem.Typography.largeTitle)
                             .fontWeight(.bold)
                             .foregroundColor(DesignSystem.Colors.textPrimary)
-                        
+
                         Text("Inspire yourself with meaningful words")
                             .font(DesignSystem.Typography.body)
                             .foregroundColor(DesignSystem.Colors.textSecondary)
                     }
-                    
+
                     Spacer()
-                    
+
                     Button(action: { showingAddQuote = true }) {
                         ZStack {
                             Circle()
                                 .fill(DesignSystem.Colors.accent)
                                 .frame(width: 44, height: 44)
-                            
+
                             Image(systemName: "plus")
                                 .font(.system(size: 18, weight: .semibold))
                                 .foregroundColor(.white)
                         }
                     }
                     .buttonStyle(PlainButtonStyle())
+                    .accessibilityLabel("Add quote")
                 }
-                
-                HStack {
+
+                HStack(spacing: DesignSystem.Spacing.sm) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundColor(DesignSystem.Colors.textSecondary)
-                    
-                    TextField("Search quotes or authors...", text: $searchText)
+
+                    TextField("Search quotes or authors...", text: $searchDebouncer.searchText)
                         .font(DesignSystem.Typography.body)
                         .textFieldStyle(.plain)
+
+                    if !searchDebouncer.searchText.isEmpty {
+                        Button {
+                            searchDebouncer.reset()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundColor(DesignSystem.Colors.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                    }
                 }
                 .padding(DesignSystem.Spacing.md)
                 .background(
@@ -149,36 +317,50 @@ struct ModernQuotesMainView: View {
             }
             .padding(.horizontal, DesignSystem.Spacing.lg)
             .padding(.top, DesignSystem.Spacing.lg)
-            
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: DesignSystem.Spacing.sm) {
-                    ModernQuoteCategoryTab(
-                        category: nil,
-                        isSelected: selectedCategory == nil,
-                        quoteCount: allQuotes.count,
-                        action: { selectedCategory = nil }
+                    ModernQuoteFilterTab(
+                        filter: .all,
+                        isSelected: selectedFilter == .all,
+                        quoteCount: snapshot.totalCount,
+                        action: { selectedFilter = .all }
                     )
-                    
+
+                    ModernQuoteFilterTab(
+                        filter: .favorites,
+                        isSelected: selectedFilter == .favorites,
+                        quoteCount: snapshot.favoritesCount,
+                        action: { selectedFilter = .favorites }
+                    )
+
                     ForEach(QuoteCategory.allCases, id: \.self) { category in
-                        ModernQuoteCategoryTab(
-                            category: category,
-                            isSelected: selectedCategory == category,
-                            quoteCount: allQuotes.filter { $0.category == category.rawValue }.count,
-                            action: { selectedCategory = category }
+                        ModernQuoteFilterTab(
+                            filter: .category(category),
+                            isSelected: selectedFilter == .category(category),
+                            quoteCount: snapshot.categoryCounts[category] ?? 0,
+                            action: { selectedFilter = .category(category) }
                         )
                     }
                 }
                 .padding(.horizontal, DesignSystem.Spacing.lg)
             }
             .padding(.vertical, DesignSystem.Spacing.md)
-            
-            if filteredQuotes.isEmpty {
-                ModernEmptyQuotesView(category: selectedCategory, searchQuery: trimmedSearchText)
+
+            if snapshot.filteredQuotes.isEmpty {
+                ModernEmptyQuotesView(filter: selectedFilter, searchQuery: trimmedQuery)
             } else {
                 ScrollView {
                     LazyVStack(spacing: DesignSystem.Spacing.md) {
-                        ForEach(filteredQuotes, id: \.objectID) { quote in
-                            ModernQuoteCard(quote: quote)
+                        ForEach(snapshot.filteredQuotes, id: \.objectID) { quote in
+                            ModernQuoteCard(
+                                quote: quote,
+                                onOpenDetail: { detailQuote = quote },
+                                onToggleFavorite: { toggleFavoriteSafely(quote, in: viewContext) },
+                                onShare: { sharePayload = QuoteSharePayload(items: [formattedQuoteText(for: quote)]) },
+                                onEdit: { editingQuote = quote },
+                                onRequestDelete: { quotePendingDelete = quote }
+                            )
                         }
                     }
                     .padding(.horizontal, DesignSystem.Spacing.lg)
@@ -190,29 +372,64 @@ struct ModernQuotesMainView: View {
         .inkSlateSheet(isPresented: $showingAddQuote) {
             ModernAddQuoteView()
         }
+        .inkSlateSheet(item: $editingQuote) { quote in
+            ModernEditQuoteView(quote: quote)
+        }
+        .inkSlateSheet(item: $detailQuote) { quote in
+            EnhancedModernQuoteDetailView(quote: quote)
+        }
+        .sheet(item: $sharePayload) { payload in
+            PlatformShareSheet(items: payload.items)
+        }
+        .alert(
+            "Delete Quote",
+            isPresented: Binding(
+                get: { quotePendingDelete != nil },
+                set: { isPresented in
+                    if !isPresented { quotePendingDelete = nil }
+                }
+            )
+        ) {
+            Button("Cancel", role: .cancel) {
+                quotePendingDelete = nil
+            }
+            Button("Delete", role: .destructive) {
+                if let quote = quotePendingDelete {
+                    quotePendingDelete = nil
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if deleteQuoteSafely(quote, in: viewContext) {
+                            lightHaptic()
+                        }
+                    }
+                }
+            }
+        } message: {
+            Text("Are you sure you want to delete this quote? This action cannot be undone.")
+        }
     }
 }
 
-// MARK: - Modern Quote Category Tab
-struct ModernQuoteCategoryTab: View {
-    let category: QuoteCategory?
+// MARK: - Modern Quote Filter Tab
+
+struct ModernQuoteFilterTab: View {
+    let filter: QuoteFilter
     let isSelected: Bool
     let quoteCount: Int
     let action: () -> Void
     @State private var isHovered = false
-    
+
     var body: some View {
         Button(action: action) {
             HStack(spacing: DesignSystem.Spacing.sm) {
-                Image(systemName: category?.icon ?? "list.bullet")
+                Image(systemName: filter.icon)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(isSelected ? .white : (category?.color ?? DesignSystem.Colors.accent))
-                
-                Text(category?.rawValue ?? "All")
+                    .foregroundColor(isSelected ? .white : filter.color)
+
+                Text(filter.title)
                     .font(DesignSystem.Typography.callout)
                     .fontWeight(isSelected ? .semibold : .medium)
                     .foregroundColor(isSelected ? .white : DesignSystem.Colors.textPrimary)
-                
+
                 if quoteCount > 0 {
                     Text("\(quoteCount)")
                         .font(DesignSystem.Typography.caption)
@@ -230,10 +447,10 @@ struct ModernQuoteCategoryTab: View {
             .padding(.vertical, DesignSystem.Spacing.sm)
             .background(
                 RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg)
-                    .fill(isSelected ? (category?.color ?? DesignSystem.Colors.accent) : DesignSystem.Colors.surface)
+                    .fill(isSelected ? filter.color : DesignSystem.Colors.surface)
                     .overlay(
                         RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg)
-                            .stroke(isSelected ? (category?.color ?? DesignSystem.Colors.accent).opacity(0.3) : DesignSystem.Colors.textTertiary, lineWidth: 1)
+                            .stroke(isSelected ? filter.color.opacity(0.3) : DesignSystem.Colors.textTertiary, lineWidth: 1)
                     )
             )
             .scaleEffect(isHovered ? 1.02 : 1.0)
@@ -247,22 +464,32 @@ struct ModernQuoteCategoryTab: View {
     }
 }
 
-private struct QuoteSharePayload: Identifiable {
-    let id = UUID()
-    let items: [Any]
-}
-
 // MARK: - Modern Quote Card
+
 struct ModernQuoteCard: View {
-    @Environment(\.managedObjectContext) private var viewContext
-    
     @ObservedObject var quote: Quote
+    let onOpenDetail: () -> Void
+    let onToggleFavorite: () -> Void
+    let onShare: () -> Void
+    let onEdit: () -> Void
+    let onRequestDelete: () -> Void
+
     @State private var isHovered = false
-    @State private var showingEditSheet = false
-    @State private var showingDetailView = false
-    @State private var showingDeleteAlert = false
-    @State private var sharePayload: QuoteSharePayload?
-    
+
+    private var trimmedAuthor: String {
+        (quote.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var resolvedCategory: QuoteCategory? {
+        QuoteCategory(normalized: quote.category)
+    }
+
+    private var customCategoryLabel: String? {
+        guard resolvedCategory == nil else { return nil }
+        let trimmed = (quote.category ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
             Text("\"\(quote.text ?? "")\"")
@@ -271,55 +498,61 @@ struct ModernQuoteCard: View {
                 .foregroundColor(DesignSystem.Colors.textPrimary)
                 .multilineTextAlignment(.leading)
                 .lineLimit(nil)
-            
+
             HStack {
-                Text("— \(quote.author ?? "")")
-                    .font(DesignSystem.Typography.callout)
-                    .fontWeight(.medium)
-                    .foregroundColor(DesignSystem.Colors.textSecondary)
-                    .italic()
-                
+                if !trimmedAuthor.isEmpty {
+                    Text("— \(trimmedAuthor)")
+                        .font(DesignSystem.Typography.callout)
+                        .fontWeight(.medium)
+                        .foregroundColor(DesignSystem.Colors.textSecondary)
+                        .italic()
+                }
+
                 Spacer()
-                
+
                 HStack(spacing: DesignSystem.Spacing.sm) {
-                    Button(action: toggleFavorite) {
+                    Button(action: onToggleFavorite) {
                         Image(systemName: quote.isFavorite ? "star.fill" : "star")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(quote.isFavorite ? .yellow : DesignSystem.Colors.textSecondary)
                     }
                     .buttonStyle(PlainButtonStyle())
-                    
-                    Button(action: shareQuote) {
+                    .accessibilityLabel(quote.isFavorite ? "Remove from favorites" : "Add to favorites")
+
+                    Button(action: onShare) {
                         Image(systemName: "square.and.arrow.up")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(DesignSystem.Colors.textSecondary)
                     }
                     .buttonStyle(PlainButtonStyle())
-                    
-                    Button(action: { showingEditSheet = true }) {
+                    .accessibilityLabel("Share quote")
+
+                    Button(action: onEdit) {
                         Image(systemName: "pencil")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(DesignSystem.Colors.textSecondary)
                     }
                     .buttonStyle(PlainButtonStyle())
-                    
-                    Button(action: { showingDeleteAlert = true }) {
+                    .accessibilityLabel("Edit quote")
+
+                    Button(action: onRequestDelete) {
                         Image(systemName: "trash")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.red)
                     }
                     .buttonStyle(PlainButtonStyle())
+                    .accessibilityLabel("Delete quote")
                 }
             }
-            
-            HStack {
-                if let category = QuoteCategory(rawValue: quote.category ?? "") {
+
+            if let category = resolvedCategory {
+                HStack {
                     HStack(spacing: DesignSystem.Spacing.xs) {
                         Image(systemName: category.icon)
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(category.color)
-                        
-                        Text(category.rawValue)
+
+                        Text(category.displayName)
                             .font(DesignSystem.Typography.caption)
                             .fontWeight(.medium)
                             .foregroundColor(category.color)
@@ -330,9 +563,30 @@ struct ModernQuoteCard: View {
                         RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.sm)
                             .fill(category.color.opacity(0.1))
                     )
+
+                    Spacer()
                 }
-                
-                Spacer()
+            } else if let customCategory = customCategoryLabel {
+                HStack {
+                    HStack(spacing: DesignSystem.Spacing.xs) {
+                        Image(systemName: "tag.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(DesignSystem.Colors.accent)
+
+                        Text(customCategory)
+                            .font(DesignSystem.Typography.caption)
+                            .fontWeight(.medium)
+                            .foregroundColor(DesignSystem.Colors.accent)
+                    }
+                    .padding(.horizontal, DesignSystem.Spacing.sm)
+                    .padding(.vertical, DesignSystem.Spacing.xs)
+                    .background(
+                        RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.sm)
+                            .fill(DesignSystem.Colors.accent.opacity(0.1))
+                    )
+
+                    Spacer()
+                }
             }
         }
         .padding(DesignSystem.Spacing.lg)
@@ -344,122 +598,112 @@ struct ModernQuoteCard: View {
             }
         }
         .onTapGesture {
-            showingDetailView = true
+            onOpenDetail()
         }
         .contextMenu {
-            Button(action: shareQuote) {
+            Button(action: onShare) {
                 Label("Share", systemImage: "square.and.arrow.up")
             }
-            
-            Button(action: toggleFavorite) {
-                Label(quote.isFavorite ? "Remove from Favorites" : "Add to Favorites", 
-                      systemImage: quote.isFavorite ? "star.slash" : "star")
+
+            Button {
+                copyTextToClipboard(formattedQuoteText(for: quote))
+                lightHaptic()
+            } label: {
+                Label("Copy", systemImage: "doc.on.doc")
             }
-            
-            Button(action: { showingEditSheet = true }) {
+
+            Button(action: onToggleFavorite) {
+                Label(
+                    quote.isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                    systemImage: quote.isFavorite ? "star.slash" : "star"
+                )
+            }
+
+            Button(action: onEdit) {
                 Label("Edit", systemImage: "pencil")
             }
-            
+
             Divider()
-            
-            Button(role: .destructive, action: { showingDeleteAlert = true }) {
+
+            Button(role: .destructive, action: onRequestDelete) {
                 Label("Delete", systemImage: "trash")
             }
         }
-        .inkSlateSheet(isPresented: $showingEditSheet) {
-            ModernEditQuoteView(quote: quote)
-        }
-        .inkSlateSheet(isPresented: $showingDetailView) {
-            EnhancedModernQuoteDetailView(quote: quote)
-        }
-        .inkSlateSheet(item: $sharePayload) { payload in
-            PlatformShareSheet(items: payload.items)
-        }
-        .alert("Delete Quote", isPresented: $showingDeleteAlert) {
-            Button("Cancel", role: .cancel) { }
-            Button("Delete", role: .destructive) {
-                deleteQuote()
-            }
-        } message: {
-            Text("Are you sure you want to delete this quote? This action cannot be undone.")
-        }
-    }
-    
-    private func toggleFavorite() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            quote.isFavorite.toggle()
-            quote.modifiedDate = Date()
-        }
-        if !viewContext.inkSlateSave(module: "Quotes") {
-            viewContext.rollback()
-        }
-    }
-    
-    private func deleteQuote() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            viewContext.delete(quote)
-        }
-        if !viewContext.inkSlateSave(module: "Quotes") {
-            viewContext.rollback()
-        }
-    }
-    
-    private func shareQuote() {
-        let text = quote.text ?? ""
-        let author = quote.author ?? ""
-        let payload = author.isEmpty ? "“\(text)”" : "“\(text)” — \(author)"
-        sharePayload = QuoteSharePayload(items: [payload])
     }
 }
 
 // MARK: - Modern Empty Quotes View
+
 struct ModernEmptyQuotesView: View {
-    let category: QuoteCategory?
+    let filter: QuoteFilter
     var searchQuery: String = ""
-    
+
+    private var iconName: String {
+        if !searchQuery.isEmpty { return "magnifyingglass" }
+        return filter.icon
+    }
+
+    private var iconTint: Color {
+        if !searchQuery.isEmpty { return DesignSystem.Colors.accent }
+        return filter.color
+    }
+
     var body: some View {
         VStack(spacing: DesignSystem.Spacing.lg) {
             ZStack {
                 Circle()
-                    .fill((searchQuery.isEmpty ? (category?.color ?? DesignSystem.Colors.accent) : DesignSystem.Colors.accent).opacity(0.1))
+                    .fill(iconTint.opacity(0.1))
                     .frame(width: 80, height: 80)
-                
-                Image(systemName: searchQuery.isEmpty ? (category?.icon ?? "list.bullet") : "magnifyingglass")
+
+                Image(systemName: iconName)
                     .font(.system(size: 32, weight: .light))
-                    .foregroundColor(searchQuery.isEmpty ? (category?.color ?? DesignSystem.Colors.accent) : DesignSystem.Colors.accent)
+                    .foregroundColor(iconTint)
             }
-            
+
             VStack(spacing: DesignSystem.Spacing.sm) {
                 if !searchQuery.isEmpty {
                     Text("No matching quotes")
                         .font(DesignSystem.Typography.title2)
                         .fontWeight(.semibold)
                         .foregroundColor(DesignSystem.Colors.textPrimary)
-                    
+
                     Text("No quotes match \"\(searchQuery)\".")
                         .font(DesignSystem.Typography.body)
                         .foregroundColor(DesignSystem.Colors.textSecondary)
                         .multilineTextAlignment(.center)
-                } else if let category = category {
-                    Text("No \(category.rawValue.lowercased()) quotes yet")
-                        .font(DesignSystem.Typography.title2)
-                        .fontWeight(.semibold)
-                        .foregroundColor(DesignSystem.Colors.textPrimary)
-                    
-                    Text("Add your first \(category.rawValue.lowercased()) quote to get started")
-                        .font(DesignSystem.Typography.body)
-                        .foregroundColor(DesignSystem.Colors.textSecondary)
-                        .multilineTextAlignment(.center)
                 } else {
-                    Text("No quotes yet")
-                        .font(DesignSystem.Typography.title2)
-                        .fontWeight(.semibold)
-                        .foregroundColor(DesignSystem.Colors.textPrimary)
-                    
-                    Text("Add your first quote to get started")
-                        .font(DesignSystem.Typography.body)
-                        .foregroundColor(DesignSystem.Colors.textSecondary)
-                        .multilineTextAlignment(.center)
+                    switch filter {
+                    case .all:
+                        Text("No quotes yet")
+                            .font(DesignSystem.Typography.title2)
+                            .fontWeight(.semibold)
+                            .foregroundColor(DesignSystem.Colors.textPrimary)
+
+                        Text("Add your first quote to get started")
+                            .font(DesignSystem.Typography.body)
+                            .foregroundColor(DesignSystem.Colors.textSecondary)
+                            .multilineTextAlignment(.center)
+                    case .favorites:
+                        Text("No favorite quotes yet")
+                            .font(DesignSystem.Typography.title2)
+                            .fontWeight(.semibold)
+                            .foregroundColor(DesignSystem.Colors.textPrimary)
+
+                        Text("Tap the star on any quote to save it to your favorites")
+                            .font(DesignSystem.Typography.body)
+                            .foregroundColor(DesignSystem.Colors.textSecondary)
+                            .multilineTextAlignment(.center)
+                    case .category(let category):
+                        Text("No \(category.displayName.lowercased()) quotes yet")
+                            .font(DesignSystem.Typography.title2)
+                            .fontWeight(.semibold)
+                            .foregroundColor(DesignSystem.Colors.textPrimary)
+
+                        Text("Add your first \(category.displayName.lowercased()) quote to get started")
+                            .font(DesignSystem.Typography.body)
+                            .foregroundColor(DesignSystem.Colors.textSecondary)
+                            .multilineTextAlignment(.center)
+                    }
                 }
             }
         }
@@ -469,13 +713,21 @@ struct ModernEmptyQuotesView: View {
 }
 
 // MARK: - Modern Add Quote View
+
 struct ModernAddQuoteView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.managedObjectContext) private var viewContext
-    
+
     @State private var quoteText = ""
     @State private var author = ""
     @State private var selectedCategory: QuoteCategory = .motivation
+    @State private var isSaving = false
+    @FocusState private var focusedField: Field?
+
+    enum Field: Hashable {
+        case quote
+        case author
+    }
 
     private var trimmedQuoteText: String {
         quoteText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -484,7 +736,7 @@ struct ModernAddQuoteView: View {
     private var trimmedAuthor: String {
         author.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -494,55 +746,58 @@ struct ModernAddQuoteView: View {
                             .font(DesignSystem.Typography.title1)
                             .fontWeight(.bold)
                             .foregroundColor(DesignSystem.Colors.textPrimary)
-                        
+
                         Text("Share a meaningful quote that inspires you")
                             .font(DesignSystem.Typography.body)
                             .foregroundColor(DesignSystem.Colors.textSecondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    
+
                     VStack(spacing: DesignSystem.Spacing.lg) {
                         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
                             Text("Quote")
                                 .font(DesignSystem.Typography.callout)
                                 .fontWeight(.medium)
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
-                            
-                            ModernTaskTextField(
+
+                            FocusableModernTaskTextField(
                                 text: $quoteText,
                                 placeholder: "Enter your quote here...",
-                                isFocused: .constant(false),
-                                isMultiline: true
+                                isMultiline: true,
+                                focusTag: Field.quote,
+                                focusedField: $focusedField
                             )
                             .frame(minHeight: 120)
                         }
-                        
+
                         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
-                            Text("Author")
+                            Text("Author (optional)")
                                 .font(DesignSystem.Typography.callout)
                                 .fontWeight(.medium)
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
-                            
-                            ModernTaskTextField(
+
+                            FocusableModernTaskTextField(
                                 text: $author,
-                                placeholder: "Enter author name",
-                                isFocused: .constant(false),
-                                isMultiline: false
+                                placeholder: "Enter author name (optional)",
+                                isMultiline: false,
+                                focusTag: Field.author,
+                                focusedField: $focusedField
                             )
                         }
-                        
+
                         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
                             Text("Category")
                                 .font(DesignSystem.Typography.callout)
                                 .fontWeight(.medium)
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
-                            
+
                             Picker("Category", selection: $selectedCategory) {
                                 ForEach(QuoteCategory.allCases, id: \.self) { category in
                                     HStack {
                                         Image(systemName: category.icon)
-                                        Text(category.rawValue)
-                                    }.tag(category)
+                                        Text(category.displayName)
+                                    }
+                                    .tag(category)
                                 }
                             }
                             .pickerStyle(.menu)
@@ -563,48 +818,76 @@ struct ModernAddQuoteView: View {
                     }
                     .foregroundColor(DesignSystem.Colors.textSecondary)
                 }
-                
+
                 ToolbarItem(placement: .primaryAction) {
                     Button("Save") {
                         saveQuote()
                     }
                     .fontWeight(.semibold)
                     .foregroundColor(DesignSystem.Colors.accent)
-                    .disabled(trimmedQuoteText.isEmpty || trimmedAuthor.isEmpty)
+                    .disabled(trimmedQuoteText.isEmpty || isSaving)
                 }
+            }
+            .onAppear {
+                focusedField = .quote
             }
         }
     }
-    
+
     private func saveQuote() {
-        guard !trimmedQuoteText.isEmpty && !trimmedAuthor.isEmpty else { return }
+        guard !isSaving, !trimmedQuoteText.isEmpty else { return }
+        isSaving = true
 
         let newQuote = Quote(context: viewContext)
         newQuote.id = UUID()
         newQuote.text = trimmedQuoteText
-        newQuote.author = trimmedAuthor
+        newQuote.author = trimmedAuthor.isEmpty ? nil : trimmedAuthor
         newQuote.category = selectedCategory.rawValue
         newQuote.createdDate = Date()
         newQuote.modifiedDate = Date()
         newQuote.isFavorite = false
-        
-        if viewContext.inkSlateSave(module: "Quotes", retry: { saveQuote() }) {
+
+        if viewContext.inkSlateSave(module: "Quotes") {
+            lightHaptic()
             dismiss()
         } else {
-            viewContext.rollback()
+            viewContext.delete(newQuote)
+            isSaving = false
         }
     }
 }
 
 // MARK: - Modern Edit Quote View
+
 struct ModernEditQuoteView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.managedObjectContext) private var viewContext
-    
-    let quote: Quote
+
+    @ObservedObject var quote: Quote
     @State private var quoteText: String
     @State private var author: String
-    @State private var selectedCategory: QuoteCategory
+    @State private var selectedCategory: EditableCategory
+    @State private var isSaving = false
+    @FocusState private var focusedField: Field?
+
+    private let preservedCustomCategory: String?
+
+    enum Field: Hashable {
+        case quote
+        case author
+    }
+
+    private enum EditableCategory: Hashable {
+        case preset(QuoteCategory)
+        case custom(String)
+
+        var storedValue: String {
+            switch self {
+            case .preset(let category): return category.rawValue
+            case .custom(let value): return value
+            }
+        }
+    }
 
     private var trimmedQuoteText: String {
         quoteText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -613,14 +896,29 @@ struct ModernEditQuoteView: View {
     private var trimmedAuthor: String {
         author.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    
+
+    private var isQuoteValid: Bool {
+        !quote.isDeleted && quote.managedObjectContext != nil
+    }
+
     init(quote: Quote) {
         self.quote = quote
         self._quoteText = State(initialValue: quote.text ?? "")
         self._author = State(initialValue: quote.author ?? "")
-        self._selectedCategory = State(initialValue: QuoteCategory(rawValue: quote.category ?? "") ?? .motivation)
+
+        if let normalized = QuoteCategory(normalized: quote.category) {
+            self.preservedCustomCategory = nil
+            self._selectedCategory = State(initialValue: .preset(normalized))
+        } else if let raw = quote.category?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty {
+            self.preservedCustomCategory = raw
+            self._selectedCategory = State(initialValue: .custom(raw))
+        } else {
+            self.preservedCustomCategory = nil
+            self._selectedCategory = State(initialValue: .preset(.motivation))
+        }
     }
-    
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -630,55 +928,66 @@ struct ModernEditQuoteView: View {
                             .font(DesignSystem.Typography.title1)
                             .fontWeight(.bold)
                             .foregroundColor(DesignSystem.Colors.textPrimary)
-                        
+
                         Text("Update your quote details")
                             .font(DesignSystem.Typography.body)
                             .foregroundColor(DesignSystem.Colors.textSecondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    
+
                     VStack(spacing: DesignSystem.Spacing.lg) {
                         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
                             Text("Quote")
                                 .font(DesignSystem.Typography.callout)
                                 .fontWeight(.medium)
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
-                            
-                            ModernTaskTextField(
+
+                            FocusableModernTaskTextField(
                                 text: $quoteText,
                                 placeholder: "Enter your quote here...",
-                                isFocused: .constant(false),
-                                isMultiline: true
+                                isMultiline: true,
+                                focusTag: Field.quote,
+                                focusedField: $focusedField
                             )
                             .frame(minHeight: 120)
                         }
-                        
+
                         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
-                            Text("Author")
+                            Text("Author (optional)")
                                 .font(DesignSystem.Typography.callout)
                                 .fontWeight(.medium)
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
-                            
-                            ModernTaskTextField(
+
+                            FocusableModernTaskTextField(
                                 text: $author,
-                                placeholder: "Enter author name",
-                                isFocused: .constant(false),
-                                isMultiline: false
+                                placeholder: "Enter author name (optional)",
+                                isMultiline: false,
+                                focusTag: Field.author,
+                                focusedField: $focusedField
                             )
                         }
-                        
+
                         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
                             Text("Category")
                                 .font(DesignSystem.Typography.callout)
                                 .fontWeight(.medium)
                                 .foregroundColor(DesignSystem.Colors.textPrimary)
-                            
+
                             Picker("Category", selection: $selectedCategory) {
+                                if let custom = preservedCustomCategory {
+                                    HStack {
+                                        Image(systemName: "tag.fill")
+                                        Text(custom)
+                                    }
+                                    .tag(EditableCategory.custom(custom))
+                                }
+
                                 ForEach(QuoteCategory.allCases, id: \.self) { category in
                                     HStack {
                                         Image(systemName: category.icon)
-                                        Text(category.rawValue)
-                                    }.tag(category)
+                                        Text(category.displayName)
+                                    }
+                                    .tag(EditableCategory.preset(category))
                                 }
                             }
                             .pickerStyle(.menu)
@@ -699,67 +1008,107 @@ struct ModernEditQuoteView: View {
                     }
                     .foregroundColor(DesignSystem.Colors.textSecondary)
                 }
-                
+
                 ToolbarItem(placement: .primaryAction) {
                     Button("Save") {
                         saveChanges()
                     }
                     .fontWeight(.semibold)
                     .foregroundColor(DesignSystem.Colors.accent)
-                    .disabled(trimmedQuoteText.isEmpty || trimmedAuthor.isEmpty)
+                    .disabled(!isQuoteValid || trimmedQuoteText.isEmpty || isSaving)
+                }
+            }
+            .onAppear {
+                if !isQuoteValid {
+                    dismiss()
+                } else {
+                    focusedField = .quote
+                }
+            }
+            .onChange(of: quote.isDeleted) { _, deleted in
+                if deleted {
+                    dismiss()
                 }
             }
         }
     }
-    
+
     private func saveChanges() {
-        guard !trimmedQuoteText.isEmpty && !trimmedAuthor.isEmpty else { return }
+        guard !isSaving, isQuoteValid, !trimmedQuoteText.isEmpty else { return }
+        isSaving = true
+
+        let oldText = quote.text
+        let oldAuthor = quote.author
+        let oldCategory = quote.category
+        let oldModifiedDate = quote.modifiedDate
 
         quote.text = trimmedQuoteText
-        quote.author = trimmedAuthor
-        quote.category = selectedCategory.rawValue
+        quote.author = trimmedAuthor.isEmpty ? nil : trimmedAuthor
+        quote.category = selectedCategory.storedValue
         quote.modifiedDate = Date()
-        
-        if viewContext.inkSlateSave(module: "Quotes", retry: { saveChanges() }) {
+
+        if viewContext.inkSlateSave(module: "Quotes") {
+            lightHaptic()
             dismiss()
         } else {
-            viewContext.rollback()
+            quote.text = oldText
+            quote.author = oldAuthor
+            quote.category = oldCategory
+            quote.modifiedDate = oldModifiedDate
+            isSaving = false
         }
     }
 }
 
 // MARK: - Enhanced Modern Quote Detail View
+
 struct EnhancedModernQuoteDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.managedObjectContext) private var viewContext
-    
+
     @ObservedObject var quote: Quote
     @State private var showingEditSheet = false
     @State private var showingDeleteAlert = false
-    
+    @State private var didCopy = false
+    @State private var copyFeedbackTask: Task<Void, Never>?
+
+    private var trimmedAuthor: String {
+        (quote.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var shareText: String {
+        formattedQuoteText(for: quote)
+    }
+
+    private var isQuoteValid: Bool {
+        !quote.isDeleted && quote.managedObjectContext != nil
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: DesignSystem.Spacing.xl) {
-                    let resolvedCategory = QuoteCategory(rawValue: quote.category ?? "")
+                    let resolvedCategory = QuoteCategory(normalized: quote.category)
+                    let trimmedRawCategory = (quote.category ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
                     HStack {
                         if let category = resolvedCategory {
                             ZStack {
                                 Circle()
                                     .fill(category.color.opacity(0.1))
                                     .frame(width: 60, height: 60)
-                                
+
                                 Image(systemName: category.icon)
                                     .font(.system(size: 28, weight: .semibold))
                                     .foregroundColor(category.color)
                             }
-                            
+
                             VStack(alignment: .leading, spacing: DesignSystem.Spacing.xs) {
-                                Text(category.rawValue)
+                                Text(category.displayName)
                                     .font(DesignSystem.Typography.title3)
                                     .fontWeight(.semibold)
                                     .foregroundColor(DesignSystem.Colors.textPrimary)
-                                
+
                                 Text("Quote Category")
                                     .font(DesignSystem.Typography.caption)
                                     .foregroundColor(DesignSystem.Colors.textSecondary)
@@ -769,42 +1118,46 @@ struct EnhancedModernQuoteDetailView: View {
                                 Circle()
                                     .fill(DesignSystem.Colors.accent.opacity(0.1))
                                     .frame(width: 60, height: 60)
-                                
+
                                 Image(systemName: "quote.bubble")
                                     .font(.system(size: 28, weight: .semibold))
                                     .foregroundColor(DesignSystem.Colors.accent)
                             }
-                            
+
                             VStack(alignment: .leading, spacing: DesignSystem.Spacing.xs) {
-                                Text((quote.category ?? "").isEmpty ? "Uncategorized" : (quote.category ?? "Uncategorized"))
+                                Text(trimmedRawCategory.isEmpty ? "Uncategorized" : trimmedRawCategory)
                                     .font(DesignSystem.Typography.title3)
                                     .fontWeight(.semibold)
                                     .foregroundColor(DesignSystem.Colors.textPrimary)
-                                
+
                                 Text("Quote Category")
                                     .font(DesignSystem.Typography.caption)
                                     .foregroundColor(DesignSystem.Colors.textSecondary)
                             }
                         }
-                        
+
                         Spacer()
-                        
-                        Button(action: toggleFavorite) {
+
+                        Button {
+                            toggleFavoriteSafely(quote, in: viewContext)
+                        } label: {
                             Image(systemName: quote.isFavorite ? "star.fill" : "star")
                                 .font(.system(size: 24, weight: .semibold))
                                 .foregroundColor(quote.isFavorite ? .yellow : DesignSystem.Colors.textSecondary)
                         }
                         .buttonStyle(PlainButtonStyle())
+                        .disabled(!isQuoteValid)
+                        .accessibilityLabel(quote.isFavorite ? "Remove from favorites" : "Add to favorites")
                     }
                     .padding(DesignSystem.Spacing.lg)
                     .minimalistCard(.outlined)
-                    
+
                     VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
                         Text("Quote")
                             .font(DesignSystem.Typography.callout)
                             .fontWeight(.semibold)
                             .foregroundColor(DesignSystem.Colors.textSecondary)
-                        
+
                         Text("\"\(quote.text ?? "")\"")
                             .font(DesignSystem.Typography.title2)
                             .fontWeight(.medium)
@@ -812,67 +1165,71 @@ struct EnhancedModernQuoteDetailView: View {
                             .multilineTextAlignment(.leading)
                             .lineLimit(nil)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(DesignSystem.Spacing.lg)
                     .minimalistCard(.outlined)
-                    
-                    VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
-                        Text("Author")
-                            .font(DesignSystem.Typography.callout)
-                            .fontWeight(.semibold)
-                            .foregroundColor(DesignSystem.Colors.textSecondary)
-                        
-                        HStack {
-                            Image(systemName: "person.circle.fill")
-                                .font(.system(size: 24))
-                                .foregroundColor(DesignSystem.Colors.accent)
-                            
-                            Text(quote.author ?? "")
-                                .font(DesignSystem.Typography.body)
-                                .fontWeight(.medium)
-                                .foregroundColor(DesignSystem.Colors.textPrimary)
+
+                    if !trimmedAuthor.isEmpty {
+                        VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
+                            Text("Author")
+                                .font(DesignSystem.Typography.callout)
+                                .fontWeight(.semibold)
+                                .foregroundColor(DesignSystem.Colors.textSecondary)
+
+                            HStack {
+                                Image(systemName: "person.circle.fill")
+                                    .font(.system(size: 24))
+                                    .foregroundColor(DesignSystem.Colors.accent)
+
+                                Text(trimmedAuthor)
+                                    .font(DesignSystem.Typography.body)
+                                    .fontWeight(.medium)
+                                    .foregroundColor(DesignSystem.Colors.textPrimary)
+                            }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(DesignSystem.Spacing.lg)
+                        .minimalistCard(.outlined)
                     }
-                    .padding(DesignSystem.Spacing.lg)
-                    .minimalistCard(.outlined)
-                    
+
                     VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
                         Text("Information")
                             .font(DesignSystem.Typography.callout)
                             .fontWeight(.semibold)
                             .foregroundColor(DesignSystem.Colors.textSecondary)
-                        
+
                         VStack(spacing: DesignSystem.Spacing.sm) {
                             HStack {
                                 Image(systemName: "calendar")
                                     .font(.system(size: 16))
                                     .foregroundColor(DesignSystem.Colors.textSecondary)
                                     .frame(width: 24)
-                                
+
                                 Text("Added on")
                                     .font(DesignSystem.Typography.body)
                                     .foregroundColor(DesignSystem.Colors.textSecondary)
-                                
+
                                 Spacer()
-                                
+
                                 Text(quote.createdDate ?? Date(), style: .date)
                                     .font(DesignSystem.Typography.body)
                                     .foregroundColor(DesignSystem.Colors.textPrimary)
                             }
-                            
+
                             Divider()
-                            
+
                             HStack {
                                 Image(systemName: "clock")
                                     .font(.system(size: 16))
                                     .foregroundColor(DesignSystem.Colors.textSecondary)
                                     .frame(width: 24)
-                                
+
                                 Text("Time")
                                     .font(DesignSystem.Typography.body)
                                     .foregroundColor(DesignSystem.Colors.textSecondary)
-                                
+
                                 Spacer()
-                                
+
                                 Text(quote.createdDate ?? Date(), style: .time)
                                     .font(DesignSystem.Typography.body)
                                     .foregroundColor(DesignSystem.Colors.textPrimary)
@@ -881,8 +1238,52 @@ struct EnhancedModernQuoteDetailView: View {
                     }
                     .padding(DesignSystem.Spacing.lg)
                     .minimalistCard(.outlined)
-                    
+
                     VStack(spacing: DesignSystem.Spacing.sm) {
+                        HStack(spacing: DesignSystem.Spacing.sm) {
+                            Button {
+                                copyQuote()
+                            } label: {
+                                HStack {
+                                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 16, weight: .semibold))
+                                    Text(didCopy ? "Copied" : "Copy")
+                                        .font(DesignSystem.Typography.callout)
+                                        .fontWeight(.semibold)
+                                }
+                                .foregroundColor(DesignSystem.Colors.textPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, DesignSystem.Spacing.md)
+                                .background(DesignSystem.Colors.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md)
+                                        .stroke(DesignSystem.Colors.border, lineWidth: 1)
+                                )
+                                .cornerRadius(DesignSystem.CornerRadius.md)
+                            }
+                            .buttonStyle(PlainButtonStyle())
+
+                            ShareLink(item: shareText) {
+                                HStack {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .font(.system(size: 16, weight: .semibold))
+                                    Text("Share")
+                                        .font(DesignSystem.Typography.callout)
+                                        .fontWeight(.semibold)
+                                }
+                                .foregroundColor(DesignSystem.Colors.textPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, DesignSystem.Spacing.md)
+                                .background(DesignSystem.Colors.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md)
+                                        .stroke(DesignSystem.Colors.border, lineWidth: 1)
+                                )
+                                .cornerRadius(DesignSystem.CornerRadius.md)
+                            }
+                            .buttonStyle(PlainButtonStyle())
+                        }
+
                         Button(action: { showingEditSheet = true }) {
                             HStack {
                                 Image(systemName: "pencil")
@@ -900,7 +1301,8 @@ struct EnhancedModernQuoteDetailView: View {
                             )
                         }
                         .buttonStyle(PlainButtonStyle())
-                        
+                        .disabled(!isQuoteValid)
+
                         Button(action: { showingDeleteAlert = true }) {
                             HStack {
                                 Image(systemName: "trash")
@@ -922,6 +1324,7 @@ struct EnhancedModernQuoteDetailView: View {
                             )
                         }
                         .buttonStyle(PlainButtonStyle())
+                        .disabled(!isQuoteValid)
                     }
                     .padding(.horizontal, DesignSystem.Spacing.lg)
                 }
@@ -951,24 +1354,37 @@ struct EnhancedModernQuoteDetailView: View {
         } message: {
             Text("Are you sure you want to delete this quote? This action cannot be undone.")
         }
-    }
-    
-    private func toggleFavorite() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            quote.isFavorite.toggle()
-            quote.modifiedDate = Date()
+        .onChange(of: quote.isDeleted) { _, deleted in
+            if deleted {
+                dismiss()
+            }
         }
-        if !viewContext.inkSlateSave(module: "Quotes") {
-            viewContext.rollback()
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
         }
     }
-    
+
+    private func copyQuote() {
+        copyTextToClipboard(shareText)
+        lightHaptic()
+        withAnimation(.easeInOut(duration: 0.15)) {
+            didCopy = true
+        }
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.15)) {
+                didCopy = false
+            }
+        }
+    }
+
     private func deleteQuote() {
-        viewContext.delete(quote)
-        if viewContext.inkSlateSave(module: "Quotes") {
+        if deleteQuoteSafely(quote, in: viewContext) {
+            lightHaptic()
             dismiss()
-        } else {
-            viewContext.rollback()
         }
     }
 }

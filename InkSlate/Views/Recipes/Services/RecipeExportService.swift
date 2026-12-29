@@ -14,12 +14,23 @@ struct RecipeExportService {
             text += "\(description)\n\n"
         }
         
-        text += "Category: \(recipe.cuisine ?? "Uncategorized")\n"
-        text += "Rating: \(recipe.rating)/5\n"
-        text += "Prep Time: \(recipe.prepTime) minutes\n"
-        text += "Cook Time: \(recipe.cookTime) minutes\n"
-        if let servings = recipe.servings {
+        let category = (recipe.cuisine ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        text += "Category: \(category.isEmpty ? "Uncategorized" : category)\n"
+        if recipe.rating > 0 {
+            text += "Rating: \(recipe.rating)/5\n"
+        }
+        if recipe.prepTime > 0 {
+            text += "Prep Time: \(recipe.prepTime) minutes\n"
+        }
+        if recipe.cookTime > 0 {
+            text += "Cook Time: \(recipe.cookTime) minutes\n"
+        }
+        if let servings = recipe.servings?.trimmingCharacters(in: .whitespacesAndNewlines), !servings.isEmpty {
             text += "Servings: \(servings)\n"
+        }
+        let dietaryTags = recipe.dietaryTagsSet.map(\.rawValue).sorted()
+        if !dietaryTags.isEmpty {
+            text += "Dietary: \(dietaryTags.joined(separator: ", "))\n"
         }
         if let videoURL = recipe.videoURL, !videoURL.isEmpty {
             text += "Video: \(videoURL)\n"

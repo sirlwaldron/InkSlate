@@ -1,13 +1,61 @@
 import Foundation
 
 enum JournalPromptLibrary {
-    static func randomPrompt(for kind: JournalPromptKind) -> String {
+    /// Returns today's prompt deterministically from the local calendar date (`YYYY-MM-DD`)
+    /// so the Daily Prompt stays consistent across visits all day.
+    static func dailyPrompt(for kind: JournalPromptKind, date: Date = Date()) -> String {
+        let list = prompts(for: kind)
+        guard !list.isEmpty else { return fallbackPrompt(for: kind) }
+        let dayKey = JournalDailyDefaults.localDayKey(for: date)
+        let seed: String
         switch kind {
         case .dailyReflection:
-            return dailyReflection.randomElement() ?? "What did you learn today?"
+            seed = "daily:\(dayKey)"
         case .deepExistential:
-            return deepExistential.randomElement() ?? "What truth are you avoiding saying out loud?"
+            seed = "deep:\(dayKey)"
         }
+        let index = Int(stableHash64(seed) % UInt64(list.count))
+        return list[index]
+    }
+
+    /// Returns a random prompt for the given kind, excluding `current` when possible so Refresh always changes.
+    static func randomPrompt(for kind: JournalPromptKind, excluding current: String? = nil) -> String {
+        let list = prompts(for: kind)
+        guard !list.isEmpty else { return fallbackPrompt(for: kind) }
+        if let current, list.count > 1 {
+            let candidates = list.filter { $0 != current }
+            if let picked = candidates.randomElement() {
+                return picked
+            }
+        }
+        return list.randomElement() ?? fallbackPrompt(for: kind)
+    }
+
+    static func prompts(for kind: JournalPromptKind) -> [String] {
+        switch kind {
+        case .dailyReflection:
+            return dailyReflection
+        case .deepExistential:
+            return deepExistential
+        }
+    }
+
+    private static func fallbackPrompt(for kind: JournalPromptKind) -> String {
+        switch kind {
+        case .dailyReflection:
+            return "What did you learn today?"
+        case .deepExistential:
+            return "What truth are you avoiding saying out loud?"
+        }
+    }
+
+    private static func stableHash64(_ value: String) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in value.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return hash
     }
 
     static let dailyReflection: [String] = [
@@ -31,7 +79,6 @@ enum JournalPromptLibrary {
         "How did your body feel today?",
         "What did you consume today that nourished you?",
         "What did you consume that drained you?",
-        "How kind were you to yourself today?",
         "What did today reveal about your current season of life?",
         "What are you carrying into tomorrow that you don't need to?",
         "What did you learn about your capacity today?",
@@ -62,13 +109,11 @@ enum JournalPromptLibrary {
         "How would you want to spend tomorrow if you had zero obligations?",
         "What would make tomorrow better than today?",
         "What do you want to practice tomorrow?",
-        "What are you planning to do differently tomorrow?",
+        "What's one thing you want to do differently tomorrow?",
         "What do you want to create or build tomorrow?",
         "What conversation do you want to have tomorrow?",
-        "What's one thing you want to do differently tomorrow?",
         "What do you want tomorrow to feel like?",
         "What are you hoping for tomorrow?",
-        "What are you worried about for tomorrow?",
         "What small goal do you want to hit tomorrow?",
         "How do you want to move tomorrow?",
         "What do you want to eat or consume tomorrow?",
@@ -78,7 +123,7 @@ enum JournalPromptLibrary {
         "How do you want to spend your free time tomorrow?",
         "What habit do you want to start tomorrow?",
         "What do you want to let go of before tomorrow starts?",
-        "How do you want to treat yourself tomorrow?",
+        "How will you practice self-compassion tomorrow?",
         "What challenge are you ready to face tomorrow?",
         "What are you committed to tomorrow?",
         "How do you want others to feel around you tomorrow?",
@@ -86,16 +131,13 @@ enum JournalPromptLibrary {
         "What are you excited about for tomorrow?",
         "What do you want to learn tomorrow?",
         "How do you want to show up tomorrow?",
-        "What conversation are you preparing for tomorrow?",
         "What do you want to be more intentional about tomorrow?",
         "How will you know tomorrow was successful?",
         "What are you willing to try tomorrow?",
         "What do you want to protect tomorrow?",
-        "What do you want to release before tomorrow?",
         "How do you want to feel in your body tomorrow?",
         "What risks do you want to take tomorrow?",
         "What do you want to appreciate about tomorrow?",
-        "How will you practice self-compassion tomorrow?",
         "What are you choosing to focus on tomorrow?",
         "What do you want to give tomorrow?",
         "What do you want to receive tomorrow?",
@@ -140,7 +182,6 @@ enum JournalPromptLibrary {
         "Write about a belief you were raised with that you've since rejected.",
         "What would happen if you stopped playing small?",
         "Describe the moments when you felt seen by life itself.",
-        "What is the story you tell yourself about why you're not enough?",
         "Write about a person whose forgiveness you still need.",
         "What needs are you not allowing yourself to have?",
         "Describe what freedom would actually feel like for you.",
@@ -150,7 +191,6 @@ enum JournalPromptLibrary {
         "Describe the relationship between your thoughts and your pain.",
         "What would you do if you had already failed?",
         "Write about someone you've outgrown and what that feels like.",
-        "What are you protecting yourself from by staying small?",
         "Describe a moment when you chose yourself.",
         "What generational patterns are you trying to break?",
         "Write about what unconditional love means to you now.",
@@ -158,10 +198,7 @@ enum JournalPromptLibrary {
         "What do you want people to know about your struggle?",
         "Describe the difference between self-care and avoiding feelings.",
         "What would it take for you to trust yourself?",
-        "Write about the masks you wear and who you are underneath them.",
-        "What are you ready to stop carrying?",
         "Describe a time you felt the weight of expectations that weren't yours.",
-        "What do you want to be remembered for?",
         "Write about your relationship with control.",
         "What does healing actually look like in your life?",
         "Describe the parts of yourself you're learning to love.",
@@ -181,22 +218,18 @@ enum JournalPromptLibrary {
         "Write about your relationship with failure.",
         "What would it mean to truly honor yourself?",
         "Describe the conversations you wish you'd had.",
-        "What is your body trying to tell you?",
         "Write about what you're choosing every single day.",
         "What would happen if you let people see your darkness?",
-        "Describe a time you felt your own resilience.",
         "What patterns in relationships keep showing up?",
         "Write about what you need to grieve to move forward.",
         "What are you learning about yourself right now?",
         "Describe your relationship with your own voice.",
         "What would freedom actually cost you?",
-        "Write about what you're building inside yourself.",
         "What do you want to stop explaining?",
         "Describe the moment you realized you had a choice.",
         "What are you becoming through this pain?",
         "Write about the stories you keep telling yourself.",
         "What does it mean to belong to yourself?",
-        "Describe your relationship with time running out.",
         "What have you learned about yourself by being hurt?",
         "Write about what you're protecting by staying guarded.",
         "What truth would set you free?",
@@ -206,4 +239,3 @@ enum JournalPromptLibrary {
         "What do you want your life to mean?"
     ]
 }
-

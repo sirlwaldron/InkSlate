@@ -2,22 +2,33 @@ import SwiftUI
 import Combine
 
 // MARK: - Daily Quote Service
+
 @MainActor
 class DailyQuoteService: ObservableObject {
+    static let shared = DailyQuoteService()
+
     @Published var currentQuote: DailyQuote?
-    @Published var isLoading = false
-    
+
     private let userDefaults = UserDefaults.standard
     private let cloudStore = NSUbiquitousKeyValueStore.default
-    private let lastQuoteDateKey = "lastQuoteDate"
-    private let currentQuoteIdKey = "currentQuoteId"
-    /// Stable identity of the current quote (its text + author). The old `currentQuoteId` was an index
-    /// into `quotes`, so adding/reordering quotes in an update silently changed today's quote.
-    private let currentQuoteKeyKey = "currentQuoteKey"
+
+    /// Manual refresh override keys (local calendar day `YYYY-MM-DD`, quote stable key, and write timestamp).
+    /// Default daily quotes are computed deterministically from the local day key so all synced devices
+    /// match naturally at midnight without writing to iCloud KVS or racing across devices.
+    private let overrideDayKey = "dailyQuoteOverrideDay"
+    private let overrideQuoteKey = "dailyQuoteOverrideKey"
+    private let overrideUpdatedAtKey = "dailyQuoteOverrideUpdatedAt"
+
     private var cloudStoreObserver: NSObjectProtocol?
     private var lifecycleObservers: [NSObjectProtocol] = []
-    
-    private let quotes = [
+
+    private struct ManualOverride {
+        let dayKey: String
+        let quoteKey: String
+        let updatedAt: TimeInterval
+    }
+
+    private static let quotes: [DailyQuote] = [
         DailyQuote(text: "You only live once, but if you do it right, once is enough.", author: "Mae West", category: "Life"),
         DailyQuote(text: "Dream as if you'll live forever. Live as if you'll die today.", author: "James Dean", category: "Life"),
         DailyQuote(text: "I got loyalty, got royalty inside my DNA.", author: "Kendrick Lamar", category: "Music"),
@@ -167,7 +178,6 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "If you win, you live. If you lose, you die. If you don't fight, you can't win.", author: "Eren Yeager", category: "Fighting"),
         DailyQuote(text: "In this world, there are things you can't back down on.", author: "Kenshin Himura", category: "Principles"),
         DailyQuote(text: "A lesson learned the hard way is the lesson that sticks.", author: "Roronoa Zoro", category: "Learning"),
-        DailyQuote(text: "The weak are destined to lie beneath the boots of the strong.", author: "Aizen Sosuke", category: "Power"),
         DailyQuote(text: "You don't have to be fearless. Just don't let fear stop you.", author: "The Princess Diaries", category: "Courage"),
         DailyQuote(text: "You can't change the world without getting your hands dirty.", author: "Lelouch vi Britannia", category: "Action"),
         DailyQuote(text: "If you don't take risks, you can't create a future.", author: "Monkey D. Luffy", category: "Risk"),
@@ -195,7 +205,6 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "You never know how strong you are until being strong is your only choice.", author: "Bob Marley", category: "Strength"),
         DailyQuote(text: "Every man's got a breaking point.", author: "Sergeant Barnes, Platoon", category: "Limits"),
         DailyQuote(text: "The things you own end up owning you.", author: "Tyler Durden", category: "Materialism"),
-        DailyQuote(text: "You cannot kill what you did not create.", author: "Avenged Sevenfold", category: "Existence"),
         DailyQuote(text: "There's bravery in being soft.", author: "Anonymous", category: "Vulnerability"),
         DailyQuote(text: "When you change the way you look at things, the things you look at change.", author: "Wayne Dyer", category: "Perspective"),
         DailyQuote(text: "A man who fears suffering is already suffering from what he fears.", author: "Michel de Montaigne", category: "Fear"),
@@ -221,11 +230,9 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "A lesson in chasing dreams: if you don't run, you'll never get there.", author: "Anonymous", category: "Dreams"),
         DailyQuote(text: "Power comes in response to a need, not a desire.", author: "Goku", category: "Power"),
         DailyQuote(text: "When you give up, that's when the game is over.", author: "Misaki Ayuzawa", category: "Persistence"),
-        DailyQuote(text: "All we have to decide is what to do with the time that is given us.", author: "Gandalf", category: "Time"),
         DailyQuote(text: "There's no place for a lone wolf in a pack.", author: "Shanks, One Piece", category: "Community"),
         DailyQuote(text: "The only limits that exist are the ones in your own mind.", author: "Anonymous", category: "Limits"),
         DailyQuote(text: "To be number one, you have to be odd.", author: "Dr. Seuss", category: "Uniqueness"),
-        DailyQuote(text: "People die when they are killed.", author: "Shirō Emiya", category: "Logic"),
         DailyQuote(text: "Don't wish it were easier; wish you were better.", author: "Jim Rohn", category: "Growth"),
         DailyQuote(text: "Love is the only force strong enough to turn an enemy into a friend.", author: "Martin Luther King Jr.", category: "Love"),
         DailyQuote(text: "Even if it's a little, you have to keep moving forward.", author: "Connie Springer", category: "Progress"),
@@ -235,12 +242,10 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "Love doesn't need to be perfect; it just needs to be honest.", author: "Anonymous", category: "Love"),
         DailyQuote(text: "When you stand for nothing, you'll fall for anything.", author: "Alexander Hamilton", category: "Principles"),
         DailyQuote(text: "You can't live your life for other people.", author: "Nicholas Sparks", category: "Authenticity"),
-        DailyQuote(text: "A lesson without pain is meaningless.", author: "Edward Elric", category: "Learning"),
         DailyQuote(text: "Fear cuts deeper than swords.", author: "Arya Stark", category: "Fear"),
         DailyQuote(text: "If you don't fight for what you want, don't cry for what you lose.", author: "Naruto Uzumaki", category: "Action"),
         DailyQuote(text: "Sometimes you have to take a leap of faith first. The trust part comes later.", author: "Batman", category: "Faith"),
         DailyQuote(text: "A man who has friends must himself be friendly.", author: "Proverbs 18:24", category: "Friendship"),
-        DailyQuote(text: "Happiness is a warm gun.", author: "The Beatles", category: "Happiness"),
         DailyQuote(text: "No one saves us but ourselves.", author: "Buddha", category: "Self-Reliance"),
         DailyQuote(text: "A dream is not reality, but who's to say which is which?", author: "Alice Kingsleigh", category: "Reality"),
         DailyQuote(text: "Never let success get to your head, and never let failure get to your heart.", author: "Drake", category: "Balance"),
@@ -261,7 +266,6 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "Don't let the noise of others' opinions drown out your inner voice.", author: "Steve Jobs", category: "Authenticity"),
         DailyQuote(text: "The world's not perfect, but it's trying.", author: "Roy Mustang", category: "Hope"),
         DailyQuote(text: "It is our choices that show what we truly are.", author: "Albus Dumbledore", category: "Choice"),
-        DailyQuote(text: "We all float down here.", author: "Pennywise", category: "Horror"),
         DailyQuote(text: "Pain is weakness leaving the body.", author: "US Marines", category: "Strength"),
         DailyQuote(text: "Wisdom is learning what to overlook.", author: "William James", category: "Wisdom"),
         DailyQuote(text: "It's not whether you get knocked down, it's whether you get up.", author: "Vince Lombardi", category: "Resilience"),
@@ -295,7 +299,6 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "The only thing stronger than fear is hope.", author: "President Snow", category: "Hope"),
         DailyQuote(text: "A calm sea never made a good sailor.", author: "Anonymous", category: "Growth"),
         DailyQuote(text: "You'll never walk alone.", author: "Liverpool FC Anthem", category: "Support"),
-        DailyQuote(text: "Fear is freedom! Subjugation is liberation!", author: "Satsuki Kiryuuin", category: "Freedom"),
         DailyQuote(text: "It's not over until I win.", author: "Les Brown", category: "Persistence"),
         DailyQuote(text: "You can't change fate, but you can challenge it.", author: "Naruto", category: "Fate"),
         DailyQuote(text: "Do not pity the dead, Harry. Pity the living.", author: "Dumbledore", category: "Life"),
@@ -303,7 +306,6 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "My past does not define me.", author: "Anonymous", category: "Identity"),
         DailyQuote(text: "I'm still learning.", author: "Michelangelo", category: "Learning"),
         DailyQuote(text: "Keep moving forward.", author: "Walt Disney", category: "Progress"),
-        DailyQuote(text: "Let the past die. Kill it if you have to.", author: "Kylo Ren", category: "Past"),
         DailyQuote(text: "Faith is taking the first step even when you don't see the whole staircase.", author: "Martin Luther King Jr.", category: "Faith"),
         DailyQuote(text: "The higher you climb, the colder it gets.", author: "Anonymous", category: "Success"),
         DailyQuote(text: "In war, victory. In peace, vigilance. In death, sacrifice.", author: "Halo 3", category: "War"),
@@ -330,7 +332,6 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "The hardest wars are the ones you fight alone.", author: "Anonymous", category: "Struggle"),
         DailyQuote(text: "If you stare into the abyss long enough, it starts quoting you back.", author: "Friedrich Nietzsche", category: "Darkness"),
         DailyQuote(text: "To love someone is to learn the song in their heart and sing it when they forget.", author: "Arne Garborg", category: "Love"),
-        DailyQuote(text: "Peace was never an option.", author: "Magneto", category: "Conflict"),
         DailyQuote(text: "Every legend was once a fool who tried.", author: "Anonymous", category: "Courage"),
         DailyQuote(text: "You can't kill time without injuring eternity.", author: "Henry David Thoreau", category: "Time"),
         DailyQuote(text: "The opposite of love isn't hate, it's indifference.", author: "Elie Wiesel", category: "Love"),
@@ -473,7 +474,6 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "The Force will be with you. Always.", author: "Obi-Wan Kenobi", category: "Faith"),
         DailyQuote(text: "I find your lack of faith disturbing.", author: "Darth Vader", category: "Faith"),
         DailyQuote(text: "In my experience, there is no such thing as luck.", author: "Obi-Wan Kenobi", category: "Preparation"),
-        DailyQuote(text: "The greatest teacher, failure is.", author: "Yoda", category: "Learning"),
         DailyQuote(text: "Never tell me the odds.", author: "Han Solo", category: "Courage"),
         DailyQuote(text: "Hope is like the sun. If you only believe in it when you see it, you'll never make it through the night.", author: "Leia Organa", category: "Hope"),
         DailyQuote(text: "Rebellions are built on hope.", author: "Jyn Erso", category: "Hope"),
@@ -484,7 +484,6 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "The ability to destroy a planet is insignificant next to the power of the Force.", author: "Darth Vader", category: "Power"),
         DailyQuote(text: "Strike me down, and I will become more powerful than you can possibly imagine.", author: "Obi-Wan Kenobi", category: "Sacrifice"),
         DailyQuote(text: "It is our choices that show what we truly are, far more than our abilities.", author: "Dumbledore", category: "Character"),
-        DailyQuote(text: "Happiness can be found even in the darkest of times, if one only remembers to turn on the light.", author: "Dumbledore", category: "Hope"),
         DailyQuote(text: "Working hard is important, but there's something that matters even more: believing in yourself.", author: "Harry Potter", category: "Belief"),
         DailyQuote(text: "It matters not what someone is born, but what they grow to be.", author: "Dumbledore", category: "Growth"),
         DailyQuote(text: "The ones that love us never really leave us.", author: "Sirius Black", category: "Love"),
@@ -493,10 +492,8 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "It takes a great deal of bravery to stand up to our enemies, but just as much to stand up to our friends.", author: "Dumbledore", category: "Courage"),
         DailyQuote(text: "The truth. It is a beautiful and terrible thing, and should therefore be treated with great caution.", author: "Dumbledore", category: "Truth"),
         DailyQuote(text: "Fear of a name increases fear of the thing itself.", author: "Hermione Granger", category: "Fear"),
-        DailyQuote(text: "All we have to decide is what to do with the time that is given us.", author: "Gandalf", category: "Time"),
         DailyQuote(text: "Even the smallest person can change the course of the future.", author: "Galadriel", category: "Potential"),
         DailyQuote(text: "I would rather share one lifetime with you than face all the ages of this world alone.", author: "Arwen", category: "Love"),
-        DailyQuote(text: "Not all those who wander are lost.", author: "J.R.R. Tolkien", category: "Journey"),
         DailyQuote(text: "There is some good in this world, and it's worth fighting for.", author: "Samwise Gamgee", category: "Hope"),
         DailyQuote(text: "A day may come when the courage of men fails… but it is not this day.", author: "Aragorn", category: "Courage"),
         DailyQuote(text: "You shall not pass!", author: "Gandalf", category: "Courage"),
@@ -509,20 +506,17 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "The future depends on what you do today.", author: "Mahatma Gandhi", category: "Action"),
         DailyQuote(text: "Adapt what is useful, reject what is useless, and add what is specifically your own.", author: "Bruce Lee", category: "Growth"),
         DailyQuote(text: "We must all face the choice between what is right and what is easy.", author: "Dumbledore", category: "Choice"),
-        DailyQuote(text: "If you want peace, prepare for war.", author: "Vegeta", category: "Preparation"),
         DailyQuote(text: "Fear is the mind-killer.", author: "Frank Herbert", category: "Fear"),
         DailyQuote(text: "Don't tell me the sky's the limit when there are footprints on the moon.", author: "Paul Brandt", category: "Potential"),
         DailyQuote(text: "Victory is reserved for those willing to pay its price.", author: "Sun Tzu", category: "Success"),
         DailyQuote(text: "Dreams don't work unless you do.", author: "John C. Maxwell", category: "Work"),
         DailyQuote(text: "A single dream is more powerful than a thousand realities.", author: "J.R.R. Tolkien", category: "Dreams"),
         DailyQuote(text: "May the Force be with you.", author: "Star Wars", category: "Faith"),
-        DailyQuote(text: "Legends never die.", author: "League of Legends", category: "Legacy"),
         DailyQuote(text: "Faith and grind — that's the empire recipe.", author: "Lil Wayne", category: "Success"),
         DailyQuote(text: "You either die a hero, or you live long enough to see yourself become the villain.", author: "Harvey Dent", category: "Character"),
         DailyQuote(text: "The fear of loss is a path to the dark side.", author: "Yoda", category: "Fear"),
         DailyQuote(text: "Power is not evil. What's evil is the mind that wields it.", author: "Code Geass", category: "Power"),
         DailyQuote(text: "I did what I had to do.", author: "Walter White", category: "Choice"),
-        DailyQuote(text: "I am the danger.", author: "Walter White", category: "Power"),
         DailyQuote(text: "Redemption is just another word for starting over.", author: "Anonymous", category: "Redemption"),
         DailyQuote(text: "What is grief, if not love persevering?", author: "Vision", category: "Love"),
         DailyQuote(text: "Sometimes you must burn bridges to keep the light.", author: "Anonymous", category: "Sacrifice"),
@@ -554,13 +548,11 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "I'm not broken — I'm battle-tested.", author: "Lil Wayne", category: "Strength"),
         DailyQuote(text: "Sometimes the villain is just the hero who waited too long.", author: "Anonymous", category: "Timing"),
         DailyQuote(text: "If you stare into the abyss, the abyss stares back.", author: "Nietzsche", category: "Darkness"),
-        DailyQuote(text: "I am the one who knocks.", author: "Walter White", category: "Power"),
         DailyQuote(text: "The world only remembers winners.", author: "Tywin Lannister", category: "Success"),
         DailyQuote(text: "You can't save everyone, but you can try anyway.", author: "Spider-Man", category: "Heroism"),
         DailyQuote(text: "The fire that burns twice as bright burns half as long.", author: "Lao Tzu", category: "Intensity"),
         DailyQuote(text: "I'll be the monster if that's what it takes to end the nightmare.", author: "Lelouch vi Britannia", category: "Sacrifice"),
         DailyQuote(text: "The devil whispered, 'You can't withstand the storm.' I whispered back, 'I am the storm.'", author: "Anonymous", category: "Power"),
-        DailyQuote(text: "Some men just want to watch the world burn.", author: "Alfred Pennyworth", category: "Chaos"),
         DailyQuote(text: "You can't undo the past, but you can outgrow it.", author: "Anonymous", category: "Growth"),
         DailyQuote(text: "I am vengeance. I am the night.", author: "Batman", category: "Justice"),
         DailyQuote(text: "I didn't fall from grace. I dove.", author: "Lil Wayne", category: "Choice"),
@@ -619,14 +611,23 @@ class DailyQuoteService: ObservableObject {
         DailyQuote(text: "I am both the storm and the calm after.", author: "Anonymous", category: "Balance"),
         DailyQuote(text: "Redemption isn't given — it's earned in blood, sweat, and silence.", author: "Anonymous", category: "Redemption")
     ]
-    
+
+    private static let quotesByStableKey: [String: DailyQuote] = {
+        var map: [String: DailyQuote] = [:]
+        map.reserveCapacity(quotes.count)
+        for quote in quotes {
+            map[quote.stableKey] = quote
+        }
+        return map
+    }()
+
     init() {
         setupCloudStoreObserver()
         setupDayChangeObservers()
         cloudStore.synchronize()
         loadDailyQuote()
     }
-    
+
     deinit {
         if let cloudStoreObserver {
             NotificationCenter.default.removeObserver(cloudStoreObserver)
@@ -635,7 +636,7 @@ class DailyQuoteService: ObservableObject {
             NotificationCenter.default.removeObserver(observer)
         }
     }
-    
+
     private func setupCloudStoreObserver() {
         cloudStoreObserver = NotificationCenter.default.addObserver(
             forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
@@ -666,86 +667,163 @@ class DailyQuoteService: ObservableObject {
             }
         }
     }
-    
+
     func loadDailyQuote() {
-        let today = Calendar.current.startOfDay(for: Date())
-        
-        var lastQuoteDate: Date
-        var quoteKey: String?
-        var legacyIndex: Int?
-        
-        if let cloudDate = cloudStore.object(forKey: lastQuoteDateKey) as? Date {
-            lastQuoteDate = cloudDate
-            quoteKey = cloudStore.string(forKey: currentQuoteKeyKey)
-            legacyIndex = cloudStore.object(forKey: currentQuoteIdKey) as? Int
-        } else if let localDate = userDefaults.object(forKey: lastQuoteDateKey) as? Date {
-            lastQuoteDate = localDate
-            quoteKey = userDefaults.string(forKey: currentQuoteKeyKey)
-            legacyIndex = userDefaults.object(forKey: currentQuoteIdKey) as? Int
-        } else {
-            lastQuoteDate = Date.distantPast
+        let todayKey = JournalDailyDefaults.localDayKey(for: Date())
+        let localOverride = validLocalOverride(forDayKey: todayKey)
+        let cloudOverride = validCloudOverride(forDayKey: todayKey)
+
+        // Pick the newest manual override for today only; a stale cloud override from an earlier day
+        // is ignored so offline devices can never overwrite today's quote.
+        let winningOverride: ManualOverride?
+        switch (localOverride, cloudOverride) {
+        case let (local?, cloud?):
+            winningOverride = cloud.updatedAt > local.updatedAt ? cloud : local
+        case let (local?, nil):
+            winningOverride = local
+        case let (nil, cloud?):
+            winningOverride = cloud
+        case (nil, nil):
+            winningOverride = nil
         }
-        
-        let lastQuoteDateStart = Calendar.current.startOfDay(for: lastQuoteDate)
-        
-        if today > lastQuoteDateStart {
-            selectNewQuote()
-        } else if let key = quoteKey, let match = quotes.first(where: { $0.stableKey == key }) {
-            currentQuote = match
-        } else if quoteKey == nil, let id = legacyIndex, quotes.indices.contains(id) {
-            // Data written before stable keys existed: adopt the indexed quote and store its key.
-            currentQuote = quotes[id]
-            persistCurrentQuoteKey(quotes[id].stableKey)
-        } else {
-            // The stored quote no longer exists (removed in an update): pick a fresh one for today.
-            selectNewQuote()
+
+        if let winningOverride,
+           let matchedQuote = Self.quotesByStableKey[winningOverride.quoteKey] {
+            if currentQuote != matchedQuote {
+                currentQuote = matchedQuote
+            }
+            // Mirror a newer cloud override locally so offline launches stay consistent.
+            if localOverride?.quoteKey != winningOverride.quoteKey
+                || localOverride?.updatedAt != winningOverride.updatedAt {
+                persistLocalOverride(winningOverride)
+            }
+            return
+        }
+
+        let deterministic = Self.deterministicQuote(forDayKey: todayKey)
+        if currentQuote != deterministic {
+            currentQuote = deterministic
         }
     }
-    
-    private func persistCurrentQuoteKey(_ key: String) {
-        cloudStore.set(key, forKey: currentQuoteKeyKey)
-        cloudStore.synchronize()
-        userDefaults.set(key, forKey: currentQuoteKeyKey)
-    }
-    
-    private func selectNewQuote() {
-        let lastKey = currentQuote?.stableKey
-            ?? cloudStore.string(forKey: currentQuoteKeyKey)
-            ?? userDefaults.string(forKey: currentQuoteKeyKey)
-        var candidates = quotes.filter { $0.stableKey != lastKey }
-        if candidates.isEmpty { candidates = quotes }
-        guard let chosen = candidates.randomElement() else { return }
-        
-        currentQuote = chosen
-        
-        let now = Date()
-        cloudStore.set(chosen.stableKey, forKey: currentQuoteKeyKey)
-        cloudStore.set(now, forKey: lastQuoteDateKey)
-        cloudStore.synchronize()
-        
-        userDefaults.set(chosen.stableKey, forKey: currentQuoteKeyKey)
-        userDefaults.set(now, forKey: lastQuoteDateKey)
-    }
-    
+
     func refreshQuote() {
-        selectNewQuote()
+        let todayKey = JournalDailyDefaults.localDayKey(for: Date())
+        let excludedKey = currentQuote?.stableKey
+        var candidates = Self.quotes.filter { $0.stableKey != excludedKey }
+        if candidates.isEmpty {
+            candidates = Self.quotes
+        }
+        guard let chosen = candidates.randomElement() else { return }
+
+        currentQuote = chosen
+
+        let override = ManualOverride(
+            dayKey: todayKey,
+            quoteKey: chosen.stableKey,
+            updatedAt: Date().timeIntervalSince1970
+        )
+        persistLocalOverride(override)
+        persistCloudOverride(override)
+    }
+
+    private func validLocalOverride(forDayKey todayKey: String) -> ManualOverride? {
+        guard let day = userDefaults.string(forKey: overrideDayKey),
+              day == todayKey,
+              let key = userDefaults.string(forKey: overrideQuoteKey),
+              Self.quotesByStableKey[key] != nil else {
+            return nil
+        }
+        let updatedAt = userDefaults.double(forKey: overrideUpdatedAtKey)
+        return ManualOverride(dayKey: day, quoteKey: key, updatedAt: updatedAt)
+    }
+
+    private func validCloudOverride(forDayKey todayKey: String) -> ManualOverride? {
+        guard let day = cloudStore.string(forKey: overrideDayKey),
+              day == todayKey,
+              let key = cloudStore.string(forKey: overrideQuoteKey),
+              Self.quotesByStableKey[key] != nil else {
+            return nil
+        }
+        let updatedAt = cloudStore.double(forKey: overrideUpdatedAtKey)
+        return ManualOverride(dayKey: day, quoteKey: key, updatedAt: updatedAt)
+    }
+
+    private func persistLocalOverride(_ override: ManualOverride) {
+        userDefaults.set(override.dayKey, forKey: overrideDayKey)
+        userDefaults.set(override.quoteKey, forKey: overrideQuoteKey)
+        userDefaults.set(override.updatedAt, forKey: overrideUpdatedAtKey)
+    }
+
+    private func persistCloudOverride(_ override: ManualOverride) {
+        cloudStore.set(override.dayKey, forKey: overrideDayKey)
+        cloudStore.set(override.quoteKey, forKey: overrideQuoteKey)
+        cloudStore.set(override.updatedAt, forKey: overrideUpdatedAtKey)
+        cloudStore.synchronize()
+    }
+
+    private static func deterministicQuote(forDayKey dayKey: String) -> DailyQuote? {
+        guard !quotes.isEmpty else { return nil }
+        let hash = stableHash64("daily-quote:\(dayKey)")
+        let index = Int(hash % UInt64(quotes.count))
+        return quotes[index]
+    }
+
+    private static func stableHash64(_ value: String) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in value.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return hash
     }
 }
 
 // MARK: - Daily Quote Model
-struct DailyQuote: Identifiable, Codable {
+
+struct DailyQuote: Identifiable, Codable, Equatable {
     let id: UUID
     let text: String
     let author: String
     let category: String
-    
-    /// Stable across launches and app versions (unlike `id`, which is regenerated every launch).
+
+    /// Stable across launches and app versions (unlike random UUIDs).
     var stableKey: String { "\(text)||\(author)" }
-    
+
     init(text: String, author: String, category: String) {
-        self.id = UUID()
+        let key = "\(text)||\(author)"
+        self.id = Self.deterministicUUID(for: key)
         self.text = text
         self.author = author
         self.category = category
+    }
+
+    private static func deterministicUUID(for key: String) -> UUID {
+        var h1: UInt64 = 14_695_981_039_346_656_037
+        var h2: UInt64 = 10_995_116_282_110_000_001
+        for byte in key.utf8 {
+            h1 ^= UInt64(byte)
+            h1 &*= 1_099_511_628_211
+            h2 &*= 1_099_511_628_211
+            h2 ^= UInt64(byte) &+ 0x9e37_79b9_7f4a_7c15
+        }
+        let bytes: uuid_t = (
+            UInt8(truncatingIfNeeded: h1 >> 56),
+            UInt8(truncatingIfNeeded: h1 >> 48),
+            UInt8(truncatingIfNeeded: h1 >> 40),
+            UInt8(truncatingIfNeeded: h1 >> 32),
+            UInt8(truncatingIfNeeded: h1 >> 24),
+            UInt8(truncatingIfNeeded: h1 >> 16),
+            UInt8((UInt8(truncatingIfNeeded: h1 >> 8) & 0x0F) | 0x50),
+            UInt8(truncatingIfNeeded: h1),
+            UInt8((UInt8(truncatingIfNeeded: h2 >> 56) & 0x3F) | 0x80),
+            UInt8(truncatingIfNeeded: h2 >> 48),
+            UInt8(truncatingIfNeeded: h2 >> 40),
+            UInt8(truncatingIfNeeded: h2 >> 32),
+            UInt8(truncatingIfNeeded: h2 >> 24),
+            UInt8(truncatingIfNeeded: h2 >> 16),
+            UInt8(truncatingIfNeeded: h2 >> 8),
+            UInt8(truncatingIfNeeded: h2)
+        )
+        return UUID(uuid: bytes)
     }
 }

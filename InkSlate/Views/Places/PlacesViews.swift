@@ -1,9 +1,13 @@
 import SwiftUI
 import CoreData
 import CoreLocation
+import MapKit
 import os
 #if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
+import UniformTypeIdentifiers
 #endif
 
 fileprivate let placesLog = Logger(subsystem: "com.lucas.InkSlateNew", category: "Places")
@@ -31,6 +35,14 @@ enum PlaceType: String, CaseIterable, Identifiable {
         case .restaurant: return [Color(hex: "#FF6B6B") ?? .red, Color(hex: "#EE5A5A") ?? .red]
         case .activity: return [Color(hex: "#4ECDC4") ?? .teal, Color(hex: "#44A08D") ?? .teal]
         case .place: return [Color(hex: "#667EEA") ?? .blue, Color(hex: "#764BA2") ?? .purple]
+        }
+    }
+
+    var defaultHexColor: String {
+        switch self {
+        case .restaurant: return "#FF6B6B"
+        case .activity: return "#4ECDC4"
+        case .place: return "#667EEA"
         }
     }
 }
@@ -182,6 +194,30 @@ struct PlacesMainView: View {
     
     @State private var editingCategory: PlaceCategory?
     @State private var categoryToDelete: PlaceCategory?
+    @State private var selectedSearchPlace: Place?
+
+    private var trimmedSearchText: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var globalSearchResults: [Place] {
+        let query = trimmedSearchText
+        guard !query.isEmpty else { return [] }
+        return allPlaces.filter { place in
+            guard !place.isDeleted, place.managedObjectContext != nil else { return false }
+            return (place.name ?? "").localizedCaseInsensitiveContains(query)
+                || (place.address ?? "").localizedCaseInsensitiveContains(query)
+                || (place.city ?? "").localizedCaseInsensitiveContains(query)
+                || (place.cuisineType ?? "").localizedCaseInsensitiveContains(query)
+                || (place.notes ?? "").localizedCaseInsensitiveContains(query)
+                || (place.category?.name ?? "").localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private func isUncategorized(_ category: PlaceCategory) -> Bool {
+        category.sortOrder == -1
+            || (category.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "uncategorized"
+    }
     
     private func filteredCategories(for type: PlaceType) -> [PlaceCategory] {
         Array(allCategories).filter { category in
@@ -205,15 +241,23 @@ struct PlacesMainView: View {
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 0) {
                         headerSection
-                        
-                        statsSection
-                            .padding(.top, DesignSystem.Spacing.lg)
-                        
-                        typeSelector
-                            .padding(.top, DesignSystem.Spacing.xl)
-                        
-                        categoriesSection
-                            .padding(.top, DesignSystem.Spacing.lg)
+
+                        globalSearchBar
+                            .padding(.top, DesignSystem.Spacing.md)
+
+                        if !trimmedSearchText.isEmpty {
+                            globalSearchSection
+                                .padding(.top, DesignSystem.Spacing.lg)
+                        } else {
+                            statsSection
+                                .padding(.top, DesignSystem.Spacing.lg)
+
+                            typeSelector
+                                .padding(.top, DesignSystem.Spacing.xl)
+
+                            categoriesSection
+                                .padding(.top, DesignSystem.Spacing.lg)
+                        }
                     }
                     .padding(.horizontal, DesignSystem.Spacing.lg)
                     .padding(.bottom, 100)
@@ -231,6 +275,9 @@ struct PlacesMainView: View {
             }
             .inkSlateSheet(item: $editingCategory) { category in
                 EditPlaceCategoryView(category: category, type: selectedTab)
+            }
+            .inkSlateSheet(item: $selectedSearchPlace) { place in
+                PlaceDetailView(place: place)
             }
             .alert(
                 "Delete Category and Places?",
@@ -324,82 +371,206 @@ struct PlacesMainView: View {
         .offset(y: animateHeader ? 0 : -10)
     }
     
+    // MARK: - Global Search
+    private var globalSearchBar: some View {
+        HStack(spacing: DesignSystem.Spacing.sm) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13))
+                .foregroundColor(DesignSystem.Colors.textTertiary)
+
+            TextField("Search all places, cities, cuisines…", text: $searchText)
+                .font(DesignSystem.Typography.body)
+                .textFieldStyle(.plain)
+
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundColor(DesignSystem.Colors.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(DesignSystem.Spacing.md)
+        .background(DesignSystem.Colors.surface)
+        .cornerRadius(DesignSystem.CornerRadius.md)
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md)
+                .stroke(DesignSystem.Colors.border, lineWidth: 0.5)
+        )
+    }
+
+    private var globalSearchSection: some View {
+        let matches = globalSearchResults
+        return VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
+            HStack {
+                Text("Search Results")
+                    .font(DesignSystem.Typography.headline)
+                    .foregroundColor(DesignSystem.Colors.textSecondary)
+                Spacer()
+                Text("\(matches.count)")
+                    .font(DesignSystem.Typography.caption)
+                    .fontWeight(.semibold)
+                    .foregroundColor(DesignSystem.Colors.textTertiary)
+            }
+
+            if matches.isEmpty {
+                VStack(spacing: DesignSystem.Spacing.md) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 30))
+                        .foregroundColor(DesignSystem.Colors.textTertiary)
+                    Text("No matching places")
+                        .font(DesignSystem.Typography.headline)
+                        .foregroundColor(DesignSystem.Colors.textSecondary)
+                    Text("Try another place name, city, address, or cuisine")
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundColor(DesignSystem.Colors.textTertiary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, DesignSystem.Spacing.xxl)
+            } else {
+                LazyVStack(spacing: DesignSystem.Spacing.md) {
+                    ForEach(matches) { place in
+                        PlaceCard(place: place, type: inferredPlaceType(for: place)) {
+                            selectedSearchPlace = place
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Stats Section
     private var statsSection: some View {
-        Group {
-            let total = placesForSelectedTab.count
-            let visited = placesForSelectedTab.reduce(into: 0) { $0 += $1.isVisited ? 1 : 0 }
-            let favorites = placesForSelectedTab.reduce(into: 0) { $0 += $1.isFavorite ? 1 : 0 }
-            let wishlist = total - visited
+        let tabPlaces = placesForSelectedTab
+        let total = tabPlaces.count
+        var visited = 0
+        var favorites = 0
+        for place in tabPlaces {
+            if place.isVisited { visited += 1 }
+            if place.isFavorite { favorites += 1 }
+        }
+        let wishlist = total - visited
+
+        return Group {
             switch selectedTab {
             case .restaurant:
                 HStack(spacing: DesignSystem.Spacing.md) {
-                    PlaceStatCard(
-                        title: "Visited",
-                        value: "\(visited)",
-                        icon: "checkmark.circle",
-                        gradient: [DesignSystem.Colors.success, DesignSystem.Colors.success.opacity(0.7)]
-                    )
-                    
-                    PlaceStatCard(
-                        title: "Wishlist",
-                        value: "\(wishlist)",
-                        icon: "star",
-                        gradient: [DesignSystem.Colors.warning, DesignSystem.Colors.warning.opacity(0.7)]
-                    )
-                    
-                    PlaceStatCard(
-                        title: "Favorites",
-                        value: "\(favorites)",
-                        icon: "heart.fill",
-                        gradient: [DesignSystem.Colors.error, DesignSystem.Colors.error.opacity(0.7)]
-                    )
+                    NavigationLink {
+                        PlacesListView(category: nil, type: selectedTab, visitedOnly: true)
+                    } label: {
+                        PlaceStatCard(
+                            title: "Visited",
+                            value: "\(visited)",
+                            icon: "checkmark.circle",
+                            gradient: [DesignSystem.Colors.success, DesignSystem.Colors.success.opacity(0.7)]
+                        )
+                    }
+                    .buttonStyle(ScaleButtonStyle())
+
+                    NavigationLink {
+                        PlacesListView(category: nil, type: selectedTab, wishlistOnly: true)
+                    } label: {
+                        PlaceStatCard(
+                            title: "Wishlist",
+                            value: "\(wishlist)",
+                            icon: "star",
+                            gradient: [DesignSystem.Colors.warning, DesignSystem.Colors.warning.opacity(0.7)]
+                        )
+                    }
+                    .buttonStyle(ScaleButtonStyle())
+
+                    NavigationLink {
+                        PlacesListView(category: nil, type: selectedTab, favoritesOnly: true)
+                    } label: {
+                        PlaceStatCard(
+                            title: "Favorites",
+                            value: "\(favorites)",
+                            icon: "heart.fill",
+                            gradient: [DesignSystem.Colors.error, DesignSystem.Colors.error.opacity(0.7)]
+                        )
+                    }
+                    .buttonStyle(ScaleButtonStyle())
                 }
             case .activity:
                 HStack(spacing: DesignSystem.Spacing.md) {
-                    PlaceStatCard(
-                        title: "Total",
-                        value: "\(total)",
-                        icon: "sparkles",
-                        gradient: [DesignSystem.Colors.accent, DesignSystem.Colors.accentLight]
-                    )
-                    
-                    PlaceStatCard(
-                        title: "Visited",
-                        value: "\(visited)",
-                        icon: "checkmark.circle",
-                        gradient: [DesignSystem.Colors.success, DesignSystem.Colors.success.opacity(0.7)]
-                    )
-                    
-                    PlaceStatCard(
-                        title: "Favorites",
-                        value: "\(favorites)",
-                        icon: "heart.fill",
-                        gradient: [DesignSystem.Colors.error, DesignSystem.Colors.error.opacity(0.7)]
-                    )
+                    NavigationLink {
+                        PlacesListView(category: nil, type: selectedTab)
+                    } label: {
+                        PlaceStatCard(
+                            title: "Total",
+                            value: "\(total)",
+                            icon: "sparkles",
+                            gradient: [DesignSystem.Colors.accent, DesignSystem.Colors.accentLight]
+                        )
+                    }
+                    .buttonStyle(ScaleButtonStyle())
+
+                    NavigationLink {
+                        PlacesListView(category: nil, type: selectedTab, visitedOnly: true)
+                    } label: {
+                        PlaceStatCard(
+                            title: "Visited",
+                            value: "\(visited)",
+                            icon: "checkmark.circle",
+                            gradient: [DesignSystem.Colors.success, DesignSystem.Colors.success.opacity(0.7)]
+                        )
+                    }
+                    .buttonStyle(ScaleButtonStyle())
+
+                    NavigationLink {
+                        PlacesListView(category: nil, type: selectedTab, favoritesOnly: true)
+                    } label: {
+                        PlaceStatCard(
+                            title: "Favorites",
+                            value: "\(favorites)",
+                            icon: "heart.fill",
+                            gradient: [DesignSystem.Colors.error, DesignSystem.Colors.error.opacity(0.7)]
+                        )
+                    }
+                    .buttonStyle(ScaleButtonStyle())
                 }
             case .place:
                 HStack(spacing: DesignSystem.Spacing.md) {
-                    PlaceStatCard(
-                        title: "Total",
-                        value: "\(total)",
-                        icon: "map",
-                        gradient: [DesignSystem.Colors.accent, DesignSystem.Colors.accentLight]
-                    )
-                    
-                    PlaceStatCard(
-                        title: "Visited",
-                        value: "\(visited)",
-                        icon: "checkmark.circle",
-                        gradient: [DesignSystem.Colors.success, DesignSystem.Colors.success.opacity(0.7)]
-                    )
-                    
-                    PlaceStatCard(
-                        title: "Wishlist",
-                        value: "\(wishlist)",
-                        icon: "bookmark.fill",
-                        gradient: [DesignSystem.Colors.warning, DesignSystem.Colors.warning.opacity(0.7)]
-                    )
+                    NavigationLink {
+                        PlacesListView(category: nil, type: selectedTab)
+                    } label: {
+                        PlaceStatCard(
+                            title: "Total",
+                            value: "\(total)",
+                            icon: "map",
+                            gradient: [DesignSystem.Colors.accent, DesignSystem.Colors.accentLight]
+                        )
+                    }
+                    .buttonStyle(ScaleButtonStyle())
+
+                    NavigationLink {
+                        PlacesListView(category: nil, type: selectedTab, visitedOnly: true)
+                    } label: {
+                        PlaceStatCard(
+                            title: "Visited",
+                            value: "\(visited)",
+                            icon: "checkmark.circle",
+                            gradient: [DesignSystem.Colors.success, DesignSystem.Colors.success.opacity(0.7)]
+                        )
+                    }
+                    .buttonStyle(ScaleButtonStyle())
+
+                    NavigationLink {
+                        PlacesListView(category: nil, type: selectedTab, wishlistOnly: true)
+                    } label: {
+                        PlaceStatCard(
+                            title: "Wishlist",
+                            value: "\(wishlist)",
+                            icon: "bookmark.fill",
+                            gradient: [DesignSystem.Colors.warning, DesignSystem.Colors.warning.opacity(0.7)]
+                        )
+                    }
+                    .buttonStyle(ScaleButtonStyle())
                 }
             }
         }
@@ -472,21 +643,21 @@ struct PlacesMainView: View {
                         .buttonStyle(ScaleButtonStyle())
                         .contextMenu {
                             Button {
-                                // Delay so the context menu finishes dismissing before the sheet presents.
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                                DispatchQueue.main.async {
                                     editingCategory = category
                                 }
                             } label: {
                                 Label("Edit", systemImage: "pencil")
                             }
-                            
-                            Button(role: .destructive) {
-                                // Delay so the context menu finishes dismissing before the alert presents.
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                                    categoryToDelete = category
+
+                            if !isUncategorized(category) {
+                                Button(role: .destructive) {
+                                    DispatchQueue.main.async {
+                                        categoryToDelete = category
+                                    }
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
                                 }
-                            } label: {
-                                Label("Delete", systemImage: "trash")
                             }
                         }
                     }
@@ -559,26 +730,6 @@ private extension PlacesMainView {
             ActivityCategoryCard(category: category, placeCount: placeCount)
         case .place:
             PlaceCategoryCard(category: category, placeCount: placeCount)
-        }
-    }
-}
-
-private struct CategoryContextMenuEditButton: View {
-    let category: PlaceCategory
-    let type: PlaceType
-    
-    @State private var showingEdit = false
-    
-    var body: some View {
-        Button {
-            DispatchQueue.main.async {
-                showingEdit = true
-            }
-        } label: {
-            Label("Edit", systemImage: "pencil")
-        }
-        .inkSlateSheet(isPresented: $showingEdit) {
-            EditPlaceCategoryView(category: category, type: type)
         }
     }
 }
@@ -796,6 +947,30 @@ struct AllCategoriesView: View {
     @State private var showingNewCategory = false
     @State private var editingCategory: PlaceCategory?
     @State private var categoryToDelete: PlaceCategory?
+    @State private var selectedSearchPlace: Place?
+
+    private var trimmedSearchText: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var globalSearchResults: [Place] {
+        let query = trimmedSearchText
+        guard !query.isEmpty else { return [] }
+        return allPlaces.filter { place in
+            guard !place.isDeleted, place.managedObjectContext != nil else { return false }
+            return (place.name ?? "").localizedCaseInsensitiveContains(query)
+                || (place.address ?? "").localizedCaseInsensitiveContains(query)
+                || (place.city ?? "").localizedCaseInsensitiveContains(query)
+                || (place.cuisineType ?? "").localizedCaseInsensitiveContains(query)
+                || (place.notes ?? "").localizedCaseInsensitiveContains(query)
+                || (place.category?.name ?? "").localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private func isUncategorized(_ category: PlaceCategory) -> Bool {
+        category.sortOrder == -1
+            || (category.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "uncategorized"
+    }
     
     @FetchRequest(
         sortDescriptors: [NSSortDescriptor(keyPath: \PlaceCategory.name, ascending: true)],
@@ -831,21 +1006,22 @@ struct AllCategoriesView: View {
                             )
                             .contextMenu {
                                 Button {
-                                    // Delay so the context menu finishes dismissing before the sheet presents.
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                                    DispatchQueue.main.async {
                                         editingCategory = category
                                     }
                                 } label: {
                                     Label("Edit", systemImage: "pencil")
                                 }
-                                
-                                Button(role: .destructive) {
-                                    // Delay so the context menu finishes dismissing before the alert presents.
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                                        categoryToDelete = category
+
+                                if category.sortOrder != -1
+                                    && (category.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "uncategorized" {
+                                    Button(role: .destructive) {
+                                        DispatchQueue.main.async {
+                                            categoryToDelete = category
+                                        }
+                                    } label: {
+                                        Label("Delete", systemImage: "trash")
                                     }
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
                                 }
                             }
                         }
@@ -997,13 +1173,14 @@ struct NewCategoryView: View {
         category.createdDate = Date()
         category.modifiedDate = Date()
         category.icon = type.icon
+        category.color = type.defaultHexColor
         category.type = type.rawValue
         category.sortOrder = 0
-        
+
         if viewContext.inkSlateSave(module: "Places") {
             dismiss()
         } else {
-            viewContext.rollback()
+            if !category.isDeleted { viewContext.delete(category) }
         }
     }
 }
@@ -1137,6 +1314,9 @@ private struct EditPlaceCategoryView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
+                        if category.hasChanges {
+                            viewContext.refresh(category, mergeChanges: false)
+                        }
                         dismiss()
                     }
                     .foregroundColor(DesignSystem.Colors.textSecondary)
@@ -1161,19 +1341,30 @@ private struct EditPlaceCategoryView: View {
             }
         }
     }
-    
+
     private func save() {
         let trimmedName = categoryName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+        let preservedType = (category.type?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? category.type
+            : type.rawValue
         category.name = trimmedName
         category.icon = selectedIcon
+        category.type = preservedType
+        if (category.color ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            category.color = type.defaultHexColor
+        }
         category.modifiedDate = Date()
         // Stay open on failure so the edit isn't silently discarded.
         if viewContext.inkSlateSave(module: "Places") {
             dismiss()
         }
     }
-    
-    private var canDeleteCategory: Bool { true }
+
+    private var canDeleteCategory: Bool {
+        category.sortOrder != -1
+            && (category.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "uncategorized"
+    }
 
     private func placeCountInCategory() -> Int {
         let fetch = NSFetchRequest<Place>(entityName: "Place")
@@ -1600,8 +1791,14 @@ struct QuickAddPlaceView: View {
         newPlace.category = selectedCategory ?? getOrCreateUncategorizedPlaceCategory(for: type, context: viewContext)
         newPlace.createdDate = Date()
         newPlace.modifiedDate = Date()
-        // Unrated (0). It used to be 10, so every quick-added visited place showed as a perfect 10/10.
+        // Explicitly zero all ratings so Core Data's defaultValueString="5" never fabricates a 5/10 rating.
         newPlace.rating = 0
+        newPlace.overallRating = 0
+        newPlace.priceRating = 0
+        newPlace.qualityRating = 0
+        newPlace.atmosphereRating = 0
+        newPlace.funFactorRating = 0
+        newPlace.sceneryRating = 0
 
         if viewContext.inkSlateSave(module: "Places") {
             dismiss()
@@ -1648,59 +1845,164 @@ struct StatusButton: View {
     }
 }
 
+// MARK: - Places Sort Option
+enum PlaceSortOption: String, CaseIterable, Identifiable {
+    case statusAndRating = "Status & Rating"
+    case highestRated = "Highest Rated"
+    case alphabetical = "Name (A–Z)"
+    case recentlyAdded = "Recently Added"
+    case nearest = "Nearest"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .statusAndRating: return "line.3.horizontal.decrease"
+        case .highestRated: return "star.fill"
+        case .alphabetical: return "textformat.abc"
+        case .recentlyAdded: return "clock"
+        case .nearest: return "location"
+        }
+    }
+}
+
 // MARK: - Places List View
 struct PlacesListView: View {
     let category: PlaceCategory?
     let type: PlaceType
     var wishlistOnly: Bool = false
     var favoritesOnly: Bool = false
-    
+    var visitedOnly: Bool = false
+
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.dismiss) private var dismiss
-    @FetchRequest(
-        sortDescriptors: [NSSortDescriptor(keyPath: \Place.name, ascending: true)],
-        animation: .default)
-    private var allPlaces: FetchedResults<Place>
-    
+    @FetchRequest private var allPlaces: FetchedResults<Place>
+    @ObservedObject private var savedLocationManager = SavedLocationManager.shared
+
     @State private var showingNewPlace = false
     @State private var selectedPlace: Place?
     @State private var searchText = ""
     @State private var showingEditCategory = false
-    
+    @State private var sortOption: PlaceSortOption = .statusAndRating
+
+    init(
+        category: PlaceCategory?,
+        type: PlaceType,
+        wishlistOnly: Bool = false,
+        favoritesOnly: Bool = false,
+        visitedOnly: Bool = false
+    ) {
+        self.category = category
+        self.type = type
+        self.wishlistOnly = wishlistOnly
+        self.favoritesOnly = favoritesOnly
+        self.visitedOnly = visitedOnly
+
+        let request = NSFetchRequest<Place>(entityName: "Place")
+        request.sortDescriptors = [
+            NSSortDescriptor(keyPath: \Place.name, ascending: true),
+            NSSortDescriptor(keyPath: \Place.createdDate, ascending: false)
+        ]
+        request.fetchBatchSize = 40
+        _allPlaces = FetchRequest(fetchRequest: request, animation: .default)
+    }
+
+    private func effectiveScore(for place: Place) -> Int16 {
+        place.overallRating > 0 ? place.overallRating : place.rating
+    }
+
+    private func deterministicTieBreak(_ first: Place, _ second: Place) -> Bool {
+        let nameCompare = (first.name ?? "").localizedCaseInsensitiveCompare(second.name ?? "")
+        if nameCompare != .orderedSame {
+            return nameCompare == .orderedAscending
+        }
+        let firstDate = first.createdDate ?? .distantPast
+        let secondDate = second.createdDate ?? .distantPast
+        if firstDate != secondDate {
+            return firstDate > secondDate
+        }
+        return (first.id?.uuidString ?? "") < (second.id?.uuidString ?? "")
+    }
+
     private var places: [Place] {
         var filtered: [Place]
-        
-        if wishlistOnly {
-            filtered = Array(allPlaces).filter { !$0.isVisited }
-        } else if favoritesOnly {
-            filtered = Array(allPlaces).filter { $0.isFavorite }
-        } else if let category = category {
+
+        if let category = category {
             guard !category.isDeleted else { return [] }
-            filtered = Array(allPlaces).filter { $0.category?.objectID == category.objectID }
+            filtered = allPlaces.filter { !$0.isDeleted && $0.category?.objectID == category.objectID }
         } else {
-            filtered = Array(allPlaces)
+            filtered = allPlaces.filter { !$0.isDeleted && inferredPlaceType(for: $0) == type }
         }
-        
-        if !searchText.isEmpty {
+
+        if wishlistOnly {
+            filtered = filtered.filter { !$0.isVisited }
+        } else if favoritesOnly {
+            filtered = filtered.filter { $0.isFavorite }
+        } else if visitedOnly {
+            filtered = filtered.filter { $0.isVisited }
+        }
+
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
             filtered = filtered.filter {
-                ($0.name ?? "").localizedCaseInsensitiveContains(searchText) ||
-                ($0.address ?? "").localizedCaseInsensitiveContains(searchText) ||
-                ($0.notes ?? "").localizedCaseInsensitiveContains(searchText)
+                ($0.name ?? "").localizedCaseInsensitiveContains(query) ||
+                ($0.address ?? "").localizedCaseInsensitiveContains(query) ||
+                ($0.city ?? "").localizedCaseInsensitiveContains(query) ||
+                ($0.cuisineType ?? "").localizedCaseInsensitiveContains(query) ||
+                ($0.notes ?? "").localizedCaseInsensitiveContains(query)
             }
         }
-        
+
         return filtered.sorted { first, second in
-            if first.isVisited != second.isVisited {
-                return !first.isVisited
+            switch sortOption {
+            case .statusAndRating:
+                if first.isVisited != second.isVisited {
+                    return !first.isVisited
+                }
+                let s1 = effectiveScore(for: first)
+                let s2 = effectiveScore(for: second)
+                if s1 != s2 {
+                    return s1 > s2
+                }
+                return deterministicTieBreak(first, second)
+            case .highestRated:
+                let s1 = effectiveScore(for: first)
+                let s2 = effectiveScore(for: second)
+                if s1 != s2 {
+                    return s1 > s2
+                }
+                return deterministicTieBreak(first, second)
+            case .alphabetical:
+                return deterministicTieBreak(first, second)
+            case .recentlyAdded:
+                let d1 = first.createdDate ?? .distantPast
+                let d2 = second.createdDate ?? .distantPast
+                if d1 != d2 {
+                    return d1 > d2
+                }
+                return deterministicTieBreak(first, second)
+            case .nearest:
+                let dist1 = first.hasCoordinate ? savedLocationManager.distanceTo(latitude: first.latitude, longitude: first.longitude) : nil
+                let dist2 = second.hasCoordinate ? savedLocationManager.distanceTo(latitude: second.latitude, longitude: second.longitude) : nil
+                switch (dist1, dist2) {
+                case let (a?, b?) where a != b:
+                    return a < b
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                default:
+                    return deterministicTieBreak(first, second)
+                }
             }
-            return first.rating > second.rating
         }
     }
-    
+
     private var title: String {
-        if wishlistOnly { return "Wishlist" }
-        if favoritesOnly { return "Favorites" }
-        return category?.name ?? "Places"
+        if wishlistOnly { return "\(type.rawValue) Wishlist" }
+        if favoritesOnly { return "Favorite \(type.rawValue)" }
+        if visitedOnly { return "Visited \(type.rawValue)" }
+        return category?.name ?? type.rawValue
     }
     
     var body: some View {
@@ -1766,7 +2068,18 @@ struct PlacesListView: View {
         .navigationTitle(title)
         .inlineNavigationTitle()
         .toolbar {
-            if category != nil && !wishlistOnly && !favoritesOnly {
+            ToolbarItem(placement: .secondaryAction) {
+                Menu {
+                    Picker("Sort By", selection: $sortOption) {
+                        ForEach(PlaceSortOption.allCases) { option in
+                            Label(option.rawValue, systemImage: option.icon).tag(option)
+                        }
+                    }
+                } label: {
+                    Label("Sort", systemImage: "arrow.up.arrow.down")
+                }
+            }
+            if category != nil && !wishlistOnly && !favoritesOnly && !visitedOnly {
                 ToolbarItem(placement: .secondaryAction) {
                     Button {
                         lightHaptic()
@@ -1777,11 +2090,11 @@ struct PlacesListView: View {
                 }
             }
             ToolbarItem(placement: .primaryAction) {
-            Button {
+                Button {
                     lightHaptic()
-                showingNewPlace = true
-            } label: {
-                Image(systemName: "plus")
+                    showingNewPlace = true
+                } label: {
+                    Image(systemName: "plus")
                 }
             }
         }
@@ -1919,35 +2232,38 @@ struct PlaceCard: View {
                 
                 if place.hasCoordinate, let distanceStr = locationManager.formattedDistance(to: place.latitude, longitude: place.longitude) {
                     HStack(spacing: DesignSystem.Spacing.xs) {
-                        Image(systemName: "location.fill")
+                        Image(systemName: "house.fill")
                             .font(.system(size: 8))
                         Text(distanceStr)
                     }
                     .font(DesignSystem.Typography.caption)
                     .foregroundColor(DesignSystem.Colors.textTertiary)
                 }
-                
-                    HStack(spacing: DesignSystem.Spacing.md) {
-                    if place.isVisited, place.rating > 0 {
-                            HStack(spacing: DesignSystem.Spacing.xs) {
-                                ForEach(0..<5) { index in
-                                    Image(systemName: index < Int(place.rating / 2) ? "star.fill" : "star")
-                                        .font(.system(size: 8))
-                                        .foregroundColor(index < Int(place.rating / 2) ? DesignSystem.Colors.warning : DesignSystem.Colors.textTertiary)
-                                }
-                            }
-                        }
-                        
-                        if let cuisineType = place.cuisineType, !cuisineType.isEmpty {
-                            Text(cuisineType)
+
+                HStack(spacing: DesignSystem.Spacing.md) {
+                    let score = place.overallRating > 0 ? place.overallRating : place.rating
+                    if place.isVisited, score > 0 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 9))
+                                .foregroundColor(DesignSystem.Colors.warning)
+                            Text("\(score)/10")
                                 .font(DesignSystem.Typography.caption)
-                                .foregroundColor(DesignSystem.Colors.textTertiary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(DesignSystem.Colors.backgroundSecondary)
-                                .cornerRadius(DesignSystem.CornerRadius.xs)
+                                .fontWeight(.semibold)
+                                .foregroundColor(DesignSystem.Colors.textPrimary)
                         }
                     }
+
+                    if let cuisineType = place.cuisineType, !cuisineType.isEmpty {
+                        Text(cuisineType)
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundColor(DesignSystem.Colors.textTertiary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(DesignSystem.Colors.backgroundSecondary)
+                            .cornerRadius(DesignSystem.CornerRadius.xs)
+                    }
+                }
                 }
                 
                 Image(systemName: "chevron.right")
@@ -1974,8 +2290,8 @@ struct PlaceCard: View {
             photoImage = nil
             return
         }
-        photoImage = PlaceImageStore.cachedImage(path: photoURL)
-        let image = await PlaceImageStore.loadDisplayImage(path: photoURL)
+        photoImage = PlaceImageStore.cachedImage(path: photoURL, maxPixelSize: 240)
+        let image = await PlaceImageStore.loadDisplayImage(path: photoURL, maxPixelSize: 240)
         if Task.isCancelled { return }
         photoImage = image
     }
@@ -1985,117 +2301,199 @@ struct PlaceCard: View {
 struct PlaceDetailView: View {
     @ObservedObject var place: Place
     @State private var showingEditSheet = false
+    @State private var showingDeleteConfirmation = false
+    @State private var didCopyAddress = false
     @State private var photoImage: PlatformImage?
     @Environment(\.dismiss) var dismiss
+    @Environment(\.managedObjectContext) private var viewContext
+    @Environment(\.openURL) private var openURL
     @ObservedObject private var locationManager = SavedLocationManager.shared
-    
+
+    private var copyableAddress: String {
+        let trimmedAddress = (place.address ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAddress.isEmpty { return trimmedAddress }
+        return place.fullAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canOpenInMaps: Bool {
+        place.hasCoordinate || !copyableAddress.isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
                 DesignSystem.Colors.background.ignoresSafeArea()
-                
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: DesignSystem.Spacing.lg) {
-                    if let image = photoImage {
-                        Image(platformImage: image)
-                            .resizable()
-                            .scaledToFill()
-                                .frame(height: 220)
-                                .frame(maxWidth: .infinity)
-                            .clipped()
-                                .cornerRadius(DesignSystem.CornerRadius.xl)
-                        } else {
-                            let type = inferredPlaceType(for: place)
-                            ZStack {
-                                RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.xl)
-                                    .fill(LinearGradient(colors: type.gradient.map { $0.opacity(0.3) }, startPoint: .topLeading, endPoint: .bottomTrailing))
-                                    .frame(height: 160)
-                                
-                                Image(systemName: type.icon)
-                                    .font(.system(size: 48))
-                                    .foregroundColor(type.gradient[0].opacity(0.5))
-                            }
-                        }
-                        
-                        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
-                            HStack {
-                            Text(place.name ?? "Unnamed Place")
-                                    .font(.system(size: 22, weight: .semibold, design: .rounded))
-                                    .foregroundColor(DesignSystem.Colors.textPrimary)
-                                
-                                Spacer()
-                                
-                                if !place.isVisited {
-                                    WishlistBadge()
+
+                if place.isDeleted || place.managedObjectContext == nil {
+                    ProgressView()
+                } else {
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: DesignSystem.Spacing.lg) {
+                            if let image = photoImage {
+                                Image(platformImage: image)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(height: 220)
+                                    .frame(maxWidth: .infinity)
+                                    .clipped()
+                                    .cornerRadius(DesignSystem.CornerRadius.xl)
+                            } else {
+                                let type = inferredPlaceType(for: place)
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.xl)
+                                        .fill(LinearGradient(colors: type.gradient.map { $0.opacity(0.3) }, startPoint: .topLeading, endPoint: .bottomTrailing))
+                                        .frame(height: 160)
+
+                                    Image(systemName: type.icon)
+                                        .font(.system(size: 48))
+                                        .foregroundColor(type.gradient[0].opacity(0.5))
                                 }
                             }
-                            
-                            if !(place.address?.isEmpty ?? true) {
-                                HStack(spacing: DesignSystem.Spacing.sm) {
-                                    Image(systemName: "mappin.circle.fill")
-                                        .foregroundColor(DesignSystem.Colors.accent)
-                                        .font(.system(size: 14))
-                                    Text(place.address ?? "")
-                                        .font(DesignSystem.Typography.body)
-                                        .foregroundColor(DesignSystem.Colors.textSecondary)
+
+                            VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+                                HStack {
+                                    Text(place.name ?? "Unnamed Place")
+                                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                        .foregroundColor(DesignSystem.Colors.textPrimary)
+
+                                    Spacer()
+
+                                    if !place.isVisited {
+                                        WishlistBadge()
+                                    }
                                 }
-                                
-                                if place.hasCoordinate, let distanceStr = locationManager.formattedDistance(to: place.latitude, longitude: place.longitude) {
+
+                                if !(place.address?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
                                     HStack(spacing: DesignSystem.Spacing.sm) {
-                                        Image(systemName: "location.fill")
+                                        Image(systemName: "mappin.circle.fill")
                                             .foregroundColor(DesignSystem.Colors.accent)
                                             .font(.system(size: 14))
-                                        Text(distanceStr)
+                                        Text(place.address ?? "")
+                                            .font(DesignSystem.Typography.body)
+                                            .foregroundColor(DesignSystem.Colors.textSecondary)
+                                    }
+                                } else if let city = place.city?.trimmingCharacters(in: .whitespacesAndNewlines), !city.isEmpty {
+                                    HStack(spacing: DesignSystem.Spacing.sm) {
+                                        Image(systemName: "building.2.crop.circle.fill")
+                                            .foregroundColor(DesignSystem.Colors.accent)
+                                            .font(.system(size: 14))
+                                        Text(city)
                                             .font(DesignSystem.Typography.body)
                                             .foregroundColor(DesignSystem.Colors.textSecondary)
                                     }
                                 }
-                            } else if let city = place.city?.trimmingCharacters(in: .whitespacesAndNewlines), !city.isEmpty {
-                                HStack(spacing: DesignSystem.Spacing.sm) {
-                                    Image(systemName: "building.2.crop.circle.fill")
-                                        .foregroundColor(DesignSystem.Colors.accent)
-                                        .font(.system(size: 14))
-                                    Text(city)
-                                        .font(DesignSystem.Typography.body)
-                                        .foregroundColor(DesignSystem.Colors.textSecondary)
-                                }
-                            }
-                        }
-                        
-                        if hasQuickTags {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: DesignSystem.Spacing.sm) {
-                                    if let cuisineType = place.cuisineType, !cuisineType.isEmpty {
-                                        QuickTag(icon: "fork.knife", text: cuisineType)
-                                    }
-                                    if let priceRange = place.priceRange, !priceRange.isEmpty {
-                                        QuickTag(icon: "dollarsign.circle", text: priceRange)
-                                    }
-                                    if let bestTime = place.bestTimeToGo, !bestTime.isEmpty {
-                                        QuickTag(icon: "clock", text: bestTime)
+
+                                if place.hasCoordinate, let distanceStr = locationManager.formattedDistance(to: place.latitude, longitude: place.longitude) {
+                                    HStack(spacing: DesignSystem.Spacing.sm) {
+                                        Image(systemName: "house.fill")
+                                            .foregroundColor(DesignSystem.Colors.accent)
+                                            .font(.system(size: 13))
+                                        let originLabel = locationManager.activeLocation?.name ?? "Saved Location"
+                                        Text("\(distanceStr) from \(originLabel)")
+                                            .font(DesignSystem.Typography.body)
+                                            .foregroundColor(DesignSystem.Colors.textSecondary)
                                     }
                                 }
+
+                                if canOpenInMaps || !copyableAddress.isEmpty {
+                                    HStack(spacing: DesignSystem.Spacing.sm) {
+                                        if canOpenInMaps {
+                                            Button {
+                                                openInMaps()
+                                            } label: {
+                                                Label("Directions", systemImage: "map.fill")
+                                                    .font(DesignSystem.Typography.caption)
+                                                    .fontWeight(.semibold)
+                                                    .foregroundColor(DesignSystem.Colors.textInverse)
+                                                    .padding(.horizontal, DesignSystem.Spacing.md)
+                                                    .padding(.vertical, DesignSystem.Spacing.sm)
+                                                    .background(DesignSystem.Colors.accent)
+                                                    .cornerRadius(DesignSystem.CornerRadius.md)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Open in Maps for directions")
+                                        }
+
+                                        if !copyableAddress.isEmpty {
+                                            Button {
+                                                copyAddress()
+                                            } label: {
+                                                Label(didCopyAddress ? "Copied" : "Copy Address", systemImage: didCopyAddress ? "checkmark" : "doc.on.doc")
+                                                    .font(DesignSystem.Typography.caption)
+                                                    .fontWeight(.semibold)
+                                                    .foregroundColor(DesignSystem.Colors.textPrimary)
+                                                    .padding(.horizontal, DesignSystem.Spacing.md)
+                                                    .padding(.vertical, DesignSystem.Spacing.sm)
+                                                    .background(DesignSystem.Colors.surface)
+                                                    .cornerRadius(DesignSystem.CornerRadius.md)
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.md)
+                                                            .stroke(DesignSystem.Colors.border, lineWidth: 0.5)
+                                                    )
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Copy address to clipboard")
+                                        }
+                                    }
+                                    .padding(.top, DesignSystem.Spacing.xs)
+                                }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if hasQuickTags {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: DesignSystem.Spacing.sm) {
+                                        if let cuisineType = place.cuisineType, !cuisineType.isEmpty {
+                                            QuickTag(icon: "fork.knife", text: cuisineType)
+                                        }
+                                        if let priceRange = place.priceRange, !priceRange.isEmpty {
+                                            QuickTag(icon: "dollarsign.circle", text: priceRange)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if hasDetails {
+                                DetailsSectionView(place: place)
+                            }
+
+                            if let videoURL = place.videoURL, !videoURL.isEmpty {
+                                VideoLinkButton(rawURL: videoURL)
+                            }
+
+                            if place.isVisited {
+                                RatingSectionView(place: place)
+                            }
+
+                            if let notes = place.notes, !notes.isEmpty {
+                                NotesSectionView(notes: notes)
+                            }
+
+                            Button(role: .destructive) {
+                                showingDeleteConfirmation = true
+                            } label: {
+                                HStack(spacing: DesignSystem.Spacing.sm) {
+                                    Image(systemName: "trash")
+                                    Text("Delete Place")
+                                        .fontWeight(.semibold)
+                                }
+                                .font(DesignSystem.Typography.body)
+                                .foregroundColor(DesignSystem.Colors.error)
+                                .frame(maxWidth: .infinity)
+                                .padding(DesignSystem.Spacing.md)
+                                .background(DesignSystem.Colors.error.opacity(0.1))
+                                .cornerRadius(DesignSystem.CornerRadius.lg)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DesignSystem.CornerRadius.lg)
+                                        .stroke(DesignSystem.Colors.error.opacity(0.3), lineWidth: 0.5)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, DesignSystem.Spacing.sm)
                         }
-                        
-                        if hasDetails {
-                            DetailsSectionView(place: place)
-                        }
-                        
-                        if let videoURL = place.videoURL, !videoURL.isEmpty {
-                            VideoLinkButton(rawURL: videoURL)
-                        }
-                        
-                    if place.isVisited {
-                            RatingSectionView(place: place)
-                        }
-                        
-                        if let notes = place.notes, !notes.isEmpty {
-                            NotesSectionView(notes: notes)
-                        }
+                        .padding(DesignSystem.Spacing.lg)
+                        .padding(.bottom, 40)
                     }
-                    .padding(DesignSystem.Spacing.lg)
-                    .padding(.bottom, 40)
                 }
             }
             .navigationTitle("Details")
@@ -2117,33 +2515,100 @@ struct PlaceDetailView: View {
             .inkSlateSheet(isPresented: $showingEditSheet) {
                 PlaceEditorView(category: place.category, place: place, type: inferredPlaceType(for: place))
             }
+            .alert("Delete Place?", isPresented: $showingDeleteConfirmation) {
+                Button("Cancel", role: .cancel) {}
+                Button("Delete", role: .destructive) {
+                    deletePlace()
+                }
+            } message: {
+                Text("This will permanently remove \"\(place.name ?? "this place")\". This can’t be undone.")
+            }
             .task(id: place.photoURL) {
                 await loadPhoto()
             }
         }
     }
-    
+
     private var hasQuickTags: Bool {
         !(place.cuisineType?.isEmpty ?? true) ||
-        !(place.priceRange?.isEmpty ?? true) ||
-        !(place.bestTimeToGo?.isEmpty ?? true)
+        !(place.priceRange?.isEmpty ?? true)
     }
-    
+
     private var hasDetails: Bool {
         !(place.bestTimeToGo?.isEmpty ?? true) ||
         !(place.whoToBring?.isEmpty ?? true) ||
         !(place.entryFee?.isEmpty ?? true) ||
         !(place.dishRecommendations?.isEmpty ?? true)
     }
-    
+
+    private func openInMaps() {
+        if place.hasCoordinate {
+            let placemark = MKPlacemark(coordinate: place.coordinate)
+            let mapItem = MKMapItem(placemark: placemark)
+            mapItem.name = place.name ?? "Place"
+            mapItem.openInMaps(launchOptions: [
+                MKLaunchOptionsDirectionsModeKey: MKLaunchOptionsDirectionsModeDriving
+            ])
+        } else if !copyableAddress.isEmpty {
+            var components = URLComponents()
+            components.scheme = "https"
+            components.host = "maps.apple.com"
+            components.queryItems = [
+                URLQueryItem(name: "daddr", value: copyableAddress),
+                URLQueryItem(name: "q", value: place.name ?? copyableAddress)
+            ]
+            if let url = components.url {
+                openURL(url)
+            }
+        }
+    }
+
+    private func copyAddress() {
+        let addressText = copyableAddress
+        guard !addressText.isEmpty else { return }
+        #if canImport(UIKit)
+        UIPasteboard.general.string = addressText
+        #elseif canImport(AppKit)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(addressText, forType: .string)
+        #endif
+        lightHaptic()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            didCopyAddress = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                didCopyAddress = false
+            }
+        }
+    }
+
+    private func deletePlace() {
+        guard !place.isDeleted, place.managedObjectContext != nil else {
+            dismiss()
+            return
+        }
+        mediumHaptic()
+        let photoPath = place.photoURL
+        viewContext.delete(place)
+        if viewContext.inkSlateSave(module: "Places") {
+            if let photoPath {
+                PlaceImageStore.discardPhotos(paths: [photoPath])
+            }
+            dismiss()
+        } else {
+            viewContext.rollback()
+        }
+    }
+
     @MainActor
     private func loadPhoto() async {
         guard let photoURL = place.photoURL, !photoURL.isEmpty else {
             photoImage = nil
             return
         }
-        photoImage = PlaceImageStore.cachedImage(path: photoURL)
-        let image = await PlaceImageStore.loadDisplayImage(path: photoURL)
+        photoImage = PlaceImageStore.cachedImage(path: photoURL, maxPixelSize: 1200)
+        let image = await PlaceImageStore.loadDisplayImage(path: photoURL, maxPixelSize: 1200)
         if Task.isCancelled { return }
         photoImage = image
     }
@@ -2253,27 +2718,67 @@ struct DetailRow: View {
 // MARK: - Rating Section View
 struct RatingSectionView: View {
     let place: Place
-    
+
+    private var overallScore: Int16 {
+        place.overallRating > 0 ? place.overallRating : place.rating
+    }
+
+    private var isNonRestaurant: Bool {
+        inferredPlaceType(for: place) != .restaurant
+    }
+
+    private var hasAnyRating: Bool {
+        overallScore > 0
+            || place.priceRating > 0
+            || place.qualityRating > 0
+            || place.atmosphereRating > 0
+            || (isNonRestaurant && (place.funFactorRating > 0 || place.sceneryRating > 0))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
             Text("Your Experience")
                 .font(DesignSystem.Typography.headline)
                 .foregroundColor(DesignSystem.Colors.textPrimary)
-            
+
             VStack(spacing: DesignSystem.Spacing.md) {
-                RatingBar(title: "Overall", rating: place.overallRating > 0 ? place.overallRating : place.rating, color: DesignSystem.Colors.accent)
-                RatingBar(title: "Price", rating: place.priceRating, color: DesignSystem.Colors.success)
-                RatingBar(title: "Quality", rating: place.qualityRating, color: DesignSystem.Colors.info)
-                RatingBar(title: "Atmosphere", rating: place.atmosphereRating, color: DesignSystem.Colors.warning)
-                
-                if inferredPlaceType(for: place) != .restaurant {
-                    RatingBar(title: "Fun Factor", rating: place.funFactorRating, color: DesignSystem.Colors.error)
-                    RatingBar(title: "Scenery", rating: place.sceneryRating, color: DesignSystem.Colors.info)
+                if hasAnyRating {
+                    if overallScore > 0 {
+                        RatingBar(title: "Overall", rating: overallScore, color: DesignSystem.Colors.accent)
+                    }
+                    if place.priceRating > 0 {
+                        RatingBar(title: "Price", rating: place.priceRating, color: DesignSystem.Colors.success)
+                    }
+                    if place.qualityRating > 0 {
+                        RatingBar(title: "Quality", rating: place.qualityRating, color: DesignSystem.Colors.info)
+                    }
+                    if place.atmosphereRating > 0 {
+                        RatingBar(title: "Atmosphere", rating: place.atmosphereRating, color: DesignSystem.Colors.warning)
+                    }
+
+                    if isNonRestaurant {
+                        if place.funFactorRating > 0 {
+                            RatingBar(title: "Fun Factor", rating: place.funFactorRating, color: DesignSystem.Colors.error)
+                        }
+                        if place.sceneryRating > 0 {
+                            RatingBar(title: "Scenery", rating: place.sceneryRating, color: DesignSystem.Colors.info)
+                        }
+                    }
+                } else {
+                    HStack(spacing: DesignSystem.Spacing.sm) {
+                        Image(systemName: "star")
+                            .font(.system(size: 13))
+                            .foregroundColor(DesignSystem.Colors.textTertiary)
+                        Text("Not rated yet")
+                            .font(DesignSystem.Typography.body)
+                            .foregroundColor(DesignSystem.Colors.textSecondary)
+                        Spacer()
+                    }
                 }
-                
+
                 Divider()
                     .padding(.vertical, DesignSystem.Spacing.xs)
-                
+
                 HStack {
                     if let visitedDate = place.visitedDate {
                         HStack(spacing: DesignSystem.Spacing.sm) {
@@ -2285,9 +2790,9 @@ struct RatingSectionView: View {
                                 .foregroundColor(DesignSystem.Colors.textSecondary)
                         }
                     }
-                    
+
                     Spacer()
-                    
+
                     HStack(spacing: DesignSystem.Spacing.xs) {
                         Image(systemName: place.wouldReturn ? "checkmark.circle.fill" : "xmark.circle.fill")
                             .font(.system(size: 12))
@@ -2314,32 +2819,32 @@ struct RatingBar: View {
     let title: String
     let rating: Int16
     let color: Color
-    
+
     var body: some View {
         HStack(spacing: DesignSystem.Spacing.md) {
             Text(title)
                 .font(DesignSystem.Typography.caption)
                 .foregroundColor(DesignSystem.Colors.textSecondary)
                 .frame(width: 70, alignment: .leading)
-            
+
             GeometryReader { geometry in
-            ZStack(alignment: .leading) {
+                ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(DesignSystem.Colors.backgroundTertiary)
                         .frame(height: 6)
-                    
+
                     RoundedRectangle(cornerRadius: 2)
-                    .fill(color)
-                        .frame(width: geometry.size.width * CGFloat(rating) / 10, height: 6)
+                        .fill(color)
+                        .frame(width: geometry.size.width * CGFloat(min(max(rating, 0), 10)) / 10, height: 6)
                 }
             }
             .frame(height: 6)
-            
-            Text("\(rating)")
+
+            Text("\(rating)/10")
                 .font(DesignSystem.Typography.caption)
                 .fontWeight(.semibold)
                 .foregroundColor(DesignSystem.Colors.textPrimary)
-                .frame(width: 24, alignment: .trailing)
+                .frame(width: 34, alignment: .trailing)
         }
     }
 }
@@ -2380,6 +2885,8 @@ struct PlaceEditorPrefill: Identifiable {
     let category: PlaceCategory?
     let type: PlaceType
     var preferUncategorized: Bool = false
+    var phoneNumber: String? = nil
+    var websiteURL: String? = nil
 }
 
 // MARK: - Place Editor View
@@ -2415,12 +2922,12 @@ struct PlaceEditorView: View {
     @State private var hasVisited = false
     @State private var isFavorite = false
     @State private var wouldReturn = true
-    @State private var rating: Double = 5
-    @State private var priceRating: Double = 5
-    @State private var qualityRating: Double = 5
-    @State private var atmosphereRating: Double = 5
-    @State private var funFactorRating: Double = 5
-    @State private var sceneryRating: Double = 5
+    @State private var rating: Double = 0
+    @State private var priceRating: Double = 0
+    @State private var qualityRating: Double = 0
+    @State private var atmosphereRating: Double = 0
+    @State private var funFactorRating: Double = 0
+    @State private var sceneryRating: Double = 0
     @State private var selectedImage: PlatformImage?
     @State private var showingImagePicker = false
     @State private var photoChanged = false
@@ -2429,10 +2936,8 @@ struct PlaceEditorView: View {
     @State private var selectedCategory: PlaceCategory?
     @State private var dateVisited = Date()
     @State private var isSaving = false
+    @State private var didSave = false
     @State private var saveFailedMessage: String?
-    /// New Place created by a Save attempt; reused if the save fails and the user taps Save again
-    /// (otherwise each retry inserted another Place and they were all saved together).
-    @State private var draftPlace: Place?
     @State private var currentSection = 0
     
     private var categories: [PlaceCategory] {
@@ -2507,8 +3012,8 @@ struct PlaceEditorView: View {
         notes = place.notes ?? ""
         hasVisited = place.isVisited
         isFavorite = place.isFavorite
-        // 0 = never rated (e.g. quick add): start the slider at the editor default instead of 0.
-        rating = place.rating > 0 ? Double(place.rating) : 5
+        let effectiveOverall = place.overallRating > 0 ? place.overallRating : place.rating
+        rating = Double(max(0, effectiveOverall))
         dateVisited = place.visitedDate ?? Date()
         location = place.city ?? ""
         priceRange = place.priceRange ?? ""
@@ -2519,11 +3024,11 @@ struct PlaceEditorView: View {
         dishRecommendations = place.dishRecommendations ?? ""
         videoURL = place.videoURL ?? ""
         wouldReturn = place.wouldReturn
-        priceRating = Double(place.priceRating)
-        qualityRating = Double(place.qualityRating)
-        atmosphereRating = Double(place.atmosphereRating)
-        funFactorRating = Double(place.funFactorRating)
-        sceneryRating = Double(place.sceneryRating)
+        priceRating = Double(max(0, place.priceRating))
+        qualityRating = Double(max(0, place.qualityRating))
+        atmosphereRating = Double(max(0, place.atmosphereRating))
+        funFactorRating = Double(max(0, place.funFactorRating))
+        sceneryRating = Double(max(0, place.sceneryRating))
         existingPhotoURL = place.photoURL
         photoChanged = false
         photoRemoved = false
@@ -2561,12 +3066,7 @@ struct PlaceEditorView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        // A failed save leaves the draft inserted but unsaved; drop it so it can't be saved later.
-                        if let draftPlace, draftPlace.objectID.isTemporaryID, !draftPlace.isDeleted {
-                            viewContext.delete(draftPlace)
-                        } else if let place, place.hasChanges {
-                            viewContext.refresh(place, mergeChanges: false)
-                        }
+                        discardUncommittedPlaceChanges()
                         dismiss()
                     }
                     .foregroundColor(DesignSystem.Colors.textSecondary)
@@ -2583,11 +3083,20 @@ struct PlaceEditorView: View {
                                 saveFailedMessage = nil
                                 let saved = await savePlace()
                                 isSaving = false
-                                if saved { dismiss() }
+                                if saved {
+                                    didSave = true
+                                    dismiss()
+                                }
                             }
                         }
                         .fontWeight(.semibold)
                     }
+                }
+            }
+            .interactiveDismissDisabled(hasUserEdits || isSaving)
+            .onDisappear {
+                if !didSave {
+                    discardUncommittedPlaceChanges()
                 }
             }
             .inkSlateSheet(isPresented: $showingImagePicker) {
@@ -2615,7 +3124,7 @@ struct PlaceEditorView: View {
             .task(id: place?.photoURL) {
                 guard !photoChanged, !photoRemoved else { return }
                 if let place = place, let photoURL = place.photoURL, !photoURL.isEmpty, selectedImage == nil {
-                    let loaded = await PlaceImageStore.loadDisplayImage(path: photoURL)
+                    let loaded = await PlaceImageStore.loadDisplayImage(path: photoURL, maxPixelSize: 1200)
                     guard !Task.isCancelled, !photoChanged, !photoRemoved else { return }
                     selectedImage = loaded
                     existingPhotoURL = photoURL
@@ -2630,6 +3139,16 @@ struct PlaceEditorView: View {
                     latitude = prefill.latitude
                     longitude = prefill.longitude
                     selectedCategory = prefill.category ?? (prefill.preferUncategorized ? nil : (category ?? categories.first))
+                    var prefillNoteLines: [String] = []
+                    if let phone = prefill.phoneNumber?.trimmingCharacters(in: .whitespacesAndNewlines), !phone.isEmpty {
+                        prefillNoteLines.append("Phone: \(phone)")
+                    }
+                    if let website = prefill.websiteURL?.trimmingCharacters(in: .whitespacesAndNewlines), !website.isEmpty {
+                        prefillNoteLines.append("Website: \(website)")
+                    }
+                    if !prefillNoteLines.isEmpty {
+                        notes = prefillNoteLines.joined(separator: "\n")
+                    }
                     hasLoadedInitialValues = true
                 } else if selectedCategory == nil {
                     selectedCategory = category ?? categories.first
@@ -2751,13 +3270,13 @@ struct PlaceEditorView: View {
                         hasUserEdits = true
                         latitude = resolved.coordinate.latitude
                         longitude = resolved.coordinate.longitude
-                        if let city = resolved.city, !city.isEmpty, location.isEmpty {
+                        if let city = resolved.city, !city.isEmpty {
                             location = city
                         }
                     },
                     onManualEdit: {
                         hasUserEdits = true
-                        // Typed edits invalidate the old pin; background geocoding re-locates it.
+                        // Typed edits invalidate the old pin; targeted geocoding re-locates it on save.
                         latitude = 0
                         longitude = 0
                     }
@@ -2978,19 +3497,24 @@ struct PlaceEditorView: View {
     }
     
     // MARK: - Save Place
+    private func discardUncommittedPlaceChanges() {
+        if let place, !place.isDeleted, place.hasChanges {
+            viewContext.refresh(place, mergeChanges: false)
+        }
+    }
+
     @MainActor
     private func savePlace() async -> Bool {
-        let ratingInt = Int16(rating)
-        let priceRatingInt = Int16(priceRating)
-        let qualityRatingInt = Int16(qualityRating)
-        let atmosphereRatingInt = Int16(atmosphereRating)
-        let funFactorRatingInt = Int16(funFactorRating)
-        let sceneryRatingInt = Int16(sceneryRating)
+        let ratingInt: Int16 = hasVisited ? Int16(rating) : 0
+        let priceRatingInt: Int16 = hasVisited ? Int16(priceRating) : 0
+        let qualityRatingInt: Int16 = hasVisited ? Int16(qualityRating) : 0
+        let atmosphereRatingInt: Int16 = hasVisited ? Int16(atmosphereRating) : 0
+        let funFactorRatingInt: Int16 = hasVisited ? Int16(funFactorRating) : 0
+        let sceneryRatingInt: Int16 = hasVisited ? Int16(sceneryRating) : 0
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = trimmedName.isEmpty ? "Untitled Place" : trimmedName
 
-        let targetPlace: Place
         let placeID: UUID
         let previousPath: String?
         let isNewPlace: Bool
@@ -3000,39 +3524,38 @@ struct PlaceEditorView: View {
                 saveFailedMessage = "This place is no longer available."
                 return false
             }
-            targetPlace = existingPlace
-            let id = existingPlace.id ?? UUID()
-            existingPlace.id = id
-            placeID = id
+            placeID = existingPlace.id ?? UUID()
             previousPath = existingPlace.photoURL ?? existingPhotoURL
             isNewPlace = false
         } else {
-            let newPlace: Place
-            if let draftPlace, !draftPlace.isDeleted, draftPlace.managedObjectContext != nil {
-                newPlace = draftPlace
-            } else {
-                newPlace = Place(context: viewContext)
-                draftPlace = newPlace
-            }
-            let id = newPlace.id ?? UUID()
-            newPlace.id = id
-            targetPlace = newPlace
-            placeID = id
-            previousPath = newPlace.photoURL
+            placeID = UUID()
+            previousPath = nil
             isNewPlace = true
         }
 
+        // Upload/encode photo off-main BEFORE inserting or mutating Core Data objects.
         let photoResult = await resolvePlacePhoto(placeID: placeID)
         if case .failed = photoResult {
             return false
         }
 
-        guard !targetPlace.isDeleted, targetPlace.managedObjectContext != nil else {
-            if let newPath = photoResult.uploadedPath {
-                await deletePlacePhotoAsset(at: newPath)
+        let targetPlace: Place
+        if let existingPlace = place {
+            guard !existingPlace.isDeleted, existingPlace.managedObjectContext != nil else {
+                if let newPath = photoResult.uploadedPath {
+                    await deletePlacePhotoAsset(at: newPath)
+                }
+                saveFailedMessage = "This place is no longer available."
+                return false
             }
-            saveFailedMessage = "This place is no longer available."
-            return false
+            targetPlace = existingPlace
+            if targetPlace.id == nil {
+                targetPlace.id = placeID
+            }
+        } else {
+            let newPlace = Place(context: viewContext)
+            newPlace.id = placeID
+            targetPlace = newPlace
         }
 
         let resolvedCategory = selectedCategory ?? category ?? getOrCreateUncategorizedPlaceCategory(for: type, context: viewContext)
@@ -3067,10 +3590,13 @@ struct PlaceEditorView: View {
         }
         targetPlace.modifiedDate = Date()
 
-        let oldPhotoURL = targetPlace.photoURL
         applyPlacePhotoResult(photoResult, to: targetPlace)
 
         if viewContext.inkSlateSave(module: "Places") {
+            let savedObjectID = targetPlace.objectID
+            let needsGeocode = !targetPlace.hasCoordinate
+                && !(targetPlace.address?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+
             switch photoResult {
             case .removed:
                 existingPhotoURL = nil
@@ -3087,11 +3613,26 @@ struct PlaceEditorView: View {
             case .unchanged, .failed:
                 break
             }
+
+            if needsGeocode {
+                PlaceGeocodingBackfill.geocodePlace(
+                    objectID: savedObjectID,
+                    container: PersistenceController.shared.container
+                )
+            }
+
             lightHaptic()
             return true
         }
 
-        targetPlace.photoURL = oldPhotoURL
+        // Revert only this object (never global viewContext.rollback()) so no dirty state lingers.
+        if isNewPlace {
+            if !targetPlace.isDeleted {
+                viewContext.delete(targetPlace)
+            }
+        } else {
+            viewContext.refresh(targetPlace, mergeChanges: false)
+        }
         if let newPath = photoResult.uploadedPath, newPath != previousPath {
             await deletePlacePhotoAsset(at: newPath)
         }
@@ -3125,17 +3666,15 @@ struct PlaceEditorView: View {
             return .unchanged
         }
 
-        let normalized = PlaceImageStore.normalizedJPEGData(from: image)
-            .flatMap { platformImage(from: $0) } ?? image
-
+        // CloudKitAssetService.uploadPhoto encodes off-main on a background queue; avoid redundant main-thread JPEG re-encoding.
         do {
-            let photoURL = try await CloudKitAssetService.shared.uploadPhoto(normalized, for: placeID)
-            PlaceImageStore.cacheSyncedImage(normalized, recordName: photoURL)
+            let photoURL = try await CloudKitAssetService.shared.uploadPhoto(image, for: placeID)
+            PlaceImageStore.cacheSyncedImage(image, recordName: photoURL)
             return .cloud(photoURL)
         } catch {
             do {
-                let fileName = try PlaceImageStore.saveImage(
-                    normalized,
+                let fileName = try await PlaceImageStore.saveImageAsync(
+                    image,
                     for: placeID,
                     replacing: nil
                 )
@@ -3208,23 +3747,23 @@ struct RatingSlider: View {
     let title: String
     @Binding var value: Double
     let color: Color
-    
+
     var body: some View {
         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
             HStack {
                 Text(title)
                     .font(DesignSystem.Typography.caption)
                     .foregroundColor(DesignSystem.Colors.textSecondary)
-                
+
                 Spacer()
-                
-                Text("\(Int(value))/10")
+
+                Text(value > 0 ? "\(Int(value))/10" : "Not rated")
                     .font(DesignSystem.Typography.caption)
                     .fontWeight(.semibold)
-                    .foregroundColor(DesignSystem.Colors.textPrimary)
+                    .foregroundColor(value > 0 ? DesignSystem.Colors.textPrimary : DesignSystem.Colors.textTertiary)
             }
-            
-            Slider(value: $value, in: 1...10, step: 1)
+
+            Slider(value: $value, in: 0...10, step: 1)
                 .tint(color)
         }
     }
@@ -3244,7 +3783,7 @@ struct ScaleButtonStyle: ButtonStyle {
 struct ImagePicker: UIViewControllerRepresentable {
     @Binding var image: PlatformImage?
     @Environment(\.dismiss) var dismiss
-    
+
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let picker = UIImagePickerController()
         picker.delegate = context.coordinator
@@ -3257,12 +3796,7 @@ struct ImagePicker: UIViewControllerRepresentable {
         init(_ parent: ImagePicker) { self.parent = parent }
         func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey : Any]) {
             if let img = info[.originalImage] as? UIImage {
-                if let data = PlaceImageStore.normalizedJPEGData(from: img),
-                   let normalized = UIImage(data: data) {
-                    parent.image = normalized
-                } else {
-                    parent.image = img
-                }
+                parent.image = img
             }
             parent.dismiss()
         }
@@ -3270,8 +3804,6 @@ struct ImagePicker: UIViewControllerRepresentable {
     }
 }
 #elseif canImport(AppKit)
-import AppKit
-import UniformTypeIdentifiers
 struct ImagePicker: View {
     @Binding var image: PlatformImage?
     @Environment(\.dismiss) var dismiss
@@ -3285,12 +3817,7 @@ struct ImagePicker: View {
                 if panel.runModal() == .OK, let url = panel.url,
                    let data = try? Data(contentsOf: url),
                    let img = platformImage(from: data) {
-                    if let jpeg = PlaceImageStore.normalizedJPEGData(from: img),
-                       let normalized = platformImage(from: jpeg) {
-                        image = normalized
-                    } else {
-                        image = img
-                    }
+                    image = img
                 }
                 dismiss()
             }
